@@ -201,19 +201,17 @@ test "a tight budget keeps blockers and failed checks ahead of long file lists" 
     }
 }
 
-test "pretty task state file matches the serde pretty shape" {
+test "atomic task state save writes compact JSON and round trips through load" {
     provide { std.sys.Host } {
-        let dir: std.test.TempDir = std.test.TempDir.with_prefix("pretty")?
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("ledger-save")?
         defer std.test.TempDir.close_quiet(move dir)
         let path: str = dir.join("s.json")?
-        let state: TaskState = TaskState.new("t", "g")
+        let state: TaskState = TaskState.new("t", "fix \"parser\"\nthen verify")
         state.record_changed_file("b", "2")
         state.record_changed_file("a", "1")
+        let _ = state.record_verified_fact("verified", .None, .Some("abcdef"), .None, .Agent)
         state.save_atomic(path)?
-        let raw: str = std.sys.Fs.read_text(path)?
-        assert raw.starts_with("{\n  \"task_id\": \"t\",\n  \"goal\": \"g\",\n  \"latest_instruction\": \"g\",\n  \"constraints\": [],\n")
-        assert raw.contains("\n  \"changed_files\": {\n    \"a\": \"1\",\n    \"b\": \"2\"\n  },\n")
-        assert raw.ends_with("\n  \"next_action\": \"\",\n  \"revision\": 3\n}")
+        assert std.sys.Fs.read_text(path)? == state.to_json()
         assert TaskState.load(path)? == state
     }
 }

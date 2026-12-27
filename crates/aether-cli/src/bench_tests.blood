@@ -67,7 +67,7 @@ test "mock llm server alternates tool calls and completions until stopped" {
 priv const FAKE_AETHER: str = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo "aether 0.0.0"; exit 0; fi
 if [ "$1" = auth ]; then cat > "$AETHER_HOME/key"; exit 0; fi
-mkdir -p "$AETHER_HOME/data/state/archived" "$AETHER_HOME/data/sessions/archived"
+mkdir -p "$AETHER_HOME/data/state/archived/run-1" "$AETHER_HOME/data/sessions/archived/run-1"
 i=0
 while IFS= read -r line; do
   id=${line#*\"id\":}
@@ -76,9 +76,10 @@ while IFS= read -r line; do
   printf '{"jsonrpc":"2.0","method":"note","params":{}}\n'
   printf '{"jsonrpc":"2.0","id":%s,"result":{"success":true,"live_rss_bytes":%s,"peak_rss_bytes":4194304,"sessions":10}}\n' "$id" "$((i*1048576))"
 done
-: > "$AETHER_HOME/data/state/archived/a.task.json"
-: > "$AETHER_HOME/data/sessions/archived/a.jsonl"
-: > "$AETHER_HOME/data/sessions/archived/b.jsonl"
+: > "$AETHER_HOME/data/state/archived/run-1/a.task.json"
+: > "$AETHER_HOME/data/state/archived/run-1/a.receipts.jsonl"
+: > "$AETHER_HOME/data/sessions/archived/run-1/a.jsonl"
+: > "$AETHER_HOME/data/sessions/archived/run-1/b.jsonl"
 "#
 
 priv fn fake_aether(dir: std.r#test.TempDir) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -102,6 +103,24 @@ test "swarm harness drives serve over stdio and counts archives" {
         assert sample.state_archived == 1
         assert sample.sessions_archived == 2
         assert swarm_line(sample).contains("turns_completed=50")
+    }
+}
+
+test "archive counts include only regular files at every depth without following symlinks" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-archive")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.path.join(dir.path(), "archived")
+        let nested: str = std.path.join(root, "run/deeper.jsonl")
+        std.sys.Fs.make_dir_all(nested)?
+        std.sys.write_text(std.path.join(root, "top.jsonl"), "")?
+        std.sys.write_text(std.path.join(nested, "session.jsonl"), "")?
+        std.sys.write_text(std.path.join(nested, "session.jsonl.old"), "")?
+        let alias: str = std.path.join(root, "alias")
+        std.sys.Fs.symlink(nested, alias)?
+        std.sys.Fs.symlink(std.path.join(root, "top.jsonl"), std.path.join(root, "link.jsonl"))?
+        assert count_files_with_suffix(root, ".jsonl") == 2
+        assert count_files_with_suffix(alias, ".jsonl") == 0
     }
 }
 

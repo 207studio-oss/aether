@@ -147,24 +147,23 @@ priv fn is_job_control(cmd: str) -> bool {
     }
 }
 
-priv fn job_control_arguments(decoded: std.json.Value, cmd: str) -> str {
-    let out = "{\"cmd\":${aether_core.encode_str("env ${cmd.trim()}")},\"detach_after_s\":0"
+priv fn job_control_arguments(decoded: std.json.Value, cmd: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("cmd", .Str { value: "env ${cmd.trim()}" })
+    out.push("detach_after_s", std.json.Value.from_u64(0))
     for key in ["cwd", "timeout_s"] {
         if decoded.get_view(key) is .Some(value) {
-            out.push(",\"$key\":${aether_agent.canonical_json(value)}")
+            out.push(key, value)
         }
     }
-    out.push("}")
-    out
+    out.finish()
 }
 
 priv struct Job {
-    key: str,
     id: str,
-    name: str,
+    call: aether_core.ToolCall,
     cmd: str,
     sig: str,
-    arguments: str,
     mutating: bool,
     detach: bool,
     cancelled: bool,
@@ -180,33 +179,22 @@ priv struct Server {
     barrier: Option<str> = .None,
 }
 
-priv fn call_id(job: Job) -> str {
-    "mcp_${job.id}"
-}
-
 priv struct Dispatch {
     key: str,
-    id: str,
-    name: str,
-    arguments: str,
+    call: aether_core.ToolCall,
 }
 
 priv fn run_job(events: std.sync.Channel<ServerEvent>, jobs: std.sync.Channel<Dispatch>) needs { aether_mcp.ToolHost } {
     let received: Option<Dispatch> = try jobs.recv()
     let .Some(job) = move received else { return }
-    let outcome = aether_mcp.ToolHost.execute(tool_call(job.id, job.name, job.arguments))
-    let _ = events.send(ServerEvent.Done { key: job.key.clone(), outcome: move outcome })
-}
-
-priv fn tool_call(id: str, name: str, arguments: str) -> aether_core.ToolCall {
-    let parsed = std.json.Value.parse(arguments) ?? std.json.Value.Null
-    aether_core.ToolCall { id: id.clone(), name: name.clone(), arguments: move parsed }
+    let outcome = aether_mcp.ToolHost.execute(job.call)
+    let _ = events.send(ServerEvent.Done { key: move job.key, outcome: move outcome })
 }
 
 priv fn cancel_running(mut server: Server) needs { aether_mcp.ToolHost } {
     for job in mut server.running {
         job.cancelled = true
-        aether_mcp.ToolHost.cancel(call_id(job))
+        aether_mcp.ToolHost.cancel(job.call.id)
     }
 }
 
@@ -252,7 +240,7 @@ priv fn take_ready(mut server: Server) -> Option<Job> {
 
 priv fn index_of(jobs: Vec<Job>, key: str) -> Option<u64> {
     for i in 0..jobs.len() {
-        if jobs[i].key == key {
+        if jobs[i].id == key {
             return .Some(i)
         }
     }
@@ -269,7 +257,7 @@ priv fn handle_cancel(mut server: Server, key: str) needs { McpOutput, aether_mc
     }
     if index_of(server.running, key) is .Some(at) {
         server.running[at].cancelled = true
-        aether_mcp.ToolHost.cancel(call_id(server.running[at]))
+        aether_mcp.ToolHost.cancel(server.running[at].call.id)
     }
 }
 
@@ -346,24 +334,20 @@ priv fn handle_line(mut server: Server, line: str) needs { McpOutput, aether_mcp
         emit_line(mut server, response_err(id, -32602, "missing params.name"))
         return
     }
-    let arguments = match params.get_view("arguments") {
-        .Some(a) => aether_agent.canonical_json(a),
-        .None => "{}",
+    let arguments = params.get("arguments") ?? std.json.object().finish()
+    let mutating = is_mutating_call(tool_name, arguments)
+    let cmd = aether_mcp.str_member(arguments, "cmd") ?? ""
+    let sig = aether_agent.call_signature(tool_name, arguments)
+    if is_shell_tool(tool_name) && is_job_control(cmd) {
+        arguments = job_control_arguments(arguments, cmd)
     }
-    let decoded = std.json.Value.parse(arguments) ?? std.json.Value.Null
-    let mutating = is_mutating_call(tool_name, decoded)
-    let cmd = aether_mcp.str_member(decoded, "cmd") ?? ""
-    let sig = aether_agent.call_signature(tool_name, decoded)
-    let control = is_shell_tool(tool_name) && is_job_control(cmd)
-    let arguments = if control { job_control_arguments(decoded, cmd) } else { arguments }
-    let detach = aether_mcp.ToolHost.detach_after(tool_call("mcp_$id", tool_name, arguments)).is_some()
+    let call = aether_core.ToolCall { id: "mcp_$id", name: move tool_name, arguments: move arguments }
+    let detach = aether_mcp.ToolHost.detach_after(call).is_some()
     server.queue.push(Job {
-        key: id.clone(),
         id,
-        name: move tool_name,
+        call: move call,
         cmd,
         sig,
-        arguments,
         mutating,
         detach,
         cancelled: false,
@@ -386,7 +370,7 @@ priv fn handle_done(mut server: Server, key: str, outcome: aether_exec.executor.
         }
     }
     if !job.cancelled {
-        let shapes_exec = is_shell_tool(job.name)
+        let shapes_exec = is_shell_tool(job.call.name)
         if shapes_exec {
             shown = aether_mcp.ToolHost.diet(job.cmd, shown)
         }
@@ -421,10 +405,12 @@ priv fn server_loop(events: std.sync.Channel<ServerEvent>) -> Server needs { Mcp
                     continue
                 }
                 let _ = jobs.send(Dispatch {
-                    key: job.key.clone(),
-                    id: call_id(job),
-                    name: job.name.clone(),
-                    arguments: job.arguments.clone(),
+                    key: job.id.clone(),
+                    call: aether_core.ToolCall {
+                        id: job.call.id.clone(),
+                        name: job.call.name.clone(),
+                        arguments: std.mem.replace(mut job.call.arguments, .Null),
+                    },
                 })
                 server.running.push(move job)
                 tasks.push(fork { run_job(events, jobs) })

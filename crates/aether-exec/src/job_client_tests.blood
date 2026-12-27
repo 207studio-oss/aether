@@ -44,3 +44,99 @@ test "the parent never rewrites the record after spawning the runner" {
         assert lost.pid == .Some(999999u32)
     }
 }
+
+test "parent detects a runner that exited without publishing its record and reaps it" {
+    if std.os.windows() { return }
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.Host, aether_exec.win32.Kernel32 } {
+        let t = std.test.TempDir.with_prefix("job-reap")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let spec = AsyncJobSpec { id: "j-reap", cmd: "true", cwd: dir.clone(), workspace: dir.clone(), sandbox_policy: .WorkspaceWrite, sandbox: .None }
+        let started = start_detached_job(dir, spec, "/usr/bin/false")?
+        let pid = started.pid ?? 0u32
+        assert pid > 1
+        let pending: Option<i32> = .None
+        let done = wait_started_job(dir, move started, 5000, mut pending)
+        assert pending.is_none()
+        assert done.state == .Failed
+        assert done.exit_code == .Some(-1)
+        let status = std.sys.SpawnStatus { value: 0 }
+        let again = try std.sys.ProcSys.wait(pid.to_i32(), mut status, std.sys.WNOHANG)
+        assert again.is_err()
+        assert load_job_raw(dir, spec.id)?.state == .Failed
+    }
+}
+
+priv fn publish_output(dir: str, move edit: AsyncJobRecord) -> AsyncJobRecord needs { std.sys.Fs } fails { JobError } {
+    for i in 0..12u64 {
+        edit.folded_summary.push("line $i\n")
+        save_job_record(dir, edit.id, edit)?
+    }
+    write_json_file(edit.log_path, edit.folded_summary)?
+    edit.state = .Done
+    edit.exit_code = .Some(0)
+    edit.finished_unix_ms = .Some(10)
+    edit.output_hash = .Some(aether_exec.blake3_hex(edit.folded_summary))
+    save_job_record(dir, edit.id, edit)?
+    edit
+}
+
+test "a nonparent waiter sees only complete atomic records and the entire terminal log" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("job-publish")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let rec = AsyncJobRecord { id: "publish", cmd: "test", cwd: dir.clone(), state: .Running, started_unix_ms: 1, pid: .Some(std.sys.Process.pid()), log_path: log_path(dir, "publish") }
+        save_job_record(dir, rec.id, rec)?
+        assert wait_job(dir, rec.id, .Some(0))?.state == .Running
+        assert wait_job(dir, rec.id, .Some(2))?.state == .Running
+        scope {
+            let writer = fork { try publish_output(dir, rec.clone()) }
+            let read = try wait_job(dir, rec.id, .Some(5000))
+            let written = std.tasks.Task.join_ok(move writer)
+            let .Ok(edit) = written else { assert false; return }
+            let .Ok(done) = read else { assert false; return }
+            assert std.json.encode(done) == std.json.encode(edit)
+            assert aether_exec.patch.read_utf8(done.log_path)? == done.folded_summary
+        }
+    }
+}
+
+test "only clean unfolded exec completions omit the job header" {
+    let rec = AsyncJobRecord { id: "j-short", cmd: "echo", cwd: "/tmp", state: .Done, started_unix_ms: 1, exit_code: .Some(0), elapsed_ms: .Some(7), log_path: "/jobs/j-short.log", folded_summary: "hello" }
+    assert format_settled_exec(rec) == "hello"
+    assert format_job_completion(rec) == "[async job=j-short state=done exit=0 7ms log=/jobs/j-short.log]\nhello"
+    rec.folded_summary = " \n"
+    assert format_settled_exec(rec) == "[exit=0, 7ms]"
+    rec.state = .Failed
+    rec.exit_code = .Some(1)
+    rec.folded_summary = "error"
+    assert format_settled_exec(rec) == "[async job=j-short state=failed exit=1 7ms log=/jobs/j-short.log]\nerror"
+    rec.state = .Running
+    assert format_exec_ticket(rec, 1).contains("log=/jobs/j-short.log]")
+    assert !format_job_ticket(rec, 1).contains(" log=")
+}
+
+test "a folded job keeps the preview and points to the full job log only once" {
+    let rec = AsyncJobRecord { id: "j-big", cmd: "build", cwd: "/tmp", state: .Done, started_unix_ms: 1, exit_code: .Some(0), elapsed_ms: .Some(9), log_path: "/jobs/j-big.log" }
+    for header in ["[folded: raw 123B/45 lines -> full output at /tmp/duplicate.log]", "[cargo compacted: exit=0, raw=123B/45 lines -> /tmp/duplicate.log]", "[git diff compacted: 3 files, raw=123B/45 lines -> /tmp/duplicate.log]", "[rg compacted: 3 files, 45 matches, raw=123B -> /tmp/duplicate.log]"] {
+        rec.folded_summary = "$header\nfirst\nlast"
+        let text = format_settled_exec(rec)
+        assert text.starts_with("[async job=j-big state=done exit=0 9ms log=/jobs/j-big.log]")
+        assert text.ends_with("]\nfirst\nlast")
+        assert !text.contains("duplicate.log")
+        assert aether_exec.compact.overflow_path_in_header(text) == .Some(rec.log_path.clone())
+        assert format_job_completion(rec) == text
+    }
+    rec.state = .Failed
+    rec.exit_code = .Some(124)
+    rec.folded_summary = "[timed out after 1s]\n[folded: raw 123B/45 lines -> full output at /tmp/duplicate.log]\nlast"
+    assert format_settled_exec(rec).ends_with("[timed out after 1s]\n[folded: raw 123B/45 lines]\nlast")
+}
+
+test "a command printing another outputs fold header keeps that distinct path" {
+    let summary = "[folded: raw 55B/10 lines -> full output at /other/output.log]\ncontent"
+    let rec = AsyncJobRecord { id: "nested", cmd: "cat", cwd: "/tmp", state: .Done, started_unix_ms: 1, exit_code: .Some(0), log_path: "/jobs/nested.log", folded_summary: summary.clone(), output_hash: .Some(aether_exec.blake3_hex(summary)) }
+    assert format_settled_exec(rec) == summary
+    assert format_job_completion(rec).ends_with(summary)
+}

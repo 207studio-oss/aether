@@ -1,5 +1,96 @@
 namespace aether_wire
 
+priv fn test_cache_control_count(body: std.json.Value) -> u64 {
+    std.text.count(body.encode(), "\"cache_control\":")
+}
+
+test "anthropic_two_messages_preserve_default_cache_bytes" {
+    let req = CompletionRequest {
+        model: "m",
+        system_prompt: "sys",
+        messages: [aether_core.Message.user_text("u"), aether_core.Message.assistant_text("a")],
+        tools: [aether_core.ToolSpec { name: "t", description: "d", parameters: test_json("{}") }],
+        cache_breakpoint_index: .Some(1),
+        max_tokens: .Some(256),
+    }
+    let expected = r#"{"model":"m","max_tokens":256,"stream":true,"system":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":[{"type":"text","text":"u"}]},{"role":"assistant","content":[{"type":"text","text":"a","cache_control":{"type":"ephemeral"}}]}],"tools":[{"name":"t","description":"d","input_schema":{},"cache_control":{"type":"ephemeral"}}]}"#
+    assert aether_wire.anthropic.build_body(req).encode() == expected
+}
+
+test "anthropic_sliding_breakpoint_marks_the_original_message_end_in_a_merged_turn" {
+    let tools = test_exec_tools()
+    tools.push(aether_core.ToolSpec { name: "list", description: "List files", parameters: test_json("{}") })
+    let req = CompletionRequest {
+        model: "m",
+        system_prompt: "sys",
+        messages: [
+            aether_core.Message.user_text("u1"),
+            aether_core.Message.assistant_text("a1"),
+            aether_core.Message.user_text("u2"),
+            aether_core.Message.assistant_text("a2"),
+            aether_core.Message.user_with_media("look", [("image/png", "AAAA")]),
+            aether_core.Message.user_text("more"),
+            aether_core.Message.user_text("latest"),
+        ],
+        tools,
+        cache_breakpoint_index: .Some(6),
+    }
+    for ttl in ["1h", "5m"] {
+        req.cache_ttl = .Some(ttl.clone())
+        let body = aether_wire.anthropic.build_body(req)
+        assert test_len(body, "messages") == 5
+        assert test_str(body, "messages.4.content.1.type") == "image"
+        assert test_cache_control_count(body) == 4
+        for path in ["tools.1", "system.0", "messages.4.content.1", "messages.4.content.3"] {
+            assert test_str(body, "$path.cache_control.type") == "ephemeral"
+            assert test_str(body, "$path.cache_control.ttl") == ttl
+        }
+    }
+}
+
+test "anthropic_sliding_breakpoint_alone_matches_overlapping_explicit_breakpoint" {
+    let req = CompletionRequest {
+        model: "m",
+        system_prompt: "sys",
+        messages: [aether_core.Message.user_text("u1"), aether_core.Message.assistant_text("a1"), aether_core.Message.user_text("u2")],
+    }
+    let body = aether_wire.anthropic.build_body(req)
+    assert test_cache_control_count(body) == 2
+    assert test_str(body, "messages.0.content.0.cache_control.type") == "ephemeral"
+    req.cache_breakpoint_index = .Some(0)
+    assert aether_wire.anthropic.build_body(req).encode() == body.encode()
+}
+
+test "anthropic_skips_sliding_breakpoint_when_target_emits_no_content" {
+    let skipped: Vec<aether_core.Message> = [
+        aether_core.Message { role: .System, blocks: [.Text { text: "ignored" }] },
+        aether_core.Message.assistant_blocks([]),
+        aether_core.Message.assistant_blocks([.Reasoning { reasoning: aether_core.ReasoningBlock {} }]),
+    ]
+    for target in move skipped {
+        let req = CompletionRequest {
+            model: "m",
+            system_prompt: "sys",
+            messages: [aether_core.Message.user_text("u1"), target, aether_core.Message.assistant_text("a1"), aether_core.Message.user_text("u2")],
+            cache_breakpoint_index: .Some(3),
+        }
+        let body = aether_wire.anthropic.build_body(req)
+        assert test_len(body, "messages") == 3
+        assert test_cache_control_count(body) == 2
+        assert test_str(body, "messages.2.content.0.cache_control.type") == "ephemeral"
+    }
+}
+
+test "non_anthropic_wires_ignore_cache_ttl" {
+    let req = test_req(.None)
+    let extended = req.clone()
+    extended.cache_ttl = .Some("1h")
+    let wires: Vec<aether_auth.WireKind> = [.OpenAiChat, .OpenAiResponses, .GoogleGenAi]
+    for wire in wires {
+        assert test_wire_body(wire, extended)?.encode() == test_wire_body(wire, req)?.encode()
+    }
+}
+
 test "anthropic_request_sets_cache_breakpoints_and_decodes_stream" {
     let messages: Vec<aether_core.Message> = [aether_core.Message.user_text("u1"), aether_core.Message.assistant_text("a1"), aether_core.Message.user_text("u2")]
     let req = CompletionRequest {
@@ -11,6 +102,7 @@ test "anthropic_request_sets_cache_breakpoints_and_decodes_stream" {
     }
     let body = aether_wire.anthropic.build_body(req)
     assert test_str(body, "system.0.cache_control.type") == "ephemeral"
+    assert test_str(body, "messages.0.content.0.cache_control.type") == "ephemeral"
     assert test_str(body, "messages.1.content.0.cache_control.type") == "ephemeral"
 
     let stream = aether_wire.anthropic.AnthropicStream.new()
@@ -61,15 +153,6 @@ test "anthropic_merges_consecutive_user_roles_after_compaction_and_steer" {
     assert test_len(body, "messages.2.content") == 2
     assert test_str(body, "messages.2.content.1.cache_control.type") == "ephemeral"
 
-    let total: u64 = 0
-    if test_has(body, "system.0.cache_control") { total += 1 }
-    for i in 0..test_len(body, "tools") {
-        if test_has(body, "tools.$i.cache_control") { total += 1 }
-    }
-    for m in 0..test_len(body, "messages") {
-        for b in 0..test_len(body, "messages.$m.content") {
-            if test_has(body, "messages.$m.content.$b.cache_control") { total += 1 }
-        }
-    }
-    assert total <= 4
+    assert !test_has(body, "messages.1.content.0.cache_control")
+    assert test_cache_control_count(body) == 4
 }

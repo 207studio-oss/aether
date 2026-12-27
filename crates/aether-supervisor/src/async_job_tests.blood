@@ -164,7 +164,9 @@ test "main dispatches the bg runner subcommand" {
         let jobs: str = root.join("jobs")?
         let ledger: str = root.join("ledger.json")?
         aether_exec.job_client.save_job_spec(jobs, job_spec("j-main", "exit 0", root.path(), ledger, .WorkspaceWrite, 10))?
+        saved_job(jobs, "expired", .Failed, .Some(100))?
         assert dispatch([aether_exec.job_client.BG_RUNNER_SUBCOMMAND.clone(), jobs.clone(), "j-main"]) == 0u8
+        assert !exists(jobs, "expired.json")
         assert aether_exec.job_client.load_job(jobs, "j-main")?.state == .Done
         assert dispatch([aether_exec.job_client.BG_RUNNER_SUBCOMMAND.clone(), jobs.clone()]) == 2u8
     }
@@ -265,5 +267,155 @@ test "bg runner tears down the whole job tree when it is terminated" {
         assert rec.state == .Killed
         assert rec.exit_code == .Some(137i32)
         assert process_gone(recorded_pid(ws)?)
+    }
+}
+
+priv fn saved_job(jobs: str, id: str, state: aether_exec.job_client.AsyncJobState, finished: Option<u64>)
+    needs { std.sys.Fs }
+    fails { aether_exec.job_client.JobError }
+{
+    aether_exec.job_client.save_job_record(jobs, id, aether_exec.job_client.AsyncJobRecord {
+        id: id.clone(), cmd: "exit 0", cwd: jobs.clone(), state,
+        started_unix_ms: 1, finished_unix_ms: finished,
+        log_path: aether_exec.job_client.log_path(jobs, id),
+    })?
+}
+
+priv layer ForbidRecordRead(path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(file: str) -> str fails { std.sys.IoError, std.Malformed } {
+        assert file != path
+        std.sys.Fs.read_text(file)?
+    }
+    ..
+}
+
+test "completion collection skips seen files and revisits running jobs until one delivery" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("aesup-job")?
+        defer std.r#test.TempDir.close(move root)?
+        let jobs = root.path()
+        saved_job(jobs, "settled", .Done, .Some(10))?
+        saved_job(jobs, "running", .Running, .None)?
+        let seen: Set<str> = Set.new()
+        assert seen.insert("settled")
+        provide { ForbidRecordRead(std.path.join(jobs, "settled.json")) } {
+            assert collect_newly_completed_jobs(jobs, mut seen).is_empty()
+            assert !seen.contains("running")
+            saved_job(jobs, "running", .Failed, .Some(11))?
+            let completed = collect_newly_completed_jobs(jobs, mut seen)
+            assert completed.len() == 1
+            assert completed[0].id == "running"
+            assert collect_newly_completed_jobs(jobs, mut seen).is_empty()
+        }
+        assert list_jobs(jobs).len() == 2
+    }
+}
+
+test "job retention expires only terminal records with matching ids and their own sidecars" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("aesup-job")?
+        defer std.r#test.TempDir.close(move root)?
+        let jobs = root.path()
+        let now = aether_exec.status.unix_ms_now()
+        let day: u64 = 86400000
+        let old = now - 8 * day
+        saved_job(jobs, "old", .Done, .Some(old))?
+        saved_job(jobs, "kept", .Failed, .Some(now - 6 * day))?
+        saved_job(jobs, "running", .Running, .Some(old))?
+        saved_job(jobs, "unknown", .Killed, .None)?
+        saved_job(jobs, "future", .Done, .Some(now + day))?
+        std.sys.write_text(root.join("corrupt.json")?, "{")?
+        std.sys.write_text(root.join("wrong.json")?, std.sys.Fs.read_text(root.join("old.json")?)?)?
+        for id in ["old", "corrupt", "wrong", "running", "orphan"] {
+            for suffix in [".spec.json", ".pid", ".log"] { std.sys.write_text(root.join("$id$suffix")?, "x")? }
+        }
+        std.sys.write_text(root.join("old.extra.log")?, "unrelated")?
+        assert prune_finished_jobs(jobs, JobPrunePolicy {}) == 1
+        for suffix in [".json", ".spec.json", ".pid", ".log"] { assert !exists(jobs, "old$suffix") }
+        for id in ["corrupt", "wrong", "running", "orphan"] {
+            for suffix in [".spec.json", ".pid", ".log"] { assert exists(jobs, "$id$suffix") }
+        }
+        for id in ["kept", "running", "unknown", "future", "corrupt", "wrong"] { assert exists(jobs, "$id.json") }
+        assert exists(jobs, "old.extra.log")
+        assert aether_exec.job_client.load_job_raw(jobs, "running")?.state == .Running
+        assert prune_finished_jobs(jobs, JobPrunePolicy {}) == 0
+    }
+}
+
+test "job retention caps by finish time and protects the last hour from the cap" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("aesup-job")?
+        defer std.r#test.TempDir.close(move root)?
+        let jobs = root.path()
+        let now = aether_exec.status.unix_ms_now()
+        saved_job(jobs, "middle", .Failed, .Some(now - 2 * HOUR_MS))?
+        saved_job(jobs, "oldest", .Killed, .Some(now - 3 * HOUR_MS))?
+        saved_job(jobs, "recent", .Done, .Some(now - HOUR_MS / 2))?
+        saved_job(jobs, "newest", .Failed, .Some(now))?
+        saved_job(jobs, "running", .Running, .None)?
+        assert prune_finished_jobs(jobs, JobPrunePolicy { max_finished: 3 }) == 1
+        assert !exists(jobs, "oldest.json")
+        assert exists(jobs, "middle.json")
+        assert prune_finished_jobs(jobs, JobPrunePolicy { max_finished: 1 }) == 1
+        assert !exists(jobs, "middle.json")
+        assert exists(jobs, "newest.json") && exists(jobs, "recent.json")
+        assert exists(jobs, "running.json")
+        assert prune_finished_jobs(jobs, JobPrunePolicy { ttl_ms: HOUR_MS / 4 }) == 1
+        assert !exists(jobs, "recent.json") && exists(jobs, "newest.json")
+    }
+}
+
+test "job retention keeps the record through a failed sidecar removal and retries" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("aesup-job")?
+        defer std.r#test.TempDir.close(move root)?
+        let jobs = root.path()
+        saved_job(jobs, "old", .Done, .Some(100))?
+        std.sys.write_text(root.join("old.pid")?, "12")?
+        std.sys.Fs.create_dir(root.join("old.log")?)?
+        assert prune_finished_jobs(jobs, JobPrunePolicy {}) == 0
+        assert exists(jobs, "old.json") && exists(jobs, "old.log")
+        std.sys.Fs.remove_tree(root.join("old.log")?)?
+        assert prune_finished_jobs(jobs, JobPrunePolicy {}) == 1
+        assert !exists(jobs, "old.json") && !exists(jobs, "old.pid")
+    }
+}
+
+priv layer NextHour: std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.time.wall_ns() + 3601000000000i64 } }
+    ..
+}
+
+test "job retention throttles scans across runner completions" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("aesup-job")?
+        defer std.r#test.TempDir.close(move root)?
+        let jobs = root.path()
+        saved_job(jobs, "old", .Done, .Some(100))?
+        prune_jobs_if_due(jobs)
+        assert !exists(jobs, "old.json")
+        saved_job(jobs, "later", .Done, .Some(100))?
+        prune_jobs_if_due(jobs)
+        assert exists(jobs, "later.json")
+        provide { NextHour } { prune_jobs_if_due(jobs) }
+        assert !exists(jobs, "later.json")
+    }
+}
+
+test "job retention tolerates concurrent pruners without counting a deletion twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = std.r#test.TempDir.with_prefix("aesup-job")?
+        defer std.r#test.TempDir.close(move root)?
+        let jobs = root.path()
+        for _ in 0..12 {
+            saved_job(jobs, "old", .Done, .Some(100))?
+            std.sys.write_text(root.join("old.log")?, "output")?
+            scope {
+                let a = fork { prune_finished_jobs(jobs, JobPrunePolicy {}) }
+                let b = prune_finished_jobs(jobs, JobPrunePolicy {})
+                assert std.tasks.Task.join_ok(move a) + b == 1
+            }
+            assert !exists(jobs, "old.json") && !exists(jobs, "old.log")
+        }
     }
 }

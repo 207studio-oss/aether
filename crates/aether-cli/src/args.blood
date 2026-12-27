@@ -41,6 +41,7 @@ pub fn SandboxArg.to_config(arg: SandboxArg) -> aether_policy.SandboxConfig {
 }
 
 pub const MAX_TIMEOUT_SECS: u64 = 31_536_000
+priv const DEFAULT_COMPACT_THRESHOLD: u64 = 160_000
 
 pub fn whole_seconds(limit: Option<std.time.Duration>) -> Option<u64> {
     let .Some(bound) = limit else { return .None }
@@ -78,6 +79,8 @@ pub struct RunArgs {
     pub connect_timeout: Option<std.time.Duration>,
     pub reasoning_effort: Option<aether_wire.ReasoningEffort>,
     pub service_tier: Option<str>,
+    pub cache_ttl: Option<str> = .None,
+    pub compact_threshold: u64 = DEFAULT_COMPACT_THRESHOLD,
     pub effort_mode: EffortModeArg,
     pub done_check: Vec<str>,
     pub done_check_file: Option<str>,
@@ -275,6 +278,8 @@ priv fn run_opts() -> Vec<Opt> {
         value("sandbox", "auto", ""), value("sandbox-policy", "workspace-write", ""), switch("trust-hooks", ""),
         value("max-tokens", "0", ""), value("sh-timeout", "0", ""), value("stream-idle-timeout", "300", ""),
         value("connect-timeout", "15", ""), value("reasoning-effort", "", ""), value("service-tier", "", ""),
+        value("cache-ttl", "", "Prompt cache lifetime (Anthropic only: 5m or 1h; unset by default)"),
+        value("compact-threshold", "", "Proactive compaction threshold in tokens (default $DEFAULT_COMPACT_THRESHOLD; 0 disables proactive compaction). Compaction resets the prompt cache."),
         value("effort-mode", "adaptive", ""),
         many("done-check", DONE_CHECK_HELP), value("done-check-file", "", DONE_CHECK_FILE_HELP),
         value("done-check-max-retries", "6", RETRIES_HELP), switch("no-cow-rollback", ""), value("critic", "", ""),
@@ -399,7 +404,11 @@ priv fn about(path: str) -> str {
 }
 
 priv fn shout(name: str) -> str {
-    std.text.ascii_upper_str(name).replace("-", "_")
+    match name {
+        "cache-ttl" => "TTL",
+        "compact-threshold" => "TOKENS",
+        _ => std.text.ascii_upper_str(name).replace("-", "_"),
+    }
 }
 
 pub fn help_text(path: str) -> str {
@@ -668,6 +677,12 @@ priv fn reasoning_of(p: Parsed) -> Option<aether_wire.ReasoningEffort> fails { C
     .Some(found)
 }
 
+priv fn cache_ttl_of(p: Parsed) -> Option<str> fails { CliStop } {
+    let .Some(raw) = p.opt("cache-ttl") else { return .None }
+    if raw != "5m" && raw != "1h" { fail bad_choice("cache-ttl", raw, "5m, 1h") }
+    .Some(raw.clone())
+}
+
 priv fn effort_of(raw: str) -> EffortModeArg fails { CliStop } {
     if raw == "adaptive" { return .Adaptive }
     if raw == "fixed" { return .Fixed }
@@ -692,6 +707,8 @@ priv fn run_args(p: Parsed) -> RunArgs fails { CliStop } {
         connect_timeout: timeout(p, "connect-timeout")?,
         reasoning_effort: reasoning_of(p)?,
         service_tier: p.opt("service-tier"),
+        cache_ttl: cache_ttl_of(p)?,
+        compact_threshold: number(p, "compact-threshold", DEFAULT_COMPACT_THRESHOLD)?,
         effort_mode: effort_of(p.text("effort-mode"))?,
         done_check: p.many("done-check"),
         done_check_file: p.opt("done-check-file"),

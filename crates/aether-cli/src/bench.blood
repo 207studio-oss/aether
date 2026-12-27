@@ -402,8 +402,14 @@ pub fn swarm_line(s: SwarmSample) -> str {
 priv fn count_files_with_suffix(dir: str, suffix: str) -> u64 needs { std.sys.Fs } {
     let count: u64 = 0
     try {
+        if std.sys.Fs.lstat(dir)?.kind != .Dir { return 0 }
         for entry in std.sys.Fs.list(dir)? {
-            if entry.name.ends_with(suffix) { count += 1 }
+            if entry.kind == .Dir {
+                let child: str = std.path.join_in(std.path.host_flavor(), dir, entry.name)
+                count += count_files_with_suffix(child, suffix)
+            } else if entry.kind == .File && entry.name.ends_with(suffix) {
+                count += 1
+            }
         }
     } catch {
         std.sys.IoError { .. } => return 0,

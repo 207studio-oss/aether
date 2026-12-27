@@ -212,3 +212,40 @@ pub fn try_reap(pid: i32) -> Option<i32> needs { std.sys.ProcSys } {
         std.os.Errno { code } => if code == std.os.EINTR { .None } else { .Some(0 - 1) },
     }
 }
+
+priv const EVFILT_PROC: i16 = -5
+priv const NOTE_EXIT: u32 = 0x80000000u32
+
+pub fn wait_exit_event(pid: i32, timeout_ms: u64) -> bool needs { std.sys.Fs, std.os.Libc, aether_exec.win32.Kernel32 } {
+    if !(std.os.target() is .MacOs) || pid <= 1 { return false }
+    provide { std.os.KqueueSys } {
+        try {
+            let fd = std.os.KqueueSys.kqueue()?
+            defer close_fd(fd)
+            let change = std.os.Kevent64.change(pid.to_u64(), EVFILT_PROC, std.os.EV_ADD | std.os.EV_ONESHOT, 0)
+            change.fflags = NOTE_EXIT
+            let event = std.os.Kevent64.zero()
+            let timeout = std.os.Timespec { sec: (timeout_ms / 1000).to_i64(), nsec: (timeout_ms % 1000).to_i64() * 1000000 }
+            let count = std.os.KqueueSys.kevent64_one(fd, change, 1, mut event, 1, 0, .Some(timeout))?
+            count == 0 || (event.flags & std.os.EV_ERROR) == 0
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+    }
+}
+
+priv const POLL_READABLE: i16 = 1
+
+pub fn poll_readable(first: i32, second: i32, timeout_ms: u64) -> bool needs { std.os.Libc } {
+    if std.os.target() is .Windows { return false }
+    if first < 0 && second < 0 { return false }
+    let fds = std.os.poll_batch(first, POLL_READABLE)
+    fds.items[1] = std.os.PollFd { fd: second, events: POLL_READABLE, revents: 0 }
+    let count = std.ffi.CNfds.from_u64(if second < 0 { 1 } else { 2 })
+    try {
+        let _ = std.os.Libc.poll(mut fds, count, std.num.min(timeout_ms, std.i32.MAX.to_u64()).to_i32())?
+        true
+    } catch {
+        std.os.Errno { code } => code == std.os.EINTR,
+    }
+}

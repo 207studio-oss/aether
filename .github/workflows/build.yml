@@ -47,7 +47,7 @@ jobs:
       - name: Build macOS binary and verify
         run: |
           mkdir -p dist
-          vein blood build aether_cli.main --release -o dist/aether-aarch64-apple-darwin
+          vein blood build aether_cli.main --release --opt z -o dist/aether-aarch64-apple-darwin
           sh .github/workflows/identity.sh verify ./dist/aether-aarch64-apple-darwin
           ./dist/aether-aarch64-apple-darwin inspect-prompt
           ./dist/aether-aarch64-apple-darwin bench

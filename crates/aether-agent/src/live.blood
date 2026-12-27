@@ -187,7 +187,11 @@ pub layer Tools.Exec(move executor: std.sync.Shared<std.sync.Mutex<aether_exec.e
         std.sync.Shared.with_mutex(snapshots, { mut s => restore(s, workspace, label)? })
     }
     fn execute_batch(move calls: Vec<aether_core.ToolCall>) -> aether_exec.executor.BatchOutcome {
-        std.sync.Shared.with_mutex(executor, { mut e => e.execute_batch_cancellable(calls) })
+        let batch = std.sync.Shared.with_mutex(executor, { mut e => e.execute_batch_cancellable(calls) })
+        for id in batch.settled_job_ids {
+            std.sync.Shared.with_mutex(seen, { mut s => insert_seen(mut s, id) })
+        }
+        batch
     }
 }
 
@@ -278,7 +282,7 @@ pub fn run_hosted_turn(
     executor: std.sync.Shared<std.sync.Mutex<aether_exec.executor.ToolExecutor>>,
 ) -> str needs { HostedEffects } fails { aether_agent.TurnError } {
     let hub = WireHub.new()
-    defer std.sync.Shared.release_mutex(move hub)
+    defer release_wire_hub(move hub)
     let outcome = provide {
         Wire.Live(std.sync.Shared.share(hub), turn.client),
         Session.Tree(std.sync.Shared.share(tree), std.sync.Shared.share(task_state)),

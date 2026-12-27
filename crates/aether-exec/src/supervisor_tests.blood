@@ -90,3 +90,20 @@ test "failed spawns release every descriptor they opened" {
         assert open_descriptors()? < before + 100
     }
 }
+
+test "helper status readiness handles timeout partial frames EOF and exit reaping" {
+    if std.os.windows() { return }
+    provide { std.os.Libc, std.sys.ProcSys, ProcInfo, std.sys.Host, aether_exec.win32.Kernel32 } {
+        let spec = SpawnSpec { program: "/bin/true", args: [], cwd: "/", env: [], timeout_ms: 0, cancel_grace_ms: 100, drain_grace_ms: 50 }
+        let script = "read line <&3; printf '{\"kind\":\"spawned\"}\\n' >&4; read next <&3; printf '{\"kind\":' >&4; sleep 0.01; printf '\"child_exited\"}\\n' >&4"
+        let p = start_helper("/bin/sh", ["/bin/sh", "-c", script], move spec, false)?
+        defer p.close()
+        assert p.next_event(0)? is .Pending
+        assert p.next_event(2)? is .Pending
+        p.send_cmd(.CleanupAndReap)?
+        assert p.next_event(5000)? is .Event(.ChildExited)
+        assert p.next_event(5000)? is .Closed
+        p.wait_helper_exit(2000)
+        assert p.helper_done
+    }
+}

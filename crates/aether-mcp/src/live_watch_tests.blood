@@ -1,0 +1,115 @@
+namespace aether_mcp;
+
+test "completing a call wakes its detach watcher without a single clock sleep" {
+    provide { std.sys.Host, std.sys.ProcSys, aether_exec.win32.Kernel32, std.tasks.PoolTasks } {
+        let root = std.test.TempDir.with_prefix("aether-mcp-watch")?
+        defer std.test.TempDir.close_quiet(move root)
+        let jobs = root.path()
+        provide { std.sys.Clock.Test } {
+            let set = CancelSet {}
+            defer release_watches(move set)
+            let events: std.sync.Channel<()> = std.sync.Channel.new(1)
+            defer std.sync.Channel.release(move events)
+            let ready: std.sync.Channel<()> = std.sync.Channel.new(1)
+            defer std.sync.Channel.release(move ready)
+            let token = register_watch(mut set, "call", events)
+            scope {
+                let watcher = fork {
+                    let _ = ready.send(())
+                    watch_detaching(events, jobs, "sleep 60", 0)
+                }
+                let started: Option<()> = try ready.recv()
+                finish_watch(mut set, "call", token)
+                std.tasks.Task.join_ok(move watcher)
+                assert started.is_some()
+            }
+            assert std.sys.Clock.Test.reading() == 0
+            assert events.is_closed()
+            assert set.watchers.is_empty()
+        }
+    }
+}
+
+test "concurrent detach watchers route cancels and completions independently" {
+    let set = CancelSet {}
+    defer release_watches(move set)
+    let first: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move first)
+    let second: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move second)
+    let a = register_watch(mut set, "a", first)
+    let b = register_watch(mut set, "b", second)
+    request_cancel(mut set, "b")
+    request_cancel(mut set, "b")
+    finish_watch(mut set, "a", a)
+    assert first.is_closed() && first.len() == 0
+    assert !second.is_closed() && second.len() == 1
+    finish_watch(mut set, "b", b)
+    assert second.is_closed() && second.try_recv().is_ok()
+    assert set.ids.is_empty() && set.watchers.is_empty()
+}
+
+priv fn sleeping_child() -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("sleep")
+    command.args = ["60"]
+    std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+}
+
+priv fn publish_job(jobs: str, id: str, pid: Option<u32>) needs { std.sys.Fs } fails { aether_exec.job_client.JobError } {
+    let record = aether_exec.job_client.AsyncJobRecord {
+        id: id.clone(), cmd: "sleep 60", cwd: jobs.clone(), state: .Running, pid, started_unix_ms: 10, log_path: "",
+    }
+    aether_exec.job_client.save_job_record(jobs, id, record)?
+}
+
+test "cancel kills a running detached process and a job published after the first sweep before the call returns" {
+    provide { std.sys.Host, std.sys.ProcSys, aether_exec.win32.Kernel32, std.tasks.PoolTasks } {
+        let root = std.test.TempDir.with_prefix("aether-mcp-watch")?
+        defer std.test.TempDir.close_quiet(move root)
+        let jobs = root.path()
+        let running = sleeping_child()?
+        defer std.sys.IoChild.abort(move running)
+        let late = sleeping_child()?
+        defer std.sys.IoChild.abort(move late)
+        publish_job(jobs, "running", .Some(running.pid()))?
+        let set = CancelSet {}
+        defer release_watches(move set)
+        let events: std.sync.Channel<()> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move events)
+        let token = register_watch(mut set, "call", events)
+        let stopped = scope {
+            let watcher = fork { watch_detaching(events, jobs, "sleep 60", 10) }
+            request_cancel(mut set, "call")
+            let first = running.wait_within(10000000000) ?? .None
+            let published: Option<()> = try publish_job(jobs, "late", .Some(late.pid()))
+            let second = late.wait_within(10000000000) ?? .None
+            finish_watch(mut set, "call", token)
+            std.tasks.Task.join_ok(move watcher)
+            first.is_some() && published.is_some() && second.is_some()
+        }
+        assert stopped
+        assert aether_exec.job_client.load_job_raw(jobs, "running")?.state == .Killed
+        assert aether_exec.job_client.load_job_raw(jobs, "late")?.state == .Killed
+        assert set.ids.is_empty() && set.watchers.is_empty()
+    }
+}
+
+test "completion preserves an earlier cancel even if the detached job appears before the watcher first runs" {
+    provide { std.sys.Host, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+        let root = std.test.TempDir.with_prefix("aether-mcp-watch")?
+        defer std.test.TempDir.close_quiet(move root)
+        let jobs = root.path()
+        let set = CancelSet {}
+        defer release_watches(move set)
+        let events: std.sync.Channel<()> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move events)
+        request_cancel(mut set, "call")
+        let token = register_watch(mut set, "call", events)
+        publish_job(jobs, "early", .None)?
+        kill_matching_jobs(jobs, "sleep 60", 10, false)
+        assert aether_exec.job_client.load_job_raw(jobs, "early")?.state == .Running
+        finish_watch(mut set, "call", token)
+        watch_detaching(events, jobs, "sleep 60", 10)
+        assert aether_exec.job_client.load_job_raw(jobs, "early")?.state == .Killed
+    }
+}

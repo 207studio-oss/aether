@@ -220,6 +220,21 @@ test "supervisor ctrl hangup cancels and kills descendants" {
     }
 }
 
+test "supervisor rejects a truncated control command at EOF" {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("aesup")?
+        defer std.r#test.TempDir.close(move dir)?
+        let h = harness()?
+        defer close_harness(h)
+        send(h.driver, aether_exec.supervisor.ControlCmd.Spawn { spec: shell_spec(dir.path(), "sleep 5", 5000, 200) })
+        write_all_raw(h.driver.ctrl, std.bytes.of_str("{\"kind\":"))
+        hang_up(mut h.driver)
+        assert supervise(h.opts) == 1u8
+        assert next_event(mut h.driver)? == SPAWNED_WIRE
+        assert next_event(mut h.driver)?.contains("truncated control command on EOF")
+    }
+}
+
 test "supervisor duplicate cancel is idempotent" {
     provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.os.Libc } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup")?
@@ -444,5 +459,24 @@ test "a signalled child reports the same exit code through the helper and the in
         let status: Option<aether_exec.status.ExecStatusFile> = .None
         let verdict: aether_exec.supervisor.Verdict = child.run_to_terminal([], mut out, mut err, mut status)
         assert verdict is .Exited { code: 137, .. }
+    }
+}
+
+test "supervisor exit wakes a long poll without control traffic" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        if std.os.target() is .Windows { return }
+        let dir = std.r#test.TempDir.with_prefix("aesup")?
+        defer std.r#test.TempDir.close(move dir)?
+        let h = harness()?
+        defer close_harness(h)
+        let spec = shell_spec(dir.path(), "read go", 5000, 0)
+        let pid = spawn_supervised(spec, [h.opts.status_fd, 1i32, 2i32])?
+        defer destroy_group(pid)
+        let wait = open_child_wait(pid, spec)
+        defer close_child_wait(mut wait)
+        assert wait.fd >= 0
+        if std.os.target() is .Linux && wait.fallback { return }
+        write_all_raw(h.driver.status, std.bytes.of_str("go\n"))
+        assert poll_child(wait, h.opts.ctrl_fd)? is .Child
     }
 }

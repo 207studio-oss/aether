@@ -754,9 +754,32 @@ priv fn is_overflow_header(line: str) -> bool {
     false
 }
 
+pub fn job_fold_preview(summary: str, output_hash: Option<str>) -> Option<str> {
+    let at: u64 = 0
+    if summary.starts_with("[timed out after ") || summary.starts_with("[teardown unconfirmed:") {
+        at = summary.find("\n") ?? summary.len()
+        if at == summary.len() { return .None }
+        at += 1
+    }
+    if !is_overflow_header(summary[at..]) { return .None }
+    let end = summary.find_from("\n", at) ?? summary.len()
+    let line = summary[at..end]
+    if !line.ends_with("]") { return .None }
+    let arrow = line.find(" -> ") catch { std.NotFound { .. } => return .None }
+    if line[arrow..].starts_with(" -> partial output at ") { return .Some(summary.clone()) }
+    if output_hash is .Some(hash) && hash.len() == 64 {
+        if !hash.is_char_boundary(12) || !line.ends_with("${hash[0..12]}.log]") && !line.ends_with("unavailable]") { return .None }
+    }
+    .Some("${summary[0..at + arrow]}]${summary[end..]}")
+}
+
 pub fn overflow_path_in_header(output: str) -> Option<str> {
     let lines = output.lines()
     for i in 0..std.num.min(lines.len(), 2) {
+        if lines[i].starts_with("[async job=") && lines[i].ends_with("]") {
+            let at = std.text.rfind(lines[i], " log=") catch { std.NotFound { .. } => continue }
+            return .Some(lines[i][at + 5..lines[i].len() - 1].clone())
+        }
         if !is_overflow_header(lines[i]) { continue }
         let at = std.text.rfind(lines[i], "-> ") catch { std.NotFound { .. } => continue }
         let rest = lines[i][at + 3..].clone()

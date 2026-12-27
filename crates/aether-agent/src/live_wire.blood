@@ -1,8 +1,7 @@
 namespace aether_agent.live
 
 const WIRE_WORKERS: u64 = 3
-const POLL_MS: u64 = 5
-const IDLE_MS: u64 = 10
+const CANCEL_CHECK_NS: u64 = 5000000
 
 enum WireMessage {
     Opened
@@ -19,81 +18,107 @@ struct WireJob {
     idle: Option<Option<std.time.Duration>>
 }
 
-struct StreamSlot {
-    queue: std.VecDeque<WireMessage>
+linear struct StreamSlot {
+    id: u64
+    messages: std.sync.Shared<std.sync.Channel<WireMessage>>
+    dropped: std.tasks.CancelSource
 }
 
-pub struct WireHub {
-    priv jobs: std.VecDeque<WireJob>
-    priv streams: Map<u64, StreamSlot>
+pub linear struct WireHub {
+    priv jobs: std.sync.Shared<std.sync.Channel<WireJob>>
+    priv streams: Vec<StreamSlot>
     priv next_id: u64
-    priv shutdown: bool
 }
 
 pub fn WireHub.new() -> std.sync.Shared<std.sync.Mutex<WireHub>> {
-    std.sync.Shared.new_mutex<WireHub>(WireHub { jobs: std.VecDeque.new(), streams: Map.new(), next_id: 1, shutdown: false })
+    let jobs: std.sync.Shared<std.sync.Channel<WireJob>> = std.sync.Shared.new<std.sync.Channel<WireJob>>(std.sync.Channel.unbounded<WireJob>())
+    let streams: Vec<StreamSlot> = Vec.new_linear<StreamSlot>()
+    let hub = WireHub { jobs, streams, next_id: 1 }
+    std.sync.Shared.new_mutex<WireHub>(move hub)
+}
+
+priv fn release_slot(move slot: StreamSlot) {
+    let StreamSlot { id: _, messages, dropped } = move slot
+    std.sync.Shared.release_with(move messages) { move channel => std.sync.Channel.release(move channel) }
+    std.tasks.CancelSource.close(move dropped)
+}
+
+priv fn close_slot(move slot: StreamSlot) {
+    slot.dropped.cancel()
+    std.sync.Shared.with(slot.messages, { channel => std.sync.Channel.close(channel) })
+    release_slot(move slot)
+}
+
+priv fn release_jobs(move jobs: std.sync.Shared<std.sync.Channel<WireJob>>) {
+    std.sync.Shared.release_with(move jobs) { move queue => std.sync.Channel.release(move queue) }
+}
+
+pub fn release_wire_hub(move hub: std.sync.Shared<std.sync.Mutex<WireHub>>) {
+    std.sync.Shared.release_mutex_with(move hub) { move h => close_hub(move h) }
+}
+
+priv fn close_hub(move h: WireHub) {
+    let WireHub { jobs, streams, next_id: _ } = move h
+    release_jobs(move jobs)
+    std.Vec.drain_with(move streams) { move slot => close_slot(move slot) }
 }
 
 pub fn shutdown_wire(hub: std.sync.Shared<std.sync.Mutex<WireHub>>) {
-    std.sync.Shared.with_mutex(hub, { mut h => h.shutdown = true })
+    std.sync.Shared.with_mutex(hub, { mut h =>
+        std.sync.Shared.with(h.jobs, { queue => std.sync.Channel.close(queue) })
+        while h.streams.try_remove(0) is .Some(slot) { close_slot(move slot) }
+    })
 }
 
-priv fn pause(ms: u64) needs { std.sys.Clock } {
-    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+priv fn mailbox_for(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, id: u64) -> Option<StreamSlot> {
+    std.sync.Shared.with_mutex<WireHub, Option<StreamSlot>>(hub, { mut h =>
+        if h.streams.find_index({ slot => slot.id == id }) is .Some(index) {
+            let slot = h.streams[index]
+            .Some(StreamSlot { id, messages: std.sync.Shared.share(slot.messages), dropped: slot.dropped.share() })
+        } else { .None }
+    })
 }
 
-priv fn push(mut h: WireHub, id: u64, move message: WireMessage) {
-    let .Some(slot) = h.streams.remove(id) else { return }
-    let next = slot
-    next.queue.push_back(move message)
-    h.streams.insert(id, move next)
-}
-
-priv fn publish(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, id: u64, move message: WireMessage) {
-    std.sync.Shared.with_mutex(hub, { mut h => push(mut h, id, message.clone()) })
-}
-
-priv fn take_job(mut h: WireHub) -> (Option<WireJob>, bool) {
-    if h.shutdown { return (.None, true) }
-    if h.jobs.pop_front() is .Some(job) { return (.Some(job.clone()), false) }
-    (.None, false)
-}
-
-priv fn dropped(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, id: u64) -> bool {
-    std.sync.Shared.with_mutex(hub, { mut h => h.shutdown || !h.streams.contains(id) })
-}
-
-priv fn pump_stream(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, client: aether_wire.WireClient, job: WireJob) needs { http.Client, aether_wire.AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+priv fn pump_stream(messages: std.sync.Channel<WireMessage>, client: aether_wire.WireClient, job: WireJob) needs { http.Client, aether_wire.AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
     try {
         let stream = client.open_stream(job.provider, job.request, job.billing, job.idle)?
         defer aether_wire.EventStream.close(move stream)
-        publish(hub, job.id, .Opened)
+        if messages.try_send(.Opened).is_err() { return }
         while stream.next()? is .Some(event) {
-            publish(hub, job.id, .Event { event: event.clone() })
+            if messages.try_send(.Event { event: event.clone() }).is_err() { return }
         }
-        publish(hub, job.id, .End)
+        let _ = messages.try_send(.End)
     } catch {
-        error => publish(hub, job.id, .Failed { error: error.clone() }),
+        error => { let _ = messages.try_send(.Failed { error: error.clone() }) },
     }
 }
 
-priv fn watch_stream(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, id: u64) needs { std.sys.Clock } {
-    while !dropped(hub, id) { pause(IDLE_MS) }
+priv fn run_pump(messages: std.sync.Shared<std.sync.Channel<WireMessage>>, dropped: std.tasks.CancelSource, client: aether_wire.WireClient, job: WireJob) needs { http.Client, aether_wire.AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+    defer dropped.cancel()
+    std.sync.Shared.with(messages, { channel => pump_stream(channel, client, job) })
+}
+
+priv fn watch_stream(dropped: std.tasks.CancelSource) needs { std.tasks.Tasks } {
+    dropped.token().wait()
+}
+
+priv fn serve_job(messages: std.sync.Shared<std.sync.Channel<WireMessage>>, dropped: std.tasks.CancelSource, client: aether_wire.WireClient, job: WireJob) needs { http.Client, aether_wire.AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+    race {
+        run_pump(messages, dropped, client, job),
+        watch_stream(dropped),
+    }
 }
 
 priv fn serve_wire(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, client: aether_wire.WireClient) needs { http.Client, aether_wire.AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
-    loop (running: bool = true) {
-        if !running { break () }
-        let (job, stop) = std.sync.Shared.with_mutex(hub, { mut h => take_job(mut h) })
-        if job is .Some(next) {
-            race {
-                pump_stream(hub, client, next),
-                watch_stream(hub, next.id),
-            }
-        } else if !stop {
-            pause(IDLE_MS)
-        }
-        continue(!stop)
+    let jobs = std.sync.Shared.with_mutex(hub, { mut h => std.sync.Shared.share(h.jobs) })
+    defer release_jobs(move jobs)
+    loop {
+        let next: Result<WireJob, std.sync.ChannelClosed> = std.sync.Shared.with(jobs, { queue => try queue.recv() })
+        let .Ok(job) = next else { return }
+        let .Some(mailbox) = mailbox_for(hub, job.id) else { continue }
+        defer release_slot(move mailbox)
+        serve_job(mailbox.messages, mailbox.dropped, client, job)
+        continue
     }
 }
 
@@ -116,39 +141,37 @@ priv fn spawn_workers(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, client: aet
 priv fn enqueue(mut h: WireHub, provider: str, move request: aether_wire.CompletionRequest, billing: aether_auth.BillingPolicy, idle: Option<Option<std.time.Duration>>) -> u64 {
     let id = h.next_id
     h.next_id += 1
-    h.streams.insert(id, StreamSlot { queue: std.VecDeque.new() })
-    h.jobs.push_back(WireJob { id, provider: provider.clone(), request, billing, idle })
+    let job = WireJob { id, provider: provider.clone(), request, billing, idle }
+    let sent = std.sync.Shared.with(h.jobs, { queue => queue.try_send(job.clone()).is_ok() })
+    if sent {
+        let messages = std.sync.Shared.new(std.sync.Channel.unbounded<WireMessage>())
+        h.streams.push_linear(StreamSlot { id, messages, dropped: std.tasks.CancelSource.new() })
+    }
     id
 }
 
-priv fn pop_message(mut h: WireHub, id: u64) -> (Option<WireMessage>, bool) {
-    let .Some(slot) = h.streams.remove(id) else { return (.None, false) }
-    let next = slot
-    let message: Option<WireMessage> = .None
-    if next.queue.pop_front() is .Some(found) { message = .Some(found.clone()) }
-    h.streams.insert(id, move next)
-    (message, true)
-}
-
 priv fn forget(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, id: u64) {
-    std.sync.Shared.with_mutex(hub, { mut h => remove_stream(mut h, id) })
+    std.sync.Shared.with_mutex(hub, { mut h =>
+        if h.streams.find_index({ slot => slot.id == id }) is .Some(index) {
+            if h.streams.try_remove(index) is .Some(slot) { close_slot(move slot) }
+        }
+    })
 }
 
-priv fn remove_stream(mut h: WireHub, id: u64) {
-    let _ = h.streams.remove(id)
-}
-
-priv fn await_message(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, id: u64) -> Option<WireMessage> needs { aether_agent.Frontend, std.sys.Clock } fails { aether_wire.WireError } {
-    loop (waiting: bool = true) {
+priv fn await_message(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, id: u64) -> Option<WireMessage> needs { aether_agent.Frontend } fails { aether_wire.WireError } {
+    let .Some(mailbox) = mailbox_for(hub, id) else { return .None }
+    defer release_slot(move mailbox)
+    loop {
         if aether_agent.Frontend.is_cancelled() {
             forget(hub, id)
             fail aether_wire.WireError.Cancelled
         }
-        let (message, known) = std.sync.Shared.with_mutex(hub, { mut h => pop_message(mut h, id) })
-        if message is .Some(found) { return .Some(found.clone()) }
-        if !known { return .None }
-        pause(POLL_MS)
-        continue(waiting)
+        let received = std.sync.Shared.with(mailbox.messages, { messages => messages.recv_timeout(CANCEL_CHECK_NS) })
+        match received {
+            .Ok(message) => return .Some(message.clone()),
+            .Err(.Closed) => return .None,
+            .Err(.Timeout) => continue,
+        }
     }
 }
 
@@ -168,11 +191,12 @@ priv fn duration_ms(span: std.time.Duration, base: std.time.Timestamp) -> u64 {
 }
 
 pub layer Wire.Live(move hub: std.sync.Shared<std.sync.Mutex<WireHub>>, client: aether_wire.WireClient): aether_agent.Wire needs { aether_agent.Frontend, aether_wire.AccountPool, std.sys.Clock } {
+    defer release_wire_hub(move hub)
     fn open(provider: str, move request: aether_wire.CompletionRequest, billing: aether_auth.BillingPolicy, idle_timeout_s: Option<Option<u64>>) -> u64 fails { aether_wire.WireError } {
         let idle = idle_duration(idle_timeout_s)
-        let id = std.sync.Shared.with_mutex(hub, { mut h => enqueue(mut h, provider, request.clone(), billing, idle) })
-        let first = await_message(hub, id)?
-        if first is .Some(.Failed { error }) {
+        let id = std.sync.Shared.with_mutex(hub, { mut h => enqueue(mut h, provider, move request, billing, idle) })
+        let .Some(first) = await_message(hub, id)? else { fail aether_wire.WireError.Cancelled }
+        if first is .Failed { error } {
             forget(hub, id)
             fail error.clone()
         }
@@ -181,11 +205,11 @@ pub layer Wire.Live(move hub: std.sync.Shared<std.sync.Mutex<WireHub>>, client: 
     fn next_event(stream: u64) -> Option<aether_wire.StreamEvent> fails { aether_wire.WireError } {
         let message = await_message(hub, stream)?
         let .Some(found) = message else { return .None }
-        match found {
-            .Event { event } => .Some(event.clone()),
+        match move found {
+            .Event { event } => .Some(move event),
             .Failed { error } => {
                 forget(hub, stream)
-                fail error.clone()
+                fail error
             }
             .Opened => .None,
             .End => {

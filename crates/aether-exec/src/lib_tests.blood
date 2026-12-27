@@ -795,37 +795,98 @@ test "read only inspection commands are filtered from verified facts" {
     }
 }
 
-layer LibRunner: std.sys.Process {
+layer LibRunner(exe: str): std.sys.Process needs { std.sys.Process } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         fail std.sys.io(.Denied, "")
     }
     fn self_path() -> str fails { std.sys.IoError } {
-        "/bin/sh"
+        exe.clone()
     }
     fn pid() -> u32 {
         1
     }
     fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        std.sys.Process.kill(pid, sig)?
     }
     fn ignore_sigpipe() {
+        std.sys.Process.ignore_sigpipe()
     }
     fn exit(code: u8) {
     }
 }
 
-test "a detached call reports its job through the outcome and the resolver" {
+priv fn job_runner(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let exe = std.path.join(dir, "runner")
+    std.sys.write_text(exe, r#"#!/bin/sh
+set -eu
+base="$2/$3"
+cmd=$(sed -n 's/^ *"cmd": "\(.*\)",$/\1/p' "$base.json")
+cd "$AETHER_WORKSPACE"
+case "$cmd" in
+  'sleep 5')
+    i=0
+    while [ -f hold ] && [ "$i" -lt 100 ]; do
+      sleep 0.1
+      i=$((i+1))
+    done ;;
+  'echo mine > tracked.txt') echo mine > tracked.txt ;;
+  'true') true ;;
+esac
+printf 'complete\n' > "$base.log"
+sed -e 's/"running"/"done"/' -e 's/"exit_code": null/"exit_code": 0/' -e 's/"folded_summary": ""/"folded_summary": "complete"/' "$base.json" > "$base.tmp"
+mv "$base.tmp" "$base.json"
+"#)?
+    make_mode(exe, 448)?
+    exe
+}
+
+priv fn job_executor(dir: str, post: Vec<str>) -> aether_exec.executor.ToolExecutor needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } fails { aether_core.BlobError, aether_policy.PolicyError } {
+    let hooks = aether_exec.hook_runner.HookRunner.from_config(aether_policy.HooksConfig { pre_tool: [], post_tool: post.clone() })
+    let blobs = aether_core.BlobStore.new(std.path.join(dir, "blobs"))?
+    let settings = aether_exec.executor.ExecSettings.new(dir, .WorkspaceWrite, .None, move hooks, move blobs, .None)?
+    settings.with_job_dir(.Some(std.path.join(dir, "jobs")))
+    settings.with_supervisor(.InProcess)
+    let exec = aether_exec.executor.ToolExecutor.new(move settings, "att_detach")
+    exec.set_default_detach_after(.Some(9))
+    exec
+}
+
+test "settled job ids survive parallel execution and post tool blocking" {
+    if std.os.windows() { return }
     provide { LibHost } {
-        provide { LibRunner } {
-            let t = test_dir()?
-            defer std.test.TempDir.close_quiet(move t)
-            let hooks = aether_exec.hook_runner.HookRunner.from_config(aether_policy.HooksConfig { pre_tool: [], post_tool: [] })
-            let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
-            let settings = aether_exec.executor.ExecSettings.new(t.path(), .WorkspaceWrite, .None, move hooks, move blobs, .None)?
-            settings.with_job_dir(.Some(std.path.join(t.path(), "jobs")))
-            let exec = aether_exec.executor.ToolExecutor.new(move settings, "att_detach")
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let exe = job_runner(t.path())?
+        provide { LibRunner(exe) } {
+            let exec = job_executor(t.path(), ["cat >/dev/null; exit 2"])?
             defer exec.close()
+            let batch = exec.execute_batch_cancellable([sh("a", "echo a")?, sh("b", "echo b")?])
+            assert batch.settled_job_ids.len() == 2
+            for i in 0..2u64 {
+                let rec = aether_exec.job_client.load_job_raw(std.path.join(t.path(), "jobs"), batch.settled_job_ids[i])?
+                assert rec.cmd == "echo ${batch.results[i].tool_call_id}"
+                assert batch.results[i].is_error
+                assert batch.results[i].output.starts_with("blocked by post_tool hook:")
+                assert batch.results[i].output.ends_with("complete")
+            }
+        }
+    }
+}
+
+test "a detached call reports its job through the outcome and the resolver" {
+    if std.os.windows() { return }
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let exe = job_runner(t.path())?
+        provide { LibRunner(exe) } {
+            let exec = job_executor(t.path(), [])?
+            defer exec.close()
+            exec.set_default_detach_after(.None)
             let slow = call("d1", "sh", "{\"cmd\":\"sleep 5\",\"detach_after_s\":1}")?
             assert exec.detach_after_for(slow) == .Some(1)
+            let hold = std.path.join(t.path(), "hold")
+            std.sys.write_text(hold, "")?
             let out = exec.execute_one(slow)
             assert !out.result.is_error
             let .Some(job) = out.detached_job else {
@@ -833,12 +894,26 @@ test "a detached call reports its job through the outcome and the resolver" {
                 return
             }
             assert out.result.output.starts_with("[async job=$job ")
+            assert out.result.output.contains("$job.log]")
             assert exec.detach_after_for(call("d2", "sh", "{\"cmd\":\"bg status x\",\"detach_after_s\":1}")?) == .None
             assert exec.detach_after_for(sh("d3", "echo")?) == .None
             exec.set_default_detach_after(.Some(9))
             assert exec.detach_after_for(sh("d4", "echo")?) == .Some(9)
             assert exec.detach_after_for(call("d5", "sh", "{\"cmd\":\"echo\",\"detach_after_s\":0}")?) == .None
             assert exec.detach_after_for(call("d6", "patch", "{}")?) == .None
+            let mixed = exec.execute_batch_cancellable([slow, sh("fast", "true")?])
+            std.sys.Fs.remove(hold)?
+            assert mixed.results[0].output.contains("state=running")
+            assert mixed.results[1].output == "complete"
+            assert mixed.settled_job_ids.len() == 1
+            let dir = std.path.join(t.path(), "jobs")
+            assert aether_exec.job_client.load_job_raw(dir, mixed.settled_job_ids[0])?.cmd == "true"
+            for entry in std.sys.Fs.list(dir)? {
+                if !entry.name.ends_with(".pid") { continue }
+                let id = entry.name[0..entry.name.len() - 4]
+                assert aether_exec.job_client.wait_job(dir, id, .Some(5000))?.state == .Done
+            }
+            let _ = exec.execute_batch_cancellable([])
         }
     }
 }
@@ -916,5 +991,59 @@ test "private directories refuse symlinks and foreign owners" {
         assert private_dir(std.path.join(t.path(), "fresh"))
         assert !private_dir(link)
         assert !private_dir("/usr")
+    }
+}
+
+test "default detach warns about external edits but absorbs the commands own changes" {
+    if std.os.windows() { return }
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let exe = job_runner(t.path())?
+        provide { LibRunner(exe) } {
+            let exec = job_executor(t.path(), [])?
+            defer exec.close()
+            let file = std.path.join(t.path(), "tracked.txt")
+            std.sys.write_text(file, "first")?
+            let read = exec.execute_batch_cancellable([sh("read", "cat tracked.txt")?])
+            assert read.settled_job_ids.len() == 1
+            std.sys.write_text(file, "other")?
+            let edit = exec.execute_batch_cancellable([sh("edit", "echo mine > tracked.txt")?])
+            assert edit.settled_job_ids.len() == 1
+            assert edit.results[0].output.starts_with("[workspace-conflict]")
+            assert edit.results[0].output.contains("tracked.txt (modified)")
+            assert edit.results[0].output.ends_with("complete")
+            assert slurp(file)? == "mine\n"
+            let next = exec.execute_one(sh("next", "true")?)
+            assert !next.result.output.contains("[workspace-conflict]")
+        }
+    }
+}
+
+test "parallel reads move large results in input order across a serial boundary" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let exec = make_executor(t.path(), [])?
+        defer exec.close()
+        let text: str = ""
+        for i in 0..180u64 { text.push("payload $i 0123456789012345678901234567890123456789\n") }
+        std.sys.write_text(std.path.join(t.path(), "sample"), text)?
+        let calls: Vec<aether_core.ToolCall> = []
+        for i in 0..17u64 {
+            if i == 8 { calls.push(call("$i", "ctx", r#"{"op":"status"}"#)?) }
+            else { calls.push(call("$i", "patch", "{\"op\":\"read\",\"path\":\"sample\",\"start_line\":${i + 1}}")?) }
+        }
+        let batch = exec.execute_batch_cancellable(calls)
+        assert !batch.cancelled
+        assert batch.results.len() == calls.len()
+        for i in 0..calls.len() {
+            assert batch.results[i].tool_call_id == "$i"
+            assert !batch.results[i].is_error
+            if i != 8 {
+                assert batch.results[i].output.starts_with("[sample lines ${i + 1}..=")
+                assert batch.results[i].output.contains("payload 179 ")
+            }
+        }
     }
 }

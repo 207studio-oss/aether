@@ -54,7 +54,7 @@ case "$OS" in
     err "Windows detected: run PowerShell one-liner: irm https://raw.githubusercontent.com/$REPO/main/install.ps1 | iex"
     ;;
   *)
-    err "unsupported OS: $OS (build from source with: cargo install --git https://github.com/$REPO --bin $BIN_NAME --locked)"
+    err "unsupported OS: $OS. See https://github.com/$REPO/releases for available builds."
     ;;
 esac
 
@@ -122,15 +122,11 @@ elif curl -fsSL "$BASE_URL/${BIN_NAME}-${TARGET}.tar.gz" -o "$TMP_DIR/archive.ta
   else
     err "release archive missing $BIN_NAME binary"
   fi
-elif command -v cargo >/dev/null 2>&1; then
-  log "No prebuilt binary found for $TARGET in tag=$TAG; building from source with cargo..."
-  cargo install --git "https://github.com/$REPO" --bin "$BIN_NAME" --locked
-  CARGO_BIN="${CARGO_HOME:-$HOME/.cargo}/bin/$BIN_NAME"
-  if [ -f "$CARGO_BIN" ]; then
-    INSTALL_DIR="$(dirname "$CARGO_BIN")"
-  fi
 else
-  err "prebuilt binary not published for $TARGET (tag=$TAG) and 'cargo' was not found. Install Rust from https://rustup.rs and re-run."
+  err "no prebuilt binary found for $TARGET (tag=$TAG). See https://github.com/$REPO/releases for available builds.
+To build from source, install Blood 0.0.19 (https://github.com/anomalyco/blood) and run from the repository root:
+  blood pkg fetch
+  blood build aether_cli.main --release --opt z -o aether"
 fi
 
 case ":$PATH:" in

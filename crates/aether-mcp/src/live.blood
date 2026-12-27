@@ -3,33 +3,72 @@ namespace aether_mcp;
 priv const LEDGER_TASK_ID: str = "wrap-claude"
 priv const LEDGER_CAPSULE_TOKENS: u64 = 2000
 
-priv struct CancelSet {
-    ids: Vec<str> = [],
+priv const CANCEL_RETRY_NS: u64 = 50000000
+
+priv linear struct DetachWatch {
+    id: str,
+    token: u64,
+    cancel: std.sync.Sink<()>,
 }
 
-priv fn set_has(mut set: CancelSet, id: str) -> bool {
-    set.ids.contains(id)
+priv linear struct CancelSet {
+    ids: Set<str> = Set.new(),
+    watchers: Vec<DetachWatch> = [],
+    next_token: u64 = 0,
 }
 
-priv fn set_add(mut set: CancelSet, id: str) {
-    if !set.ids.contains(id) {
-        set.ids.push(id.clone())
-    }
+priv fn close_watch(move watch: DetachWatch) {
+    let DetachWatch { cancel, .. } = move watch
+    std.sync.Sink.release(move cancel)
 }
 
-priv fn set_remove(mut set: CancelSet, id: str) {
-    let kept: Vec<str> = []
-    for known in set.ids {
-        if known != id {
-            kept.push(known.clone())
+priv fn release_watches(move set: CancelSet) {
+    let CancelSet { watchers, .. } = move set
+    for watch in move watchers { close_watch(move watch) }
+}
+
+priv fn release_flags(move flags: std.sync.Shared<std.sync.Mutex<CancelSet>>) {
+    std.sync.Shared.release_mutex_with(move flags) { move set => release_watches(move set) }
+}
+
+priv fn request_cancel(mut set: CancelSet, id: str) {
+    if !set.ids.insert(id.clone()) { return }
+    for watch in set.watchers {
+        if watch.id == id {
+            let _ = watch.cancel.try_send(())
         }
     }
-    set.ids = move kept
+}
+
+priv fn register_watch(mut set: CancelSet, id: str, events: std.sync.Channel<()>) -> u64 {
+    let token = set.next_token
+    set.next_token += 1
+    set.watchers.push(DetachWatch { id: id.clone(), token, cancel: events.sink() })
+    if set.ids.contains(id) {
+        let _ = events.try_send(())
+    }
+    token
+}
+
+priv fn finish_watch(mut set: CancelSet, id: str, token: u64) {
+    let _ = set.ids.remove(id)
+    for i in 0..set.watchers.len() {
+        if set.watchers[i].token == token {
+            let .Some(watch) = set.watchers.try_remove(i) else { return }
+            close_watch(move watch)
+            return
+        }
+    }
 }
 
 pub fn kill_detached_jobs(job_dir: str, cmd: str, since_ms: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+    kill_matching_jobs(job_dir, cmd, since_ms, true)
+}
+
+priv fn kill_matching_jobs(job_dir: str, cmd: str, since_ms: u64, finished: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
     for found in aether_supervisor.list_jobs(job_dir) {
         if found.cmd == cmd && found.state == .Running && found.started_unix_ms >= since_ms {
+            if !finished && found.pid.is_none() && found.pgid.is_none() { continue }
             let _ = try_kill_job(job_dir, found.id)
         }
     }
@@ -51,24 +90,20 @@ priv fn job_is_running(job_dir: str, job_id: str) -> bool needs { std.sys.Fs, st
     }
 }
 
-priv fn watch_detaching(move flags: std.sync.Shared<std.sync.Mutex<CancelSet>>, id: str, job_dir: str, cmd: str, since_ms: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
-    defer std.sync.Shared.release_mutex(move flags)
-    let done = "done:$id"
-    loop {
-        let finished = std.sync.Shared.with_mutex(flags, { mut set => set_has(mut set, done) })
-        if std.sync.Shared.with_mutex(flags, { mut set => set_has(mut set, id) }) {
-            kill_detached_jobs(job_dir, cmd, since_ms)
-        }
-        if finished {
-            break
-        }
-        std.time.sleep(std.time.millis(50))
+priv fn watch_detaching(events: std.sync.Channel<()>, job_dir: str, cmd: str, since_ms: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+    let cancelled: Option<()> = try events.recv()
+    if cancelled.is_none() { return }
+    while !events.is_closed() {
+        kill_matching_jobs(job_dir, cmd, since_ms, false)
+        let _ = events.recv_timeout(CANCEL_RETRY_NS)
     }
+    kill_detached_jobs(job_dir, cmd, since_ms)
 }
 
 priv layer aether_exec.shell.Cancellation.ForCall(move flags: std.sync.Shared<std.sync.Mutex<CancelSet>>, id: str): aether_exec.shell.Cancellation {
+    defer release_flags(move flags)
     fn requested() -> bool {
-        std.sync.Shared.with_mutex(flags, { mut set => set_has(mut set, id) })
+        std.sync.Shared.with_mutex(flags, { mut set => set.ids.contains(id) })
     }
 }
 
@@ -92,28 +127,29 @@ pub layer ToolHost.Live(move executor: std.sync.Shared<std.sync.Mutex<aether_exe
 } {
     defer aether_agent.live.release_executor(move executor)
     let flags: std.sync.Shared<std.sync.Mutex<CancelSet>> = std.sync.Shared.new_mutex<CancelSet>(CancelSet {})
+    defer release_flags(move flags)
     fn execute(call: aether_core.ToolCall) -> aether_exec.executor.ExecOutcome {
-        let detaching = std.sync.Shared.with_mutex(executor, { mut e => e.detach_after_for(call) }).is_some()
-        let cmd = aether_mcp.str_member(call.arguments, "cmd") ?? ""
-        let since_ms = aether_exec.status.unix_ms_now()
-        let result = scope {
-            let watcher = fork {
-                if detaching {
-                    watch_detaching(flags.share(), call.id, job_dir, cmd, since_ms)
-                }
+        let own = std.sync.Shared.with_mutex(executor, { mut e => e.share() })
+        defer aether_exec.executor.ToolExecutor.release(move own)
+        provide { aether_exec.shell.Cancellation.ForCall(flags.share(), call.id.clone()) } {
+            if own.detach_after_for(call).is_none() {
+                let done = own.execute_one(call)
+                let _ = std.sync.Shared.with_mutex(flags, { mut set => set.ids.remove(call.id) })
+                return done
             }
-            let done = provide { aether_exec.shell.Cancellation.ForCall(flags.share(), call.id.clone()) } {
-                let own = std.sync.Shared.with_mutex(executor, { mut e => e.share() })
-                defer aether_exec.executor.ToolExecutor.release(move own)
-                own.execute_one(call)
+            let cmd = aether_mcp.str_member(call.arguments, "cmd") ?? ""
+            let since_ms = aether_exec.status.unix_ms_now()
+            let events: std.sync.Channel<()> = std.sync.Channel.new(1)
+            defer std.sync.Channel.release(move events)
+            let token = std.sync.Shared.with_mutex(flags, { mut set => register_watch(mut set, call.id, events) })
+            scope {
+                let watcher = fork { watch_detaching(events, job_dir, cmd, since_ms) }
+                let done = own.execute_one(call)
+                std.sync.Shared.with_mutex(flags, { mut set => finish_watch(mut set, call.id, token) })
+                std.tasks.Task.join_ok(move watcher)
+                done
             }
-            std.sync.Shared.with_mutex(flags, { mut set => set_add(mut set, "done:${call.id}") })
-            std.tasks.Task.join_ok(move watcher)
-            done
         }
-        std.sync.Shared.with_mutex(flags, { mut set => set_remove(mut set, "done:${call.id}") })
-        std.sync.Shared.with_mutex(flags, { mut set => set_remove(mut set, call.id) })
-        result
     }
     fn detach_after(call: aether_core.ToolCall) -> Option<u64> {
         std.sync.Shared.with_mutex(executor, { mut e => e.detach_after_for(call) })
@@ -131,7 +167,7 @@ pub layer ToolHost.Live(move executor: std.sync.Shared<std.sync.Mutex<aether_exe
         aether_exec.compact.output_log_path(output)
     }
     fn cancel(call_id: str) {
-        std.sync.Shared.with_mutex(flags, { mut set => set_add(mut set, call_id) })
+        std.sync.Shared.with_mutex(flags, { mut set => request_cancel(mut set, call_id) })
     }
     fn job_running(job_id: str) -> bool {
         job_is_running(job_dir, job_id)

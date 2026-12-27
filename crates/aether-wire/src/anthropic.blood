@@ -52,6 +52,11 @@ priv fn is_index(marker: Option<u64>, idx: u64) -> bool {
 }
 
 pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value {
+    let prefix_index: Option<u64> = if req.cache_anchor_index.is_none() && req.messages.len() >= 3 {
+        .Some(req.messages.len() - 3)
+    } else {
+        req.cache_anchor_index
+    }
     let turns: Vec<Turn> = []
     for idx in 0..req.messages.len() {
         let m = req.messages[idx]
@@ -65,9 +70,9 @@ pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value {
             if block_value(b) is .Some(v) { content.push(v) }
         }
         if content.is_empty() { continue }
-        if is_index(req.cache_anchor_index, idx) || is_index(req.cache_breakpoint_index, idx) {
+        if is_index(prefix_index, idx) || is_index(req.cache_breakpoint_index, idx) {
             let last = content.len() - 1
-            let marked = aether_wire.jv.ephemeral(content[last])
+            let marked = aether_wire.jv.ephemeral(content[last], req.cache_ttl)
             content[last] = marked
         }
         if turns.len() > 0 && turns[turns.len() - 1].role == role {
@@ -105,14 +110,14 @@ pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value {
             ("description", aether_wire.jv.string(t.description)),
             ("input_schema", t.parameters.clone()),
         ])
-        tools.push(if i + 1 == req.tools.len() { aether_wire.jv.ephemeral(tool) } else { tool })
+        tools.push(if i + 1 == req.tools.len() { aether_wire.jv.ephemeral(tool, req.cache_ttl) } else { tool })
     }
 
     let max_tokens: u32 = req.max_tokens ?? aether_wire.anthropic.anthropic_default_max_tokens(req.model)
     let system = aether_wire.jv.ephemeral(aether_wire.jv.object([
         ("type", aether_wire.jv.string("text")),
         ("text", aether_wire.jv.string(req.system_prompt)),
-    ]))
+    ]), req.cache_ttl)
     let body = aether_wire.jv.object([
         ("model", aether_wire.jv.string(req.model)),
         ("max_tokens", aether_wire.jv.number(max_tokens.to_u64())),

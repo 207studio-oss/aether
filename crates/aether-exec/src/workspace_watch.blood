@@ -2,7 +2,6 @@ namespace aether_exec.workspace_watch
 
 const MAX_TRACKED_FILES: u64 = 256
 const MAX_HASHED_FILE_BYTES: u64 = 4194304
-const ALWAYS_HASH_UNDER_BYTES: u64 = 262144
 const RACY_MTIME_WINDOW_NS: i64 = 2000000000
 const MAX_CMD_PATH_CANDIDATES: u64 = 24
 
@@ -27,6 +26,8 @@ pub struct ExternalFileConflict {
 struct FileFingerprint {
     len: u64
     modified_ns: i64
+    changed_ns: i64 = 0
+    file_id: Option<std.sys.FileId> = .None
     recorded_at_ns: i64
     blake3: str
 }
@@ -78,7 +79,7 @@ priv fn fingerprint_file(path: str) -> Option<FileFingerprint> needs { std.sys.F
     let recorded_at_ns = std.time.wall_ns()
     try {
         let bytes = std.sys.Fs.read(path)?
-        .Some(FileFingerprint { len: meta.len, modified_ns: meta.modified.ns, recorded_at_ns, blake3: aether_exec.blake3_hex(bytes) })
+        .Some(FileFingerprint { len: meta.len, modified_ns: meta.modified.ns, changed_ns: meta.changed.ns, file_id: meta.file_id(), recorded_at_ns, blake3: aether_exec.blake3_hex(bytes) })
     } catch {
         std.sys.IoError { .. } => .None,
     }
@@ -87,9 +88,8 @@ priv fn fingerprint_file(path: str) -> Option<FileFingerprint> needs { std.sys.F
 priv fn fast_meta_matches(path: str, prev: FileFingerprint) -> Option<bool> needs { std.sys.Fs } {
     let .Some(meta) = follow_stat(path) else { return .None }
     if !(meta.kind is .File) { return .None }
-    if meta.len <= ALWAYS_HASH_UNDER_BYTES { return .Some(false) }
     let safe_old = prev.recorded_at_ns - prev.modified_ns >= RACY_MTIME_WINDOW_NS
-    .Some(safe_old && meta.len == prev.len && meta.modified.ns == prev.modified_ns)
+    .Some(safe_old && meta.len == prev.len && meta.modified.ns == prev.modified_ns && meta.changed.ns == prev.changed_ns && meta.file_id() == prev.file_id)
 }
 
 priv fn is_quote_char(c: u8) -> bool {
@@ -132,6 +132,7 @@ pub fn WorkspaceFileWatch.record_files_from_cmd(mut w: WorkspaceFileWatch, works
 
 pub fn WorkspaceFileWatch.record_file_key(mut w: WorkspaceFileWatch, workspace: str, abs_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     let .Some(key) = workspace_rel_key(workspace, abs_path) else { return .None }
+    if w.tracked.get_view(key) is .Some(prev) && fast_meta_matches(abs_path, prev) == .Some(true) { return .Some(key) }
     let .Some(fp) = fingerprint_file(abs_path) else { return .None }
     w.insert_fingerprint(key, move fp)
     .Some(key)
@@ -185,6 +186,7 @@ pub fn WorkspaceFileWatch.check_external_conflicts(mut w: WorkspaceFileWatch, wo
 pub fn WorkspaceFileWatch.refresh_after_self_mutation(mut w: WorkspaceFileWatch, workspace: str) needs { std.sys.Fs, std.sys.Clock } {
     for key in sorted_keys(w) {
         let full = std.path.join_in(std.path.host_flavor(), workspace, key)
+        if w.tracked.get_view(key) is .Some(prev) && fast_meta_matches(full, prev) == .Some(true) { continue }
         if fingerprint_file(full) is .Some(fp) {
             w.tracked.insert(key.clone(), move fp)
         } else if aether_exec.services.canonical_path(full).is_none() {

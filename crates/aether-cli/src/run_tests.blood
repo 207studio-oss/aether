@@ -39,6 +39,27 @@ bundle E2eHost = {
     http.DnsLookup,
 }
 
+test "run flags set the agent prompt cache TTL and proactive compaction threshold" {
+    provide { std.sys.Host } {
+        provide { E2eHost, http.Client.Stub(.empty()) } {
+            let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-plan")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let paths: aether_rpc.AppPaths = mock_paths(dir.path(), 1)?
+            let pool: aether_auth.AccountPool = open_account_pool(paths, load_provider_specs(paths)?)?
+            defer aether_auth.AccountPool.close(move pool)
+            let defaults: RunPlan = plan_run(paths, pool, run_of(["run", "hello"]))?
+            assert defaults.config.cache_ttl == .None
+            assert defaults.config.compaction_threshold_tokens == .Some(160_000u64)
+            let custom: RunPlan = plan_run(paths, pool, run_of(["run", "hello", "--provider", "anthropic", "--cache-ttl", "1h", "--compact-threshold", "95000"]))?
+            assert custom.config.cache_ttl == .Some("1h")
+            assert custom.config.compaction_threshold_tokens == .Some(95_000u64)
+            let disabled: RunPlan = plan_run(paths, pool, run_of(["run", "hello", "--cache-ttl=5m", "--compact-threshold=0"]))?
+            assert disabled.config.cache_ttl == .Some("5m")
+            assert disabled.config.compaction_threshold_tokens == .None
+        }
+    }
+}
+
 test "json run executes the requested tool and reports the final answer" {
     provide { std.sys.Host } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-run")?

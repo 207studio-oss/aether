@@ -90,6 +90,7 @@ pub struct AgentConfig {
     pub turn_id: Option<str> = .None
     pub compaction_threshold_tokens: Option<u64> = .None
     pub compaction: aether_core.CompactionPolicy = aether_core.CompactionPolicy {}
+    pub cache_ttl: Option<str> = .None
 }
 
 @derive(std.Eq)
@@ -399,15 +400,17 @@ priv fn run_step(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, user_pro
 }
 
 priv fn prepare_context(mut a: AgentLoop, st: TurnState, cfg: AgentConfig) -> aether_core.AssembledContext needs { Session, Frontend } fails { TurnError } {
-    if cfg.compaction_threshold_tokens is .Some(threshold) && threshold > 0 {
-        let compacted = try { Session.auto_compact(st.effective_system, threshold, 4)? } catch {
-            SessionError { message } => fail TurnError { message: message.clone() },
-        }
-        if compacted is .Some(report) {
-            a.kv_cache_monitor.reset_baseline()
-            Frontend.emit(AgentEvent.ContextCompacted { before_tokens: report.before_tokens, after_tokens: report.after_tokens, compacted_count: report.compacted_count })
-        }
+    let assembled = Session.assemble(st.effective_system)
+    let threshold = cfg.compaction_threshold_tokens ?? 0
+    let keep = cfg.compaction.keep_recent_messages
+    if threshold == 0 || assembled.estimated_tokens <= threshold { return assembled }
+    if assembled.messages.len() <= std.num.max(keep, 1).saturating_add(1) { return assembled }
+    let compacted = try { Session.auto_compact(st.effective_system, threshold, keep)? } catch {
+        SessionError { message } => fail TurnError { message: message.clone() },
     }
+    let .Some(report) = compacted else { return assembled }
+    a.kv_cache_monitor.reset_baseline()
+    Frontend.emit(AgentEvent.ContextCompacted { before_tokens: report.before_tokens, after_tokens: report.after_tokens, compacted_count: report.compacted_count })
     Session.assemble(st.effective_system)
 }
 
@@ -430,6 +433,7 @@ priv fn run_critic_check(route: CriticRoute, cfg: AgentConfig, user_prompt: str,
         messages: [aether_core.Message.user_text("Goal:\n$goal\n\nAgent answer:\n$answer")],
         tools,
         max_tokens: .Some(300),
+        cache_ttl: cfg.cache_ttl.clone(),
         service_tier: cfg.service_tier.clone(),
     }
     let idle: Option<Option<u64>> = .Some(Option.Some(CRITIC_TIMEOUT_S))
@@ -515,21 +519,11 @@ priv fn empty_step(context_tokens: u64) -> StreamedStep {
     StreamedStep { text: "", tool_calls, blocks, usage: aether_core.Usage {}, context_tokens }
 }
 
-priv fn push_text_block(mut blocks: Vec<aether_core.ContentBlock>, delta: str) {
-    let extended: str = ""
-    let merge = false
-    if !blocks.is_empty() {
-        if blocks[blocks.len() - 1] is .Text { text } {
-            merge = true
-            extended = "$text$delta"
-        }
-    }
-    if merge {
-        let last = blocks.len() - 1
-        blocks[last] = aether_core.ContentBlock.Text { text: extended }
-    } else if !delta.is_empty() {
-        blocks.push(aether_core.ContentBlock.Text { text: delta.clone() })
-    }
+priv fn flush_text_block(mut out: StreamedStep, mut start: u64) {
+    let end = out.text.len()
+    if start == end { return }
+    out.blocks.push(aether_core.ContentBlock.Text { text: out.text[start..end].clone() })
+    start = end
 }
 
 @derive(std.Eq)
@@ -542,6 +536,8 @@ enum StreamEnd {
 
 priv fn drain_stream(stream: u64, model: str, mut out: StreamedStep) -> StreamEnd needs { Wire, Frontend } {
     defer Wire.close(stream)
+    let block_start = out.text.len()
+    defer flush_text_block(mut out, mut block_start)
     loop (more: bool = true) {
         if !more { break StreamEnd.Finished }
         let next = try Wire.next_event(stream)
@@ -558,15 +554,16 @@ priv fn drain_stream(stream: u64, model: str, mut out: StreamedStep) -> StreamEn
             match item {
                 .TextDelta { text } => {
                     out.text.push(text)
-                    push_text_block(mut out.blocks, text)
                     Frontend.emit(AgentEvent.TextDelta { delta: text.clone() })
                 }
                 .Reasoning { reasoning } => {
+                    flush_text_block(mut out, mut block_start)
                     let owned = reasoning.clone()
                     if owned.model.is_none() { owned.model = .Some(model.clone()) }
                     out.blocks.push(aether_core.ContentBlock.Reasoning { reasoning: owned })
                 }
                 .ToolCall { call } => {
+                    flush_text_block(mut out, mut block_start)
                     out.tool_calls.push(call.clone())
                     out.blocks.push(aether_core.ContentBlock.ToolUse { call: call.clone() })
                 }
@@ -615,6 +612,7 @@ priv fn stream_step(mut a: AgentLoop, st: TurnState, cfg: AgentConfig, step: Ste
             max_tokens: cfg.max_tokens,
             reasoning_effort: step.effort,
             prompt_cache_key: .Some(cache_key),
+            cache_ttl: cfg.cache_ttl.clone(),
             service_tier: cfg.service_tier.clone(),
         }
         let opened = try Wire.open(step.provider, move request, cfg.billing_policy, cfg.stream_idle_timeout_s)

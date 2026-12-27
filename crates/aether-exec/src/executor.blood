@@ -17,6 +17,7 @@ pub struct BatchOutcome {
     pub full_tree_verified: bool
     pub termination_scope: aether_policy.CancelScope
     pub unconfirmed_reasons: Vec<str>
+    pub settled_job_ids: Vec<str> = []
 }
 
 const MAX_DURATION_S: u64 = 31536000
@@ -45,6 +46,7 @@ pub struct ExecOutcome {
 priv struct OneOutcome {
     result: aether_core.ToolResult
     detached_job: Option<str> = .None
+    settled_job: Option<str> = .None
     cancelled: bool = false
     termination_confirmed: bool = true
     termination_scope: aether_policy.CancelScope = .NoSubprocess
@@ -73,6 +75,7 @@ priv struct MutableState {
     call_seq: u64 = 0
     shell_timeout_s: Option<Seconds> = .Some(Seconds { value: 60 })
     detach_after_s: Option<Seconds> = .None
+    pending_runners: Vec<i32> = []
     watch: aether_exec.workspace_watch.WorkspaceFileWatch
     session: aether_exec.shell.ShellSession
 }
@@ -187,9 +190,10 @@ priv fn next_seq(state: std.sync.Shared<std.sync.Mutex<MutableState>>, n: u64) -
 }
 
 pub fn ToolExecutor.execute_one(e: ToolExecutor, call: aether_core.ToolCall) -> ExecOutcome needs { Services, aether_exec.win32.Kernel32 } {
+    reap_runners(e.state)
     let seq = next_seq(e.state, 1)
     let one = execute_cancellable(e.settings, e.state, call, seq)
-    ExecOutcome { result: one.result.clone(), detached_job: one.detached_job.clone() }
+    ExecOutcome { result: move one.result, detached_job: move one.detached_job }
 }
 
 priv fn failed(call: aether_core.ToolCall, output: str) -> OneOutcome {
@@ -329,9 +333,9 @@ priv fn execute_cancellable(settings: ExecSettings, state: std.sync.Shared<std.s
             return outcome
         },
         .Blocked(why) => {
-            let blocked = failed(call, "blocked by post_tool hook: $why\n${outcome.result.output}")
-            blocked.detached_job = outcome.detached_job.clone()
-            return blocked
+            outcome.result.output = "blocked by post_tool hook: $why\n${outcome.result.output}"
+            outcome.result.is_error = true
+            return outcome
         },
     }
 
@@ -347,16 +351,18 @@ priv fn empty_batch() -> BatchOutcome {
     BatchOutcome { results: [], cancelled: false, termination_confirmed: true, full_tree_verified: true, termination_scope: .NoSubprocess, unconfirmed_reasons: [] }
 }
 
-priv fn absorb(mut batch: BatchOutcome, one: OneOutcome) {
+priv fn absorb(mut batch: BatchOutcome, move one: OneOutcome) {
     batch.cancelled = batch.cancelled || one.cancelled
     batch.termination_confirmed = batch.termination_confirmed && one.termination_confirmed
     batch.termination_scope = merge_cancel_scope(batch.termination_scope, one.termination_scope)
-    if one.unconfirmed_reason is .Some(reason) { batch.unconfirmed_reasons.push(reason.clone()) }
-    batch.results.push(one.result.clone())
+    if move one.unconfirmed_reason is .Some(reason) { batch.unconfirmed_reasons.push(move reason) }
+    if move one.settled_job is .Some(id) { batch.settled_job_ids.push(move id) }
+    batch.results.push(move one.result)
     batch.full_tree_verified = batch.termination_confirmed && batch.termination_scope.full_tree_verified()
 }
 
 pub fn ToolExecutor.execute_batch_cancellable(e: ToolExecutor, calls: Vec<aether_core.ToolCall>) -> BatchOutcome needs { Services, aether_exec.win32.Kernel32 } {
+    reap_runners(e.state)
     let batch = empty_batch()
     batch.cancelled = aether_exec.shell.Cancellation.requested()
     let start: u64 = 0
@@ -364,33 +370,34 @@ pub fn ToolExecutor.execute_batch_cancellable(e: ToolExecutor, calls: Vec<aether
         if batch.cancelled || aether_exec.shell.Cancellation.requested() {
             batch.cancelled = true
             let skipped = failed(calls[start], "tool execution skipped: turn cancelled")
-            batch.results.push(skipped.result.clone())
+            batch.results.push(move skipped.result)
             start += 1
             continue
         }
         let end = start + 1
         while end < calls.len() && can_parallelize(e.settings.gate, calls[start..end + 1]) { end += 1 }
         let base = next_seq(e.state, end - start)
-        let outcomes = run_parallel(e.settings, e.state, calls[start..end], base, 0)
-        for one in outcomes { absorb(mut batch, one) }
+        run_parallel(e.settings, e.state, calls[start..end], base, mut batch)
         start = end
     }
     batch
 }
 
-priv fn run_parallel(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, calls: [aether_core.ToolCall], base: u64, at: u64) -> Vec<OneOutcome> needs { Services, aether_exec.win32.Kernel32 } {
-    if at + 1 == calls.len() { return [execute_cancellable(settings, state, calls[at], base + at)] }
-    scope {
-        let head = fork { execute_cancellable(settings, state, calls[at], base + at) }
-        let rest = run_parallel(settings, state, calls, base, at + 1)
-        let out: Vec<OneOutcome> = [std.tasks.Task.join_ok(move head)]
-        for one in rest { out.push(copy_outcome(one)) }
-        out
+priv fn run_parallel(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, calls: [aether_core.ToolCall], base: u64, mut batch: BatchOutcome) needs { Services, aether_exec.win32.Kernel32 } {
+    if calls.len() == 1 {
+        absorb(mut batch, execute_cancellable(settings, state, calls[0], base))
+        return
     }
-}
-
-priv fn copy_outcome(one: OneOutcome) -> OneOutcome {
-    OneOutcome { result: one.result.clone(), detached_job: one.detached_job.clone(), cancelled: one.cancelled, termination_confirmed: one.termination_confirmed, termination_scope: one.termination_scope, unconfirmed_reason: one.unconfirmed_reason.clone() }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<OneOutcome, std.tasks.NoError>>()
+        let last = calls.len() - 1
+        for i in 0..last {
+            tasks.push_linear(fork { execute_cancellable(settings, state, calls[i], base + i) })
+        }
+        let tail = execute_cancellable(settings, state, calls[last], base + last)
+        for task in move tasks { absorb(mut batch, std.tasks.Task.join_ok(move task)) }
+        absorb(mut batch, move tail)
+    }
 }
 
 priv fn dispatch(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall) -> OneOutcome needs { Services, aether_exec.win32.Kernel32 } {
@@ -476,6 +483,16 @@ priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn reap_runners(state: std.sync.Shared<std.sync.Mutex<MutableState>>) needs { std.sys.ProcSys } {
+    std.sync.Shared.with_mutex(state, { mut s =>
+        let running: Vec<i32> = []
+        for pid in s.pending_runners {
+            if aether_exec.spawn.try_reap(pid).is_none() { running.push(pid) }
+        }
+        s.pending_runners = move running
+    })
+}
+
 priv fn detach(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall, args: ShellArgs, job_dir: str, secs: Seconds) -> Option<OneOutcome> needs { Services, aether_exec.win32.Kernel32 } {
     let exe = try {
         std.sys.Process.self_path()?
@@ -485,24 +502,20 @@ priv fn detach(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mut
     let spec = job_spec(settings, args)
     try {
         let started = aether_exec.job_client.start_detached_job(job_dir, spec, exe)?
-        let waited = wait_or(job_dir, started, secs)
+        let pending: Option<i32> = .None
+        let waited = aether_exec.job_client.wait_started_job(job_dir, move started, secs.value * 1000, mut pending)
+        if pending is .Some(pid) { std.sync.Shared.with_mutex(state, { mut s => s.pending_runners.push(pid) }) }
         if waited.state.is_terminal() {
             let code = waited.exit_code ?? (0 - 1)
-            return .Some(finished(call, aether_exec.job_client.format_job_completion(waited), code != 0))
+            let settled = finished(call, aether_exec.job_client.format_settled_exec(waited), code != 0)
+            settled.settled_job = .Some(waited.id.clone())
+            return .Some(move settled)
         }
-        let ticket = finished(call, aether_exec.job_client.format_job_ticket(waited, secs.value), false)
+        let ticket = finished(call, aether_exec.job_client.format_exec_ticket(waited, secs.value), false)
         ticket.detached_job = .Some(waited.id.clone())
         .Some(move ticket)
     } catch {
         aether_exec.job_client.JobError { message } => .Some(failed(call, "async detach failed: $message")),
-    }
-}
-
-priv fn wait_or(job_dir: str, move started: aether_exec.job_client.AsyncJobRecord, secs: Seconds) -> aether_exec.job_client.AsyncJobRecord needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    try {
-        aether_exec.job_client.wait_job(job_dir, started.id, .Some(secs.value * 1000))?
-    } catch {
-        aether_exec.job_client.JobError { .. } => started,
     }
 }
 
@@ -587,15 +600,19 @@ priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mu
         ArgError { message } => return failed(call, message),
     }
     let workspace = settings.gate.workspace().clone()
-    if detach_window(settings, args.cmd, args.detach_after_s) is .Some(secs) && settings.job_dir is .Some(job_dir) {
-        if detach(settings, state, call, args, job_dir, secs) is .Some(done) { return done }
-    }
-
-    let request = shell_request(settings, args)
-
     let cmd_cwd = args.cwd.clone() ?? workspace.clone()
     let mutating = aether_policy.is_mutating_shell_cmd(args.cmd) || args.cmd.contains("apply_patch")
     let advisory = std.sync.Shared.with_mutex(state, { mut s => take_advisory(mut s, workspace, cmd_cwd, args.cmd, mutating) })
+    if detach_window(settings, args.cmd, args.detach_after_s) is .Some(secs) && settings.job_dir is .Some(job_dir) {
+        if detach(settings, state, call, args, job_dir, secs) is .Some(done) {
+            if mutating && (done.settled_job.is_some() || done.detached_job.is_some()) {
+                std.sync.Shared.with_mutex(state, { mut s => absorb_mutation(mut s, workspace, cmd_cwd, args.cmd) })
+            }
+            return with_advisory(move done, advisory)
+        }
+    }
+
+    let request = shell_request(settings, args)
     let session = std.sync.Shared.with_mutex(state, { mut s => borrow_session(mut s) })
 
     let result: OneOutcome = try {
@@ -604,17 +621,18 @@ priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mu
             std.sync.Shared.with_mutex(state, { mut s => absorb_mutation(mut s, workspace, cmd_cwd, args.cmd) })
         }
         capture_shell_ledger(settings, args, outcome)
-        let text: str = match advisory {
-            .Some(note) => "$note\n${outcome.output}",
-            .None => outcome.output.clone(),
-        }
-        finished(call, text, outcome.exit_code != 0)
+        finished(call, outcome.output, outcome.exit_code != 0)
     } catch {
         aether_exec.shell.ShellError.Cancelled(scope) => cancelled_before(call, "tool execution cancelled ($scope)", scope),
         aether_exec.shell.ShellError.CancelUnconfirmed(reason) => unconfirmed_outcome(call, "tool cancellation unconfirmed: $reason", reason),
         err => failed(call, "exec error: ${err.message()}"),
     }
     std.sync.Shared.with_mutex(state, { mut s => return_session(mut s, session) })
+    with_advisory(move result, advisory)
+}
+
+priv fn with_advisory(move result: OneOutcome, advisory: Option<str>) -> OneOutcome {
+    if advisory is .Some(note) { result.result.output = "$note\n${result.result.output}" }
     result
 }
 
@@ -720,9 +738,65 @@ priv fn remember_file(mut s: MutableState, workspace: str, path: str) needs { st
     let _ = s.watch.record_file(workspace, path)
 }
 
+priv fn optional_line(args: std.json.Value, key: str, mut fields: u64) -> Option<Option<u64>> {
+    let .Some(value) = args.get_view(key) else { return .Some(.None) }
+    fields += 1
+    if value.is_null() { return .Some(.None) }
+    .Some(.Some(value.as_u64()?))
+}
+
+priv fn direct_patch(args: std.json.Value) -> Option<aether_exec.patch.PatchOp> {
+    let op = arg_str(args, "op")?
+    let path = arg_str(args, "path")?
+    if op == "read" {
+        let fields: u64 = 2
+        let start_line = optional_line(args, "start_line", mut fields)?
+        let end_line = optional_line(args, "end_line", mut fields)?
+        if args.len() != fields { return .None }
+        return .Some(.Read { path, start_line, end_line })
+    }
+    if op == "write" && args.len() == 3 { return .Some(.Write { path, content: arg_str(args, "content")? }) }
+    if op == "replace" && args.len() == 4 { return .Some(.Replace { path, old: arg_str(args, "old")?, new: arg_str(args, "new")? }) }
+    if op == "hash_replace" && args.len() == 7 {
+        return .Some(.HashReplace {
+            path,
+            start_line: args.get_view("start_line")?.as_u64()?,
+            start_hash: arg_str(args, "start_hash")?,
+            end_line: args.get_view("end_line")?.as_u64()?,
+            end_hash: arg_str(args, "end_hash")?,
+            content: arg_str(args, "content")?,
+        })
+    }
+    .None
+}
+
+priv fn direct_ctx(args: std.json.Value) -> Option<CtxOp> {
+    let op = arg_str(args, "op")?
+    if op == "status" && args.len() == 1 { return .Some(.Status) }
+    if op == "checkpoint" && args.len() == 2 { return .Some(.Checkpoint { label: arg_str(args, "label")? }) }
+    if op == "mask" && args.len() == 2 { return .Some(.Mask { node_id: arg_str(args, "node_id")? }) }
+    if op == "rewind" && args.len() == 3 { return .Some(.Rewind { target: arg_str(args, "target")?, note: arg_str(args, "note")? }) }
+    if op == "inspect_blob" {
+        let fields: u64 = 2
+        let start_line = optional_line(args, "start_line", mut fields)?
+        if args.get_view("max_lines") is .Some(limit) && (limit.is_number() || limit.is_str() || limit.is_null()) { fields += 1 }
+        if args.len() != fields { return .None }
+        return .Some(.InspectBlob { blob: arg_str(args, "blob")?, start_line })
+    }
+    .None
+}
+
+priv fn patch_args(args: std.json.Value) -> aether_exec.patch.PatchOp fails { std.json.Bad } {
+    direct_patch(args) ?? std.json.decode<aether_exec.patch.PatchOp>(args.encode())?
+}
+
+priv fn ctx_args(args: std.json.Value) -> CtxOp fails { std.json.Bad } {
+    direct_ctx(args) ?? std.json.decode<CtxOp>(args.encode())?
+}
+
 priv fn exec_patch(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall) -> OneOutcome needs { Services } {
-    let op: aether_exec.patch.PatchOp = try {
-        std.json.decode<aether_exec.patch.PatchOp>(call.arguments.encode())?
+    let op = try {
+        patch_args(call.arguments)?
     } catch {
         std.json.Bad { .. } => return failed(call, "invalid patch arguments: ${call.arguments.encode()}"),
     }
@@ -754,8 +828,8 @@ priv fn exec_patch(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex
 }
 
 priv fn exec_ctx(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall) -> OneOutcome needs { Services } {
-    let op: CtxOp = try {
-        std.json.decode<CtxOp>(call.arguments.encode())?
+    let op = try {
+        ctx_args(call.arguments)?
     } catch {
         std.json.Bad { .. } => return failed(call, "invalid ctx arguments: ${call.arguments.encode()}"),
     }

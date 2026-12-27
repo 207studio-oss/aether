@@ -168,6 +168,108 @@ priv fn stopped(reason: aether_wire.StopReason) -> ScriptItem {
     ScriptItem.Event { event: aether_wire.StreamEvent.Done { reason } }
 }
 
+priv fn drain_script(move items: Vec<ScriptItem>, mut out: StreamedStep) -> (StreamEnd, Vec<AgentEvent>) needs { std.sys.Fs, std.sys.Process } fails { aether_wire.WireError } {
+    let script: Vec<ScriptReply> = [ScriptReply.Stream { items }]
+    provide { Wire.Rig(rig(RigOptions { workspace: "" }, move script)) } {
+        let request = aether_wire.CompletionRequest { model: "model", system_prompt: "sys", tools: Tools.definitions() }
+        let stream = Wire.open("anthropic", move request, .StrictIsolated, .None)?
+        let ended = drain_stream(stream, "model", mut out)
+        (ended, RigControl.events())
+    }
+}
+
+test "stream merges adjacent deltas across usage but not reasoning or tools and emits each delta" {
+    provide { std.sys.Host } {
+        let reasoning = aether_core.ReasoningBlock { id: .Some("r1") }
+        let items: Vec<ScriptItem> = [
+            say(""), say("ab"), usage_item(40, 3, 0, 0), say("λ"),
+            ScriptItem.Event { event: .Reasoning { reasoning } },
+            say("中"), say("cd"), call_item("t1", "exec", "{}"),
+            say("e"), say("f"), stopped(.ToolUse), say("ignored"),
+        ]
+        let out = empty_step(0)
+        let (ended, events) = drain_script(move items, mut out)?
+        assert ended == .Finished
+        assert out.text == "abλ中cdef"
+        assert out.usage.input_tokens == 40
+        assert out.tool_calls.len() == 1
+        assert out.tool_calls[0].id == "t1"
+        let expected: Vec<aether_core.ContentBlock> = [
+            .Text { text: "abλ" },
+            .Reasoning { reasoning: aether_core.ReasoningBlock { id: .Some("r1"), model: .Some("model") } },
+            .Text { text: "中cd" }, .ToolUse { call: out.tool_calls[0].clone() }, .Text { text: "ef" },
+        ]
+        assert out.blocks == expected
+        let deltas: Vec<AgentEvent> = []
+        for part in ["", "ab", "λ", "中", "cd", "e", "f"] { deltas.push(AgentEvent.TextDelta { delta: part.clone() }) }
+        assert events == deltas
+    }
+}
+
+test "stream flushes pending text on eof end turn cancellation failure and early stops" {
+    provide { std.sys.Host } {
+        let cases: Vec<(Option<ScriptItem>, StreamEnd)> = [
+            (.None, .Finished),
+            (.Some(stopped(.EndTurn)), .Finished),
+            (.Some(ScriptItem.Fail { error: .Cancelled }), .Cancelled),
+            (.Some(ScriptItem.Fail { error: .StreamClosed }), .Failed { error: .StreamClosed }),
+            (.Some(stopped(.MaxTokens)), .Stopped { detail: "max_tokens" }),
+            (.Some(stopped(.Filtered)), .Stopped { detail: "content filtered" }),
+            (.Some(stopped(.Other)), .Stopped { detail: "unrecognized stop reason" }),
+        ]
+        for case in cases {
+            let (last, expected) = case
+            let items: Vec<ScriptItem> = [say("partial "), say("text")]
+            if last is .Some(item) { items.push(item.clone()) }
+            let out = empty_step(0)
+            let (ended, events) = drain_script(move items, mut out)?
+            assert ended == expected
+            assert events.len() == 2
+            assert out.text == "partial text"
+            assert out.blocks == [aether_core.ContentBlock.Text { text: "partial text" }]
+        }
+    }
+}
+
+test "agent and critic requests honor the configured cache lifetime" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cache-ttl")?
+        defer close_temp_dir(move dir)
+        let script: Vec<ScriptReply> = [shell_reply("m", "echo hi > out.txt"), text_reply("DONE")]
+        let state = rig(RigOptions { workspace: dir.path().clone(), critic: [say("PASS")] }, move script)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Wire.Rig(std.sync.Shared.share(state)), aether_agent.exit_hook.Runner.Sh(dir.path().clone()) } {
+            let cfg = AgentConfig { provider: "anthropic", model: "model", cache_ttl: .Some("1h") }
+            let route = CriticRoute { provider: "anthropic", model: "critic" }
+            let agent = new_agent("cache", std.path.join(dir.path(), "task.json")).with_critic(.Some(route))
+            assert turn_outcome(mut agent, cfg, "write") == "DONE"
+            assert RigControl.request_count() == 2
+            assert RigControl.side_request_count() == 1
+        }
+        let lifetimes = std.sync.Shared.with_mutex(state, { mut st => (st.requests[0].cache_ttl.clone(), st.requests[1].cache_ttl.clone(), st.side_requests[0].cache_ttl.clone()) })
+        assert lifetimes == (.Some("1h"), .Some("1h"), .Some("1h"))
+    }
+}
+
+test "over threshold with 14 then 16 messages skips compaction until the window can shrink" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("recent-window")?
+        defer close_temp_dir(move dir)
+        let script: Vec<ScriptReply> = [shell_reply("c1", "echo a"), shell_reply("c2", "echo b"), text_reply("DONE")]
+        let state = rig(RigOptions { workspace: dir.path().clone() }, move script)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Wire.Rig(std.sync.Shared.share(state)), aether_agent.exit_hook.Runner.Sh(dir.path().clone()) } {
+            for i in 0..13 { Session.append(aether_core.Message.user_text("history $i"))? }
+            let cfg = AgentConfig { provider: "anthropic", model: "model", compaction_threshold_tokens: .Some(1) }
+            let agent = new_agent("recent", std.path.join(dir.path(), "task.json"))
+            assert turn_outcome(mut agent, cfg, "continue") == "DONE"
+            assert RigControl.request_count() == 3
+        }
+        let attempts = std.sync.Shared.with_mutex(state, { mut st => st.auto_compact_keeps.clone() })
+        assert attempts == [16u64]
+    }
+}
+
 test "context overflow compacts deterministically without a side request" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("overflow")?

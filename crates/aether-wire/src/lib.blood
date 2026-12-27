@@ -12,6 +12,7 @@ pub struct CompletionRequest {
     pub reasoning_effort: Option<ReasoningEffort> = .None,
     pub prompt_cache_key: Option<str> = .None,
     pub service_tier: Option<str> = .None,
+    pub cache_ttl: Option<str> = .None,
 }
 
 @derive(Copy, Eq)

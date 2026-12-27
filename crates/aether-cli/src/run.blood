@@ -302,6 +302,8 @@ priv fn plan_run(paths: aether_rpc.AppPaths, pool: aether_auth.AccountPool, args
             max_tokens: limit_u32(args.max_tokens),
             reasoning_effort: args.reasoning_effort,
             service_tier: args.service_tier.clone(),
+            cache_ttl: args.cache_ttl.clone(),
+            compaction_threshold_tokens: if args.compact_threshold == 0 { .None } else { .Some(args.compact_threshold) },
             stream_idle_timeout_s: .Some(whole_seconds(args.stream_idle_timeout)),
         },
         media: attachments.blocks.clone(),

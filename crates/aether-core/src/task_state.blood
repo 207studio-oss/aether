@@ -1122,7 +1122,7 @@ priv fn pretty_json(compact: str) -> str fails { TaskStateError } {
 }
 
 pub fn TaskState.save_atomic(s: TaskState, path: str) needs { std.sys.Fs } fails { TaskStateError } {
-    let encoded: str = pretty_json(s.to_json())?
+    let encoded: str = s.to_json()
     try { atomic_write(path, std.bytes.of_str(encoded))? } catch {
         e => fail TaskStateError.Io(e)
     }

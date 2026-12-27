@@ -28,3 +28,38 @@ test "a detached job spec launches exactly like the foreground request" {
         assert std.json.encode(foreground.spec).contains("scratch")
     }
 }
+
+test "direct patch arguments agree with derived json including missing null duplicate and invalid fields" {
+    for text in [
+        r#"{"op":"read","path":"x"}"#,
+        r#"{"start_line":null,"end_line":0,"path":"x","op":"read"}"#,
+        r#"{"op":"write","content":"line\n","path":"x"}"#,
+        r#"{"op":"replace","old":"a","new":"b","path":"x"}"#,
+        r#"{"op":"hash_replace","path":"x","start_line":1,"end_line":2,"start_hash":"a","end_hash":"b","content":"hi"}"#,
+        r#"{"op":"read","path":"x","start_line":18446744073709551615}"#,
+    ] {
+        let args = std.json.Value.parse(text)?
+        let .Some(fast) = direct_patch(args) else { assert false; return }
+        assert std.json.encode(fast) == std.json.encode(std.json.decode<aether_exec.patch.PatchOp>(args.encode())?)
+    }
+    for text in ["null", "[]", "{}", r#"{"op":"read","path":null}"#, r#"{"op":"write","path":"x"}"#, r#"{"op":"read","path":"x","path":"y"}"#, r#"{"op":"read","path":"x","start_line":"3"}"#, r#"{"op":"read","path":"x","end_line":1.0}"#, r#"{"op":"write","content":"x","path":"y","extra":[1]}"#] {
+        let args = std.json.Value.parse(text)?
+        let direct = try patch_args(args)
+        let derived = try std.json.decode<aether_exec.patch.PatchOp>(args.encode())
+        assert std.json.encode(direct.ok()) == std.json.encode(derived.ok())
+    }
+}
+
+test "direct ctx arguments agree with derived json including invalid shapes and extension fields" {
+    for text in [r#"{"op":"checkpoint","label":"x"}"#, r#"{"op":"rewind","target":"a","note":"b"}"#, r#"{"op":"mask","node_id":"n"}"#, r#"{"op":"inspect_blob","blob":"b"}"#, r#"{"op":"inspect_blob","blob":"b","start_line":null}"#, r#"{"op":"inspect_blob","blob":"b","max_lines":22}"#, r#"{"op":"status"}"#] {
+        let args = std.json.Value.parse(text)?
+        let .Some(fast) = direct_ctx(args) else { assert false; return }
+        assert std.json.encode(fast) == std.json.encode(std.json.decode<CtxOp>(args.encode())?)
+    }
+    for text in ["null", "[]", "{}", r#"{"op":"mask","node_id":42}"#, r#"{"op":"status","op":"checkpoint"}"#, r#"{"op":"inspect_blob","blob":"b","start_line":-1}"#, r#"{"op":"inspect_blob","blob":"b","max_lines":[2]}"#] {
+        let args = std.json.Value.parse(text)?
+        let direct = try ctx_args(args)
+        let derived = try std.json.decode<CtxOp>(args.encode())
+        assert std.json.encode(direct.ok()) == std.json.encode(derived.ok())
+    }
+}

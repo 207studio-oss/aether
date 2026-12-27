@@ -36,8 +36,11 @@ pub fn with_member(v: std.json.Value, key: str, value: std.json.Value) -> std.js
     }
 }
 
-pub fn ephemeral(v: std.json.Value) -> std.json.Value {
-    aether_wire.jv.with_member(v, "cache_control", aether_wire.jv.object([("type", aether_wire.jv.string("ephemeral"))]))
+pub fn ephemeral(v: std.json.Value, ttl: Option<str> = .None) -> std.json.Value {
+    let control = std.json.object()
+    control.push("type", aether_wire.jv.string("ephemeral"))
+    if ttl is .Some(value) { control.push("ttl", aether_wire.jv.string(value)) }
+    aether_wire.jv.with_member(v, "cache_control", control.finish())
 }
 
 pub fn child(v: std.json.Value, key: str) -> std.json.Value {

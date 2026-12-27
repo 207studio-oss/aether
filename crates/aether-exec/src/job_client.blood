@@ -116,7 +116,7 @@ priv fn write_json_file(path: str, body: str) needs { std.sys.Fs } fails { JobEr
     try {
         let parent = std.path.parent_in(std.path.host_flavor(), path) ?? "."
         std.sys.Fs.make_dir_all(parent)?
-        std.sys.Fs.write_durable(path, body, .Stable)?
+        std.sys.Fs.write_atomic(path, body)?
     } catch {
         std.sys.IoError { kind, path: at } => fail JobError { message: "${std.sys.io(kind, std.text.from_utf8_lossy(at))}" },
     }
@@ -160,7 +160,10 @@ pub fn start_detached_job(job_dir: str, spec: AsyncJobSpec, runner_exe: str) -> 
     }
     try {
         let existing = load_job_raw(job_dir, spec.id)?
-        if existing.state.is_terminal() { return existing }
+        if existing.state.is_terminal() {
+            adopt_runner_pid(mut existing, pid.to_u32())
+            return existing
+        }
     } catch {
         JobError { .. } => {},
     }
@@ -276,11 +279,16 @@ pub fn load_job(job_dir: str, job_id: str) -> AsyncJobRecord needs { std.sys.Fs,
     }
     let .Some(pid) = rec.pid else { return rec }
     if process_is_alive(pid) { return rec }
+    runner_lost(job_dir, job_id, move rec)
+}
+
+priv fn runner_lost(job_dir: str, job_id: str, move rec: AsyncJobRecord) -> AsyncJobRecord needs { std.sys.Fs, std.sys.Clock } {
     try {
         let recheck = load_job_raw(job_dir, job_id)?
         if recheck.state != .Running { return recheck }
+        if recheck.pid.is_some() { rec = move recheck }
     } catch {
-        JobError { .. } => {},
+        JobError { .. } => return rec,
     }
     let now = aether_exec.status.unix_ms_now()
     rec.state = .Failed
@@ -302,15 +310,49 @@ pub fn load_job(job_dir: str, job_id: str) -> AsyncJobRecord needs { std.sys.Fs,
     rec
 }
 
+pub fn wait_started_job(job_dir: str, move initial: AsyncJobRecord, timeout_ms: u64, mut pending: Option<i32>) -> AsyncJobRecord needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+    let job_id = initial.id.clone()
+    let pid = (initial.pid ?? 0u32).to_i32()
+    if std.os.windows() || pid <= 1 { return wait_job(job_dir, job_id, .Some(timeout_ms)) ?? initial }
+    let timer = std.time.Timer.start()
+    let backoff: u64 = 1
+    loop {
+        if aether_exec.spawn.try_reap(pid).is_some() {
+            if initial.state.is_terminal() { return initial }
+            return runner_lost(job_dir, job_id, move initial)
+        }
+        let elapsed = timer.elapsed_ms()
+        if initial.state.is_terminal() || elapsed >= timeout_ms {
+            pending = .Some(pid)
+            return initial
+        }
+        let remaining = timeout_ms - elapsed
+        if !aether_exec.spawn.wait_exit_event(pid, std.num.min(remaining, 50)) {
+            std.time.sleep(std.time.millis(std.num.min(remaining, backoff).to_i64()))
+            backoff = std.num.min(backoff * 2, 16)
+        }
+        let latest = try load_job_raw(job_dir, job_id)
+        if move latest is .Ok(record) {
+            if record.state.is_terminal() { initial = move record }
+        }
+        continue
+    }
+}
+
 pub fn wait_job(job_dir: str, job_id: str, timeout_ms: Option<u64>) -> AsyncJobRecord needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { JobError } {
     let started = std.time.Timer.start()
+    let backoff: u64 = 1
     loop {
         let rec = load_job(job_dir, job_id)?
         if rec.state.is_terminal() { return rec }
+        let delay = backoff
         if timeout_ms is .Some(limit) {
-            if started.elapsed_ms() >= limit { return rec }
+            let elapsed = started.elapsed_ms()
+            if elapsed >= limit { return rec }
+            delay = std.num.min(delay, limit - elapsed)
         }
-        std.time.sleep(std.time.millis(50))
+        std.time.sleep(std.time.millis(delay.to_i64()))
+        backoff = std.num.min(backoff * 2, 16)
         continue
     }
 }
@@ -331,19 +373,39 @@ pub fn tail_job_log(job_dir: str, job_id: str, max_lines: u64) -> str needs { st
 }
 
 pub fn format_job_ticket(rec: AsyncJobRecord, elapsed_s: u64) -> str {
+    ticket(rec, elapsed_s, "")
+}
+
+pub fn format_exec_ticket(rec: AsyncJobRecord, elapsed_s: u64) -> str {
+    ticket(rec, elapsed_s, " log=${rec.log_path}")
+}
+
+priv fn ticket(rec: AsyncJobRecord, elapsed_s: u64, log: str) -> str {
     let lines = rec.cmd.lines()
     let first = if lines.len() > 0 { lines[0].clone() } else { "" }
     let preview = first[0..aether_exec.char_end(first, 100)].clone()
-    "[async job=${rec.id} state=${rec.state.as_str()} elapsed=${elapsed_s}s cmd=`$preview`]\nInspect/await with: bg status ${rec.id} | bg wait ${rec.id} | bg tail ${rec.id} | bg kill ${rec.id}"
+    "[async job=${rec.id} state=${rec.state.as_str()} elapsed=${elapsed_s}s cmd=`$preview`$log]\nInspect/await with: bg status ${rec.id} | bg wait ${rec.id} | bg tail ${rec.id} | bg kill ${rec.id}"
 }
 
 pub fn format_job_completion(rec: AsyncJobRecord) -> str {
+    if aether_exec.compact.job_fold_preview(rec.folded_summary, rec.output_hash) is .Some(preview) { return completion(rec, preview) }
+    completion(rec, rec.folded_summary)
+}
+
+pub fn format_settled_exec(rec: AsyncJobRecord) -> str {
+    if rec.state != .Done || rec.exit_code != .Some(0) { return format_job_completion(rec) }
+    if aether_exec.compact.job_fold_preview(rec.folded_summary, rec.output_hash) is .Some(preview) { return completion(rec, preview) }
+    if rec.folded_summary.trim().is_empty() { return "[exit=0, ${rec.elapsed_ms ?? 0}ms]" }
+    rec.folded_summary.clone()
+}
+
+priv fn completion(rec: AsyncJobRecord, summary: str) -> str {
     let exit = rec.exit_code ?? (0 - 1)
     let ms = rec.elapsed_ms ?? 0
     let out = "[async job=${rec.id} state=${rec.state.as_str()} exit=$exit ${ms}ms log=${rec.log_path}]"
-    if !rec.folded_summary.trim().is_empty() {
+    if !summary.trim().is_empty() {
         out.push("\n")
-        out.push(std.text.trim_end(rec.folded_summary))
+        out.push(std.text.trim_end(summary))
     }
     out
 }

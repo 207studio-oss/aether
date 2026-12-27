@@ -179,6 +179,11 @@ aether serve --workspace /path/to/repo
 aether mcp-tools --workspace /path/to/repo
 ```
 
+`aether run` accepts two prompt cache and context options:
+
+- `--cache-ttl <TTL>` sets the Anthropic prompt cache lifetime to `5m` or `1h`. It is unset by default and has no effect on other providers.
+- `--compact-threshold <TOKENS>` sets the proactive compaction threshold. The default is `160000` tokens because compaction resets the prompt cache. Use `0` to disable proactive compaction without disabling recovery from context overflow.
+
 ---
 
 ## Architecture, Multimodal & Security
@@ -222,7 +227,7 @@ PolicyGate is a best-effort command filter, not an isolation boundary: on Linux 
 | | `aether run` (native) | `aether wrap-claude` |
 | --- | --- | --- |
 | Loop & auth | Aether's Rust loop; OAuth / BYOK from the Aether vault | Official `claude` CLI with its own login; Aether only serves the `exec` MCP tool (no credential scraping) |
-| Context | Native compaction at **80k** tokens | Runs **outside** Aether's 80k compaction loop; the stderr meter shows `ctx=` (latest-turn context) next to cumulative `in=`. Automatic **baton-touch** hands off to a fresh `claude` session when `ctx` reaches `--baton-threshold` (default `180000`), up to `--baton-max` times (default `2`; `0` disables either). Once batons are off or used up, a one-time zero-LLM advisory prints at 180k (stderr only, never in the prompt) |
+| Context | `--compact-threshold` defaults to **160k** tokens | Runs **outside** Aether's compaction loop; the stderr meter shows `ctx=` (latest-turn context) next to cumulative `in=`. Automatic **baton-touch** hands off to a fresh `claude` session when `ctx` reaches `--baton-threshold` (default `180000`), up to `--baton-max` times (default `2`; `0` disables either). Once batons are off or used up, a one-time zero-LLM advisory prints at 180k (stderr only, never in the prompt) |
 | Tool execution | Aether `exec` (PolicyGate + Seatbelt) | Same `exec` via `mcp-tools` with a lean **16 KiB / 240-line** output budget (`AETHER_FOLD_MAX_CHARS` / `AETHER_FOLD_MAX_LINES` override it); calls past 30 s report `exec running\|draining\|reaping Ns (last output Ms ago)` from supervisor state |
 | Exit | Deterministic exit + stdout/stderr EOF in text and `--json` modes | Exits when `claude` exits |
 

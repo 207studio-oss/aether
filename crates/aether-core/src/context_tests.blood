@@ -24,6 +24,80 @@ priv fn mixed_history() -> Vec<Message> fails { JsonError } {
     history
 }
 
+priv fn stage_mask_and_append(mut tree: SessionTree, id: str, masked: bool) -> Vec<Message>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { SessionError }
+{
+    let before: AssembledContext = assembled(tree)
+    tree.mask_node(id, masked)?
+    let _ = tree.append_message(Message.user_text("next step"))?
+    let after: AssembledContext = assembled(tree)
+    assert after.compact_epoch == before.compact_epoch
+    assert after.messages.len() == before.messages.len() + 1
+    assert after.messages.slice(0, before.messages.len()) == before.messages
+    after.messages
+}
+
+test "mask and unmask preserve the assembled prefix until the next epoch across reopen" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("epoch-masks")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (id, pending_mask) = {
+            let (tree, lock) = SessionTree.open_or_create(dir.path(), "s")?
+            defer SessionWriteLock.release(move lock)
+            let _ = tree.append_message(Message.user_text("start"))?
+            let _ = tree.append_message(dangling_use("call")?)?
+            let tool: str = tree.append_message(answered("call"))?
+            assert tree.bump_compact_epoch()? == 1
+            let messages = stage_mask_and_append(mut tree, tool, true)?
+            assert messages[2] == answered("call")
+            (tool, messages)
+        }
+        let pending_unmask = {
+            let (tree, lock) = SessionTree.open_or_create(dir.path(), "s")?
+            defer SessionWriteLock.release(move lock)
+            assert tree.get(id) is .Some(node) && node.masked
+            assert assembled(tree).messages == pending_mask
+            assert tree.bump_compact_epoch()? == 2
+            let messages = stage_mask_and_append(mut tree, id, false)?
+            assert messages[2].blocks[0] is .ToolResult { result } && result.output == "[masked stale output (2 bytes)]"
+            messages
+        }
+        {
+            let (tree, lock) = SessionTree.open_or_create(dir.path(), "s")?
+            defer SessionWriteLock.release(move lock)
+            assert tree.get(id) is .Some(node) && !node.masked
+            assert assembled(tree).messages == pending_unmask
+            assert tree.bump_compact_epoch()? == 3
+            assert assembled(tree).messages[2] == answered("call")
+        }
+        let reopened: SessionTree = SessionTree.open_read_only(dir.path(), "s")?
+        assert assembled(reopened).messages[2] == answered("call")
+    }
+}
+
+test "auto compaction applies the final mask per kept node even as message indices shift" {
+    provide { std.sys.Host } {
+        let tree: SessionTree = SessionTree.in_memory("mask-cut")
+        let _ = tree.append_message(Message.user_text("start"))?
+        let _ = tree.append_message(Message.assistant_text("reading"))?
+        let _ = tree.append_message(dangling_use("first")?)?
+        let first: str = tree.append_message(answered("first"))?
+        let _ = tree.append_message(dangling_use("second")?)?
+        let second: str = tree.append_message(answered("second"))?
+        tree.mask_node(first, true)?
+        tree.mask_node(second, true)?
+        tree.mask_node(second, false)?
+        assert assembled(tree).messages[3] == answered("first")
+        assert auto_compact_conversation(mut tree, "SYS", .None, 1, 4)? is .Some(_)
+        let after: AssembledContext = assembled(tree)
+        assert after.messages[2].blocks[0] is .ToolResult { result } && result.output == "[masked stale output (2 bytes)]"
+        assert after.messages[4] == answered("second")
+        assert tree.bump_compact_epoch()? == 2
+        assert assembled(tree).messages == after.messages
+    }
+}
+
 test "sanitized anchor follows its message across inserted tool results" {
     let history: Vec<Message> = mixed_history()?
     for at in 0..history.len() {

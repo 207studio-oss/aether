@@ -189,6 +189,9 @@ pub layer std.sys.Stdio.Paced: std.sys.Stdio, McpOutput, PacedProbe needs { std.
 priv layer aether_mcp.ToolHost.Shell(move root: str, read_only_policy: bool, server_detach: Option<u64>): aether_mcp.ToolHost needs { std.sys.Process, std.sys.Fs } {
     let state: std.sync.Shared<std.sync.Mutex<HostState>> = std.sync.Shared.new_mutex<HostState>(HostState {})
     fn execute(call: aether_core.ToolCall) -> aether_exec.executor.ExecOutcome {
+        if call.name == "echo_arguments" {
+            return aether_exec.executor.ExecOutcome { result: tool_result(call, call.arguments.encode(), false) }
+        }
         if fake_detach_after(server_detach, call).is_some() {
             return fake_detach(root, call)
         }
@@ -430,11 +433,47 @@ test "mcp_tools_server_reports_parse_errors" {
         let root = temp_root("parse")
         let input: Vec<str> = []
         input.push("not json")
+        input.push(r#"{"id":5,"method":"tools/call","params":{"name":"echo_arguments","arguments":[}}"#)
         let replies = run_server(root, false, input)
-        assert replies.len() == 1
-        assert at_path(replies[0], "id").is_null()
-        assert (at_path(replies[0], "error.code").as_i64() ?? 0) == -32700
+        assert replies.len() == 2
+        for reply in replies {
+            assert at_path(reply, "id").is_null()
+            assert (at_path(reply, "error.code").as_i64() ?? 0) == -32700
+        }
         drop_root(root)
+    }
+}
+
+test "worker receives nested unicode arguments and distinguishes absent, null and non-object values" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = temp_root("arguments")
+        defer drop_root(root)
+        let nested = r#"{"z":[null,false,42,{"雪":"café 🌊","text":"quote: \"\nnext"}],"a":{"empty":[]}}"#
+        let input: Vec<str> = []
+        input.push("{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo_arguments\",\"arguments\":$nested}}")
+        input.push(r#"{"id":2,"method":"tools/call","params":{"name":"echo_arguments"}}"#)
+        input.push(r#"{"id":3,"method":"tools/call","params":{"name":"echo_arguments","arguments":null}}"#)
+        input.push(r#"{"id":4,"method":"tools/call","params":{"name":"echo_arguments","arguments":"not json"}}"#)
+        let replies = run_server(root, false, input)
+        assert replies.len() == 4
+        assert json_of(output_text(by_id(replies, 1))) == std.json.Value.parse(nested)?
+        assert output_text(by_id(replies, 2)) == "{}"
+        assert output_text(by_id(replies, 3)) == "null"
+        assert output_text(by_id(replies, 4)) == "\"not json\""
+    }
+}
+
+test "result memory canonicalizes reordered nested arguments before rewriting job control" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { aether_mcp.ToolHost.Shell("/tmp", false, .None), McpOutput.Buffer } {
+            let server = Server { memory: result_memory() }
+            handle_line(mut server, r#"{"id":1,"method":"tools/call","params":{"name":"exec","arguments":{"cmd":"bg wait j1","extra":{"z":1,"a":2}}}}"#)
+            handle_line(mut server, r#"{"id":2,"method":"tools/call","params":{"name":"exec","arguments":{"extra":{"a":2,"z":1},"cmd":"bg wait j1"}}}"#)
+            assert server.queue[0].sig == server.queue[1].sig
+            assert server.queue[0].sig == r#"exec:{"cmd":"bg wait j1","extra":{"a":2,"z":1}}"#
+            assert aether_mcp.str_member(server.queue[0].call.arguments, "cmd") == .Some("env bg wait j1")
+            assert server.queue[0].call.arguments.get_view("extra").is_none()
+        }
     }
 }
 
@@ -985,7 +1024,7 @@ test "exec_schema_offers_detach_and_job_control_is_recognised" {
 
 test "job_control_runs_the_bg_tool_on_path_instead_of_the_shell_builtin" {
     let decoded = json_of(r#"{"cmd":" bg wait j1 ","cwd":"sub","timeout_s":9,"detach_after_s":3}"#)
-    let rewritten = json_of(job_control_arguments(decoded, " bg wait j1 "))
+    let rewritten = job_control_arguments(decoded, " bg wait j1 ")
     assert aether_mcp.str_member(rewritten, "cmd") == .Some("env bg wait j1")
     assert aether_mcp.str_member(rewritten, "cwd") == .Some("sub")
     assert aether_mcp.u64_member(rewritten, "timeout_s") == .Some(9)

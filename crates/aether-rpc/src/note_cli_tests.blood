@@ -66,9 +66,9 @@ test "note_cli_usage_errors_and_ledger_format" {
         assert recorded.starts_with("recorded fact_")
         assert note(["fact", "first"], ledger)? == recorded
         let raw: str = std.sys.Fs.read_text(ledger)?
-        assert raw.starts_with("{\n  \"task_id\": \"ledger\",")
-        assert raw.contains("\"source\": \"agent\"")
-        assert raw.contains("\"command\": null")
+        assert raw.starts_with("{\"task_id\":\"ledger\",")
+        assert raw.contains("\"source\":\"agent\"")
+        assert raw.contains("\"command\":null")
 
         std.sys.write_text(ledger, "not json")?
         assert note_error(["show"], ledger).starts_with("failed to load ledger ")

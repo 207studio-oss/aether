@@ -742,8 +742,23 @@ pub fn SupervisedProcess.next_event(mut p: SupervisedProcess, wait_ms: u64) -> P
                 _ => ?,
             }
         }
-        if now_ns() >= deadline { return .Pending }
-        nap(2)
+        let remaining = deadline - now_ns()
+        if remaining <= 0 { return .Pending }
+        let ms = (remaining.to_u64() + 999999) / 1000000
+        if !p.inline && aether_exec.spawn.poll_readable(p.status_r, -1, ms) { continue }
+        if p.inline && !p.child_exited && aether_exec.spawn.wait_exit_event(p.pid, std.num.min(ms, 5)) { continue }
+        nap(if std.os.windows() { 2 } else { 1 })
+    }
+}
+
+priv fn reap_helper(pid: i32, grace_ms: u64) -> bool needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, aether_exec.win32.Kernel32 } {
+    let timer = std.time.Timer.start()
+    loop {
+        if aether_exec.spawn.try_reap(pid).is_some() { return true }
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= grace_ms { return false }
+        if !aether_exec.spawn.wait_exit_event(pid, grace_ms - elapsed) { nap(1) }
+        continue
     }
 }
 
@@ -751,22 +766,10 @@ pub fn SupervisedProcess.wait_helper_exit(mut p: SupervisedProcess, grace_ms: u6
     p.close_ctrl()
     if std.os.target() is .Windows { return }
     if p.inline || p.helper_done { return }
-    let deadline = now_ns() + grace_ms.to_i64() * 1000000
-    while now_ns() < deadline {
-        if aether_exec.spawn.try_reap(p.pid).is_some() {
-            p.helper_done = true
-            return
-        }
-        nap(5)
-    }
-    let _ = aether_exec.spawn.signal_group(p.pid, 9)
-    let hard = now_ns() + 250000000
-    while now_ns() < hard {
-        if aether_exec.spawn.try_reap(p.pid).is_some() {
-            p.helper_done = true
-            return
-        }
-        nap(5)
+    p.helper_done = reap_helper(p.pid, grace_ms)
+    if !p.helper_done {
+        let _ = aether_exec.spawn.signal_group(p.pid, 9)
+        p.helper_done = reap_helper(p.pid, 250)
     }
 }
 

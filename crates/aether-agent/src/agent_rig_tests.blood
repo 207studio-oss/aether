@@ -41,6 +41,7 @@ pub struct RigState {
     pub requests: Vec<aether_wire.CompletionRequest>
     pub side_requests: Vec<aether_wire.CompletionRequest>
     pub messages: Vec<aether_core.Message>
+    pub auto_compact_keeps: Vec<u64> = []
     pub epoch: u64
     pub checkpoints: Map<str, u64>
     pub snapshots: Map<str, Vec<RigFile>>
@@ -217,7 +218,10 @@ pub layer Wire.Rig(move state: std.sync.Shared<std.sync.Mutex<RigState>>): Wire,
         for m in messages { size += m.to_json().len() }
         aether_core.AssembledContext { system_prompt: system_prompt.clone(), messages, cache_anchor_index: .None, cache_breakpoint_index: .None, prefix_hash: [0u8; 32], wire_prefix_hash: [0u8; 32], prefix_stability_ratio: 1.0, compact_epoch: rig_epoch(state), estimated_tokens: size / 4 }
     }
-    fn auto_compact(system_prompt: str, threshold_tokens: u64, keep_recent: u64) -> Option<aether_core.CompactionResult> fails { SessionError } { .None }
+    fn auto_compact(system_prompt: str, threshold_tokens: u64, keep_recent: u64) -> Option<aether_core.CompactionResult> fails { SessionError } {
+        std.sync.Shared.with_mutex(state, { mut st => st.auto_compact_keeps.push(keep_recent) })
+        .None
+    }
     fn prepare_compaction_snapshot(keep_recent: u64) -> Option<aether_core.CompactionSnapshot> {
         let messages = rig_messages(state)
         if messages.len() <= keep_recent { return .None }

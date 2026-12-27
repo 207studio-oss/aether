@@ -841,3 +841,33 @@ test "an unbounded caller timeout never traps or fires early" {
         assert out.output.contains("done")
     }
 }
+
+test "drain waits for either pipe and continues after the first EOF without losing delayed bytes" {
+    if std.os.windows() { return }
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.Host, std.tasks.PoolTasks, aether_exec.win32.Kernel32 } {
+        let stdout = aether_exec.spawn.open_pipe()?
+        defer aether_exec.spawn.close_fd(stdout.read)
+        let stderr = aether_exec.spawn.open_pipe()?
+        defer aether_exec.spawn.close_fd(stderr.read)
+        aether_exec.supervisor.set_fd_nonblocking(stdout.read)
+        aether_exec.supervisor.set_fd_nonblocking(stderr.read)
+        let out = ShellCapture.new()
+        let err = ShellCapture.new()
+        drain_pipes(stdout.read, stderr.read, mut out, mut err, 1)
+        assert !out.settled() && !err.settled()
+        scope {
+            let writer = fork {
+                let _ = try aether_exec.spawn.write_fd(stdout.write, "first")
+                aether_exec.spawn.close_fd(stdout.write)
+                std.time.sleep(std.time.millis(10))
+                let _ = try aether_exec.spawn.write_fd(stderr.write, "last")
+                aether_exec.spawn.close_fd(stderr.write)
+            }
+            drain_pipes(stdout.read, stderr.read, mut out, mut err, 5000)
+            std.tasks.Task.join_ok(move writer)
+        }
+        assert out.eof && err.eof
+        assert out.data.to_str()? == "first"
+        assert err.data.to_str()? == "last"
+    }
+}

@@ -135,6 +135,29 @@ test "cli parses minimal functional defaults and unlimited flags" {
     assert stop_of(["wrap-claude", "hello", "--unsafe-skip-permissions"]).code == 2
 }
 
+test "run documents Anthropic cache TTL and proactive compaction" {
+    let help: CliStop = stop_of(["run", "--help"])
+    assert help.code == 0
+    assert help.output.contains("--cache-ttl <TTL>")
+    assert help.output.contains("Anthropic only: 5m or 1h")
+    assert help.output.contains("--compact-threshold <TOKENS>")
+    assert help.output.contains("default 160000; 0 disables proactive compaction")
+}
+
+test "run rejects unknown cache TTLs and invalid token thresholds" {
+    for raw in ["", "0", "5M", "60m", "1h "] {
+        let stop: CliStop = stop_of(["run", "hello", "--cache-ttl=$raw"])
+        assert stop.code == 2
+        assert stop.output.contains("--cache-ttl <TTL>")
+        assert stop.output.contains("possible values: 5m, 1h")
+    }
+    for raw in ["", "-1", "1.5", "160k", "unlimited", "18446744073709551616"] {
+        let stop: CliStop = stop_of(["run", "hello", "--compact-threshold=$raw"])
+        assert stop.code == 2
+        assert stop.output.contains("--compact-threshold <TOKENS>")
+    }
+}
+
 test "sandbox arg names round trip through value enum" {
     let variants: Vec<SandboxArg> = SandboxArg.value_variants()
     assert variants.len() == 3

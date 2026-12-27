@@ -2,6 +2,11 @@ namespace aether_supervisor
 
 priv const SIGPIPE: i32 = 13
 priv const SPAWN_CLOEXEC_DEFAULT: i16 = 0x4000i16
+priv const EVFILT_PROC: i16 = -5
+priv const NOTE_EXIT: u32 = 0x80000000u32
+priv const POLL_READABLE: i16 = 1
+priv const LINUX_SIGCHLD: i32 = 17
+priv const EXIT_FALLBACK_MS: u64 = 10
 
 @derive(Copy)
 pub struct SupervisorOptions {
@@ -70,7 +75,7 @@ priv fn reset_and_verify_signals() needs { std.sys.ProcSys } fails { aether_exec
     if std.sys.ProcSys.sigmask(setmask, mut empty, mut old) != 0i32 {
         fail aether_exec.supervisor.SupervisorError { reason: "sigprocmask reset failed" }
     }
-    let sigchld: i32 = if is_linux() { 17i32 } else { 20i32 }
+    let sigchld: i32 = if is_linux() { LINUX_SIGCHLD } else { 20i32 }
     if std.sys.ProcSys.signal(sigchld, 0) == std.u64.MAX {
         fail aether_exec.supervisor.SupervisorError { reason: "sigaction SIGCHLD reset failed" }
     }
@@ -237,6 +242,92 @@ priv fn detach_stdio() needs { std.sys.Fs } {
     }
 }
 
+priv struct ChildWait {
+    fd: i32 = -1,
+    old_mask: std.sys.SigSet = std.sys.SigSet { words: [0; 16] },
+    deadline_ms: u64 = std.u64.MAX,
+    drain_grace_ms: u64 = 50,
+    draining: bool = false,
+    fallback: bool = false,
+}
+
+priv fn watch_exit(pid: i32, mut old_mask: std.sys.SigSet) -> i32 needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    if std.os.target() is .MacOs {
+        provide { std.os.KqueueSys } {
+            let fd = std.os.KqueueSys.kqueue()?
+            errdefer close_raw(fd)
+            let change = std.os.Kevent64.change(pid.to_u64(), EVFILT_PROC, std.os.EV_ADD | std.os.EV_ONESHOT, 0)
+            change.fflags = NOTE_EXIT
+            let _ = std.os.KqueueSys.kevent64_one(fd, change, 1, mut std.os.Kevent64.zero(), 0, 0, .None)?
+            return fd
+        }
+    }
+    if std.os.target() is .Linux {
+        provide { std.os.EpollSys } {
+            let mask = std.sys.SigSet { words: [0; 16] }
+            mask.words[0] = 1u64 << (LINUX_SIGCHLD.to_u64() - 1)
+            let fd = std.os.EpollSys.signalfd(-1, mask, std.os.SFD_NONBLOCK_CLOEXEC)?
+            errdefer close_raw(fd)
+            if std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut mask, mut old_mask) != 0 {
+                fail std.os.Errno { code: std.os.EINVAL }
+            }
+            return fd
+        }
+    }
+    fail std.os.Errno { code: std.os.ENOSYS }
+}
+
+priv fn open_child_wait(pid: i32, spec: aether_exec.supervisor.SpawnSpec) -> ChildWait needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.ProcSys } {
+    let wait = ChildWait { drain_grace_ms: std.num.max(spec.drain_grace_ms, 50) }
+    if spec.timeout_ms > 0 { wait.deadline_ms = std.u64.saturating_add(aether_exec.status.unix_ms_now(), spec.timeout_ms) }
+    wait.fd = watch_exit(pid, mut wait.old_mask) ?? (0i32 - 1i32)
+    wait.fallback = wait.fd < 0
+    if std.os.target() is .Linux {
+        let single = try { std.sys.Fs.list("/proc/self/task")?.len() == 1 } catch { std.sys.IoError { .. } => false }
+        if !single { wait.fallback = true }
+    }
+    wait
+}
+
+priv fn close_child_wait(mut wait: ChildWait) needs { std.sys.Fs, std.sys.ProcSys } {
+    if wait.fd < 0 { return }
+    close_raw(wait.fd)
+    if std.os.target() is .Linux {
+        let mask = std.sys.SigSet { words: [0; 16] }
+        let _ = std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut wait.old_mask, mut mask)
+    }
+}
+
+priv fn child_wait_ms(wait: ChildWait) -> i32 needs { std.sys.Clock } {
+    let remaining = std.u64.saturating_sub(wait.deadline_ms, aether_exec.status.unix_ms_now())
+    let limit = if wait.fallback && !wait.draining { EXIT_FALLBACK_MS } else { std.i32.MAX.to_u64() }
+    std.num.min(limit, remaining).to_i32()
+}
+
+priv enum ChildWake {
+    Input
+    Child
+    Timer
+}
+
+priv fn poll_child(wait: ChildWait, input_fd: i32) -> ChildWake needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    if std.os.target() is .Windows { return .Timer }
+    let fds = std.os.poll_batch(input_fd, POLL_READABLE)
+    let watching = wait.fd >= 0 && !wait.draining
+    if watching { fds.items[1] = std.os.PollFd { fd: wait.fd, events: POLL_READABLE, revents: 0 } }
+    let count = std.ffi.CNfds.from_u64(if watching { 2u64 } else { 1u64 })
+    let n = std.os.Libc.poll(mut fds, count, child_wait_ms(wait))?
+    if n == 0 { return .Timer }
+    if fds.items[0].revents != 0 || !watching || (fds.items[1].revents & POLL_READABLE) == 0 { return .Input }
+    if std.os.target() is .Linux {
+        provide { std.os.EpollSys } {
+            let info = std.os.SignalfdSiginfo { words: [0; 32] }
+            let _ = try std.os.EpollSys.signalfd_read(wait.fd, mut info, 128)
+        }
+    }
+    .Child
+}
+
 priv fn exit_status(event: aether_exec.supervisor.SupervisorEvent) -> Option<u8> {
     match event {
         .Reaped { .. } | .Cancelled { .. } | .TimedOut { .. } => .Some(0u8),
@@ -245,13 +336,17 @@ priv fn exit_status(event: aether_exec.supervisor.SupervisorEvent) -> Option<u8>
     }
 }
 
-priv fn relay_events(opts: SupervisorOptions, mut child: aether_exec.supervisor.SupervisedProcess) -> Option<u8>
+priv fn relay_events(opts: SupervisorOptions, mut child: aether_exec.supervisor.SupervisedProcess, mut wait: ChildWait) -> Option<u8>
     needs { Supervision }
     fails { aether_exec.supervisor.SupervisorError }
 {
     loop {
         match child.next_event(0)? {
             .Event(event) => {
+                if event is .ChildExited {
+                    wait.draining = true
+                    wait.deadline_ms = std.u64.saturating_add(aether_exec.status.unix_ms_now(), wait.drain_grace_ms)
+                }
                 let status: Option<u8> = exit_status(event)
                 emit(opts, event)
                 if status is .Some(_) { return status }
@@ -261,7 +356,7 @@ priv fn relay_events(opts: SupervisorOptions, mut child: aether_exec.supervisor.
     }
 }
 
-priv fn forward_line(opts: SupervisorOptions, line: str, mut child: aether_exec.supervisor.SupervisedProcess) -> Option<u8>
+priv fn forward_line(opts: SupervisorOptions, line: str, mut child: aether_exec.supervisor.SupervisedProcess, mut wait: ChildWait) -> Option<u8>
     needs { Supervision }
     fails { aether_exec.supervisor.SupervisorError }
 {
@@ -269,10 +364,10 @@ priv fn forward_line(opts: SupervisorOptions, line: str, mut child: aether_exec.
         aether_exec.supervisor.SupervisorError { reason } => fail aether_exec.supervisor.SupervisorError { reason: "invalid control command JSON: $reason" }
     }
     child.send_cmd(cmd)?
-    relay_events(opts, mut child)?
+    relay_events(opts, mut child, mut wait)?
 }
 
-priv fn relay_loop(opts: SupervisorOptions, mut ctrl: Ctrl, move pending: Vec<str>, mut child: aether_exec.supervisor.SupervisedProcess) -> u8
+priv fn relay_loop(opts: SupervisorOptions, mut ctrl: Ctrl, move pending: Vec<str>, mut child: aether_exec.supervisor.SupervisedProcess, mut wait: ChildWait) -> u8
     needs { Supervision, std.sys.Poll }
     fails { aether_exec.supervisor.SupervisorError }
 {
@@ -288,7 +383,7 @@ priv fn relay_loop(opts: SupervisorOptions, mut ctrl: Ctrl, move pending: Vec<st
             for line in ctrl.framer.push(ctrl.chunk.view_of())? { queue.push(line.clone()) }
         }
         for line in queue {
-            if forward_line(opts, line, mut child)? is .Some(status) { return status }
+            if forward_line(opts, line, mut child, mut wait)? is .Some(status) { return status }
         }
         queue.clear()
         if closed {
@@ -297,9 +392,12 @@ priv fn relay_loop(opts: SupervisorOptions, mut ctrl: Ctrl, move pending: Vec<st
             }
             child.send_cmd(.Cancel)?
         }
-        if relay_events(opts, mut child)? is .Some(status) { return status }
-        let ignored: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut ctrl.poller, mut ctrl.events, .Some(10000000))
-        if ignored is .Err(_) { std.time.sleep(std.time.millis(10)) }
+        if relay_events(opts, mut child, mut wait)? is .Some(status) { return status }
+        try { let _ = poll_child(wait, ctrl.fd)? } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EINTR { std.time.sleep(std.time.millis(EXIT_FALLBACK_MS.to_i64())) }
+            }
+        }
     }
 }
 
@@ -333,9 +431,11 @@ pub fn supervise(opts: SupervisorOptions) -> u8 needs { Supervision, std.sys.Pol
     if opts.detach_stdio { detach_stdio() }
     let child: aether_exec.supervisor.SupervisedProcess = aether_exec.supervisor.SupervisedProcess.adopt(pid, initial.spec.timeout_ms, initial.spec.cancel_grace_ms, initial.spec.drain_grace_ms)
     defer child.close()
+    let wait = open_child_wait(pid, initial.spec)
+    defer close_child_wait(mut wait)
     emit(opts, aether_exec.supervisor.SupervisorEvent.Spawned)
     let pending: Vec<str> = initial.pending.clone()
-    try { relay_loop(opts, mut ctrl, move pending, mut child)? } catch {
+    try { relay_loop(opts, mut ctrl, move pending, mut child, mut wait)? } catch {
         aether_exec.supervisor.SupervisorError { reason } => {
             child.close_ctrl()
             unconfirmed(opts, reason)

@@ -12,8 +12,6 @@ pub bundle RunnerEffects = {
     aether_exec.supervisor.ProcInfo,
 }
 
-priv const POLL_READABLE: i16 = 1
-
 priv layer JobCancellation(watch_fd: i32): aether_exec.shell.Cancellation needs { std.os.Libc } {
     fn requested() -> bool {
         if std.os.target() is .Windows {
@@ -107,6 +105,17 @@ priv fn supervise_job(launch: aether_exec.supervisor.SpawnSpec, log_raw: i32, wa
     }
     let child: aether_exec.supervisor.SupervisedProcess = aether_exec.supervisor.SupervisedProcess.adopt(pid, launch.timeout_ms, launch.cancel_grace_ms, launch.drain_grace_ms)
     defer child.close()
+    let wait = open_child_wait(pid, launch)
+    defer close_child_wait(mut wait)
+    while wait.fd >= 0 && child_wait_ms(wait) > 0 {
+        try {
+            if std.sys.peek_child_exit(pid)?.is_some() { break }
+            if poll_child(wait, watch_fd)? is .Input { break }
+        } catch {
+            std.os.Errno { code } if code == std.os.EINTR => continue,
+            _ => break,
+        }
+    }
     let status: Option<aether_exec.status.ExecStatusFile> = .None
     let out: aether_exec.shell.ShellCapture = aether_exec.shell.ShellCapture.new()
     let err: aether_exec.shell.ShellCapture = aether_exec.shell.ShellCapture.new()
@@ -197,6 +206,7 @@ pub fn run_bg_runner_main(job_dir: str, job_id: str) -> u8
     let spec: aether_exec.job_client.AsyncJobSpec = try { std.json.decode<aether_exec.job_client.AsyncJobSpec>(raw)? } catch {
         std.json.Bad { .. } => return 1
     }
+    defer prune_jobs_if_due(job_dir)
     let log: str = aether_exec.job_client.log_path(job_dir, job_id)
     let started: u64 = std.sys.Clock.now()
     let runner: u32 = std.sys.Process.pid()
@@ -248,21 +258,133 @@ pub fn run_bg_runner_main(job_dir: str, job_id: str) -> u8
     if exit.code == 0i32 { 0u8 } else { 1u8 }
 }
 
-pub fn list_jobs(job_dir: str) -> Vec<aether_exec.job_client.AsyncJobRecord> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn is_record_name(name: str) -> bool {
+    name.ends_with(".json") && !name.ends_with(".spec.json")
+}
+
+priv fn unread_jobs(job_dir: str, seen: Set<str>) -> Vec<aether_exec.job_client.AsyncJobRecord> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let out: Vec<aether_exec.job_client.AsyncJobRecord> = []
     let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(job_dir)? } catch {
         std.sys.IoError { .. } => return out
     }
     for entry in entries {
-        if !entry.name.ends_with(".json") { continue }
-        let stem: str = entry.name[0..entry.name.len() - 5].clone()
-        if stem.ends_with(".spec") { continue }
+        if !is_record_name(entry.name) { continue }
+        let stem: view str = entry.name[0..entry.name.len() - 5]
+        if seen.contains(stem) { continue }
         try { out.push(aether_exec.job_client.load_job(job_dir, stem)?) } catch {
             aether_exec.job_client.JobError { .. } => continue
         }
     }
     out.sort_by({ a, b => a.started_unix_ms.cmp(b.started_unix_ms) })
     out
+}
+
+pub fn list_jobs(job_dir: str) -> Vec<aether_exec.job_client.AsyncJobRecord> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    unread_jobs(job_dir, Set.new<str>())
+}
+
+priv const HOUR_MS: u64 = 3_600_000
+priv const WEEK_MS: u64 = 604_800_000
+priv const PRUNE_STAMP: str = "aether-job-prune-v1\n"
+
+@derive(Copy)
+pub struct JobPrunePolicy {
+    pub ttl_ms: u64 = WEEK_MS,
+    pub max_finished: u64 = 1000,
+    pub min_interval_ms: u64 = 0,
+}
+
+priv struct FinishedJob {
+    id: str = "",
+    finished_ms: u64 = 0,
+}
+
+priv fn finished_at(job_dir: str, id: str) -> Option<u64> needs { std.sys.Fs } {
+    let rec = try { aether_exec.job_client.load_job_raw(job_dir, id)? } catch {
+        aether_exec.job_client.JobError { .. } => return .None
+    }
+    if rec.id != id || !rec.state.is_terminal() { return .None }
+    rec.finished_unix_ms
+}
+
+priv fn remove_finished_job(job_dir: str, job: FinishedJob) -> bool needs { std.sys.Fs } {
+    let record = std.path.join(job_dir, "${job.id}.json")
+    try {
+        if !(std.sys.Fs.lstat(record)?.kind is .File) { return false }
+        if finished_at(job_dir, job.id) != .Some(job.finished_ms) { return false }
+        for suffix in [".spec.json", ".pid", ".log"] {
+            let path = std.path.join(job_dir, "${job.id}$suffix")
+            try {
+                if !(std.sys.Fs.lstat(path)?.kind is .File) { return false }
+                std.sys.Fs.remove(path)?
+            } catch {
+                std.sys.IoError { kind: .NotFound, .. } => continue,
+                _ => return false,
+            }
+        }
+        std.sys.Fs.remove(record)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn prune_locked(job_dir: str, policy: JobPrunePolicy, now: u64) -> u64 needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(job_dir)? } catch { std.sys.IoError { .. } => return 0 }
+    let jobs: Vec<FinishedJob> = []
+    for entry in entries {
+        if !(entry.kind is .File) || !is_record_name(entry.name) { continue }
+        let id: view str = entry.name[0..entry.name.len() - 5]
+        let .Some(finished_ms) = finished_at(job_dir, id) else { continue }
+        if finished_ms > now { continue }
+        jobs.push(FinishedJob { id: id.to_owned(), finished_ms })
+    }
+    jobs.sort_by({ a, b =>
+        if a.finished_ms == b.finished_ms { std.text.cmp(a.id, b.id) } else { a.finished_ms.cmp(b.finished_ms) }
+    })
+    let excess = std.u64.saturating_sub(jobs.len(), policy.max_finished)
+    let removed: u64 = 0
+    for i in 0..jobs.len() {
+        let age = now - jobs[i].finished_ms
+        let expired = age >= policy.ttl_ms
+        let over_cap = i < excess && age >= HOUR_MS
+        if !expired && !over_cap { break }
+        if remove_finished_job(job_dir, jobs[i]) { removed += 1 }
+    }
+    removed
+}
+
+priv fn stale_prune_stamp(stat: std.sys.Stat, now_ms: u64, interval_ms: u64) -> bool {
+    if !(stat.kind is .File) || stat.len != PRUNE_STAMP.len() || stat.modified.ns < 0 { return false }
+    std.u64.saturating_sub(now_ms, stat.modified.ns.to_u64() / 1000000) >= interval_ms
+}
+
+pub fn prune_finished_jobs(job_dir: str, policy: JobPrunePolicy) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let path = std.path.join(job_dir, ".aether-job-prune")
+        let now = aether_exec.status.unix_ms_now()
+        let create = try {
+            if !stale_prune_stamp(std.sys.Fs.lstat(path)?, now, policy.min_interval_ms) { return 0 }
+            false
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => true,
+            _ => return 0,
+        }
+        let fd = std.sys.Fs.open(path, if create { .ReadWriteCreateNew } else { .ReadWriteNoFollow })?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        let stamp = std.bytes.of_str(PRUNE_STAMP)
+        if !create {
+            let stat = std.sys.Fs.stat_fd(fd)?
+            if !stale_prune_stamp(stat, now, policy.min_interval_ms) || std.sys.Fs.read_exact_at(fd, 0, stat.len)? != stamp { return 0 }
+        }
+        std.sys.Fs.write_all(fd, stamp)?
+        prune_locked(job_dir, policy, now)
+    } catch { std.sys.IoError { .. } => 0 }
+}
+
+priv fn prune_jobs_if_due(job_dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = prune_finished_jobs(job_dir, JobPrunePolicy { min_interval_ms: HOUR_MS })
 }
 
 pub fn kill_job(job_dir: str, job_id: str) -> aether_exec.job_client.AsyncJobRecord
@@ -295,9 +417,10 @@ pub fn collect_newly_completed_jobs(job_dir: str, mut seen: Set<str>) -> Vec<aet
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process }
 {
     let ready: Vec<aether_exec.job_client.AsyncJobRecord> = []
-    for found in list_jobs(job_dir) {
+    let unread = unread_jobs(job_dir, seen)
+    for found in move unread {
         if found.state.is_terminal() && seen.insert(found.id.clone()) {
-            ready.push(found.clone())
+            ready.push(move found)
         }
     }
     ready

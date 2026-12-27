@@ -948,8 +948,13 @@ pub fn drain_pipes(out_fd: i32, err_fd: i32, mut out: ShellCapture, mut err: She
         let _ = pump_pipe(out_fd, mut out)
         let _ = pump_pipe(err_fd, mut err)
         if out.settled() && err.settled() { break }
-        if std.time.wall_ns() >= deadline { break }
-        std.time.sleep(std.time.millis(2))
+        let remaining = deadline - std.time.wall_ns()
+        if remaining <= 0 { break }
+        let stdout = if out.settled() { -1 } else { out_fd }
+        let stderr = if err.settled() { -1 } else { err_fd }
+        if !aether_exec.spawn.poll_readable(stdout, stderr, (remaining.to_u64() + 999999) / 1000000) {
+            std.time.sleep(std.time.millis(2))
+        }
     }
 }
 

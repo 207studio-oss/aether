@@ -26,11 +26,10 @@ pub struct AssembledContext {
 
 pub struct ContextAssembler {
     priv last_hashes: Vec<[u8; 32]>,
-    priv last_applied_epoch: u64,
 }
 
 pub fn ContextAssembler.new() -> ContextAssembler {
-    ContextAssembler { last_hashes: [], last_applied_epoch: 0 }
+    ContextAssembler { last_hashes: [] }
 }
 
 pub fn ContextAssembler.assemble(mut a: ContextAssembler, tree: SessionTree) -> AssembledContext {
@@ -54,11 +53,11 @@ priv fn masked_message(message: Message) -> Message {
     Message { role: message.role, blocks }
 }
 
-priv fn collect_messages(tree: SessionTree, mask_active: bool, mut out: Vec<Message>) -> Option<u64> {
+priv fn collect_messages(tree: SessionTree, mut out: Vec<Message>) -> Option<u64> {
     let window: EmissionWindow = tree.emission_window()
     for at in 0..window.nodes.len() {
         let (message, _) = tree.window_message(window, at)
-        if mask_active && tree.nodes[window.nodes[at]].masked && message.role == .Tool {
+        if message.role == .Tool && tree.epoch_masks[window.nodes[at]] {
             out.push(masked_message(message))
         } else {
             out.push(message.clone())
@@ -71,10 +70,8 @@ pub fn ContextAssembler.assemble_with_system(mut a: ContextAssembler, tree: Sess
     -> AssembledContext
 {
     let chain: Vec<u64> = tree.chain_indices()
-    let current_epoch: u64 = tree.compact_epoch()
-    if current_epoch > a.last_applied_epoch { a.last_applied_epoch = current_epoch }
     let collected: Vec<Message> = []
-    let collected_anchor: Option<u64> = collect_messages(tree, a.last_applied_epoch > 0, mut collected)
+    let collected_anchor: Option<u64> = collect_messages(tree, mut collected)
     let (messages, cache_anchor_index) = sanitize_tool_pairs(collected, collected_anchor)
 
     let hashes: Vec<[u8; 32]> = []
@@ -100,7 +97,7 @@ pub fn ContextAssembler.assemble_with_system(mut a: ContextAssembler, tree: Sess
         cache_breakpoint_index: breakpoint,
         prefix_hash,
         wire_prefix_hash: wire,
-        compact_epoch: current_epoch,
+        compact_epoch: tree.compact_epoch(),
         estimated_tokens: estimated,
         prefix_stability_ratio: stability,
     }

@@ -113,6 +113,8 @@ pub struct SessionTree {
     priv labels: Map<str, str>,
     priv head: Option<str>,
     priv epoch: u64,
+    priv epoch_masks: Vec<bool> = [],
+    priv pending_mask_indices: Vec<u64> = [],
 }
 
 pub linear struct SessionWriteLock {
@@ -794,9 +796,12 @@ priv fn SessionTree.apply_entry(mut t: SessionTree, move entry: JournalEntry) {
             t.head = .Some(node.id.clone())
             t.order.push(node.id.clone())
             if t.index.lookup(node.id) is .Some(i) {
+                if t.nodes[i].masked != node.masked { t.pending_mask_indices.push(i) }
                 t.nodes[i] = node.clone()
             } else {
                 t.index.insert(node.id.clone(), t.nodes.len())
+                if node.masked { t.pending_mask_indices.push(t.nodes.len()) }
+                t.epoch_masks.push(false)
                 t.nodes.push(node.clone())
             }
         },
@@ -804,10 +809,17 @@ priv fn SessionTree.apply_entry(mut t: SessionTree, move entry: JournalEntry) {
             if t.index.contains(head) { t.head = .Some(head.clone()) }
         },
         .Mask { node_id, masked } => {
-            if t.index.lookup(node_id) is .Some(i) { t.nodes[i].masked = masked }
+            if t.index.lookup(node_id) is .Some(i) && t.nodes[i].masked != masked {
+                t.nodes[i].masked = masked
+                t.pending_mask_indices.push(i)
+            }
         },
         .CompactEpoch { epoch } => {
-            if epoch > t.epoch { t.epoch = epoch }
+            if epoch > t.epoch {
+                for i in t.pending_mask_indices { t.epoch_masks[i] = t.nodes[i].masked }
+                t.pending_mask_indices.clear()
+                t.epoch = epoch
+            }
         },
     }
 }

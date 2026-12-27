@@ -26,6 +26,8 @@ priv struct Plan {
     history: u64 = 0
     checks: Vec<str>
     threshold: Option<u64> = .None
+    compaction: aether_core.CompactionPolicy = aether_core.CompactionPolicy {}
+    detach_after_s: Option<u64> = .None
     cancel_after_ms: Option<u64> = .None
 }
 
@@ -249,7 +251,9 @@ priv fn drive_plan(fx: Fixture, plan: Plan, script: std.sync.Shared<std.sync.Mut
     settings.with_supervisor(.InProcess)
     settings.with_ledger_path(.Some(fx.ledger_path.clone()))
     settings.with_job_dir(.Some(std.path.join(fx.root, "jobs")))
-    let executor = share_executor(aether_exec.executor.ToolExecutor.new(move settings, "attempt-1"))
+    let tools = aether_exec.executor.ToolExecutor.new(move settings, "attempt-1")
+    tools.set_default_detach_after(plan.detach_after_s)
+    let executor = share_executor(move tools)
     defer release_executor(move executor)
 
     let identity = try { aether_core.AttemptIdentity.new("s1", "run_1", "turn_1")? } catch { e => fail aether_agent.TurnError { message: e.message() } }
@@ -258,7 +262,7 @@ priv fn drive_plan(fx: Fixture, plan: Plan, script: std.sync.Shared<std.sync.Mut
     let cache_dir = std.path.join(fx.root, "receipt-cache")
     let turn = HostedTurn {
         client: aether_wire.WireClient.new(),
-        config: aether_agent.AgentConfig { provider: "openai", model: "loop-model", max_turns: .Some(8), compaction_threshold_tokens: plan.threshold },
+        config: aether_agent.AgentConfig { provider: "openai", model: "loop-model", max_turns: .Some(8), compaction_threshold_tokens: plan.threshold, compaction: plan.compaction },
         prompt: plan.prompt.clone(),
         media: [],
         receipt_cache: .Some(aether_supervisor.ReceiptCacheClient.new(cache_dir, .None)),
@@ -377,18 +381,39 @@ test "account failover retries the request with a different token" {
     }
 }
 
-test "threshold auto compaction runs through the live session" {
+test "threshold auto compaction keeps the configured recent messages through the live session" {
     provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
         let temp = std.r#test.TempDir.with_prefix("agent-live-auto")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let fx = fixture(temp.path())?
-        let .Some(seen) = run_plan(fx, Plan { prompt: "continue", replies: [says("ok")], keys: ["key-a"], checks: [], history: 8, threshold: .Some(200) })? else {
+        let policy = aether_core.CompactionPolicy { keep_recent_messages: 7 }
+        let .Some(seen) = run_plan(fx, Plan { prompt: "continue", replies: [says("ok")], keys: ["key-a"], checks: [], history: 8, threshold: .Some(200), compaction: policy })? else {
             assert false
             return
         }
         assert seen.failure == ""
         assert seen.requests[0].contains("[COMPACTED_CONTEXT]")
-        assert has_event(seen.events) { e => e is .ContextCompacted { .. } }
+        assert has_event(seen.events) { e => e is .ContextCompacted { compacted_count: 10, .. } }
+    }
+}
+
+test "threshold auto compaction leaves the default recent window intact over multiple steps" {
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
+        let temp = std.r#test.TempDir.with_prefix("agent-live-recent")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let fx = fixture(temp.path())?
+        let replies: Vec<Reply> = [calls("c1", "ctx", "{\"op\":\"status\"}"), says("ok")]
+        let .Some(seen) = run_plan(fx, Plan { prompt: "continue", replies, keys: ["key-a"], checks: [], history: 6, threshold: .Some(200) })? else {
+            assert false
+            return
+        }
+        assert seen.failure == ""
+        assert seen.requests.len() == 2
+        for request in seen.requests {
+            assert request.contains("question 0")
+            assert !request.contains("[COMPACTED_CONTEXT]")
+        }
+        assert !has_event(seen.events) { e => e is .ContextCompacted { .. } }
     }
 }
 
@@ -414,6 +439,24 @@ test "done check blocks the answer until the real shell check passes" {
         assert seen.ledger.checks[1].cmd == "test -f proof.txt"
         assert seen.cached_receipts >= 1
     }
+}
+
+test "forget signals only the dropped stream and wire shutdown closes all remaining waits" {
+    let hub = WireHub.new()
+    defer release_wire_hub(move hub)
+    let request = aether_wire.CompletionRequest { model: "test", system_prompt: "" }
+    let first = std.sync.Shared.with_mutex(hub, { mut h => enqueue(mut h, "openai", request.clone(), .StrictIsolated, .None) })
+    let second = std.sync.Shared.with_mutex(hub, { mut h => enqueue(mut h, "openai", request.clone(), .StrictIsolated, .None) })
+    let .Some(a) = mailbox_for(hub, first) else { assert false; return }
+    defer release_slot(move a)
+    let .Some(b) = mailbox_for(hub, second) else { assert false; return }
+    defer release_slot(move b)
+    forget(hub, first)
+    assert a.dropped.is_cancelled() && std.sync.Shared.with(a.messages, { ch => ch.is_closed() })
+    assert !b.dropped.is_cancelled() && std.sync.Shared.with(b.messages, { ch => !ch.is_closed() })
+    shutdown_wire(hub)
+    assert b.dropped.is_cancelled() && std.sync.Shared.with(b.messages, { ch => ch.is_closed() })
+    assert std.sync.Shared.with_mutex(hub, { mut h => std.sync.Shared.with(h.jobs, { queue => queue.is_closed() }) })
 }
 
 test "cancel interrupts a blocked model stream quickly" {
@@ -445,6 +488,117 @@ test "cancel interrupts a running shell command quickly" {
         assert seen.elapsed_ms < 3500
         assert std.sys.Fs.exists(std.path.join(fx.workspace, "started.txt"))?
         assert !std.sys.Fs.exists(std.path.join(fx.workspace, "late.txt"))?
+    }
+}
+
+priv layer Process.DetachRunner(path: str): std.sys.Process needs { std.sys.Process } {
+    fn self_path() -> str { path.clone() }
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } { std.sys.Process.run_status(cmd)? }
+    fn pid() -> u32 { std.sys.Process.pid() }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { std.sys.Process.kill(pid, sig)? }
+    fn ignore_sigpipe() { std.sys.Process.ignore_sigpipe() }
+    fn exit(code: u8) { std.sys.Process.exit(code) }
+}
+
+priv fn detach_runner(root: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, aether_exec.job_client.JobError } {
+    let record = aether_exec.job_client.AsyncJobRecord { id: "JOBID", cmd: "echo sample", cwd: root.clone(), state: .Done, started_unix_ms: 1, exit_code: .Some(0), log_path: "JOBID.log", folded_summary: "DETACHED_OUTPUT" }
+    aether_exec.job_client.save_job_record(root, "JOBID", record)?
+    let path = std.path.join(root, "runner")
+    std.sys.write_text(path, r#"#!/bin/sh
+set -eu
+cd "$2"
+i=0
+while [ -f hold ] && [ "$i" -lt 100 ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+sed "s/JOBID/$3/g" ../JOBID.json > "$3.tmp"
+mv "$3.tmp" "$3.json"
+"#)?
+    let chmod = std.sys.command("/bin/chmod")
+    chmod.args = ["700", path.clone()]
+    let _ = std.sys.Process.run(chmod)?
+    path
+}
+
+test "default detach returns settled output once and announces only jobs that outlive the window" {
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
+        let temp = std.r#test.TempDir.with_prefix("agent-live-detach")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let fx = fixture(temp.path())?
+        let jobs = std.path.join(fx.root, "jobs")
+        let runner = detach_runner(fx.root)?
+        let blobs = aether_core.BlobStore.new(std.path.join(fx.root, "blobs"))?
+        let settings = aether_exec.executor.ExecSettings.new(fx.workspace, .WorkspaceWrite, .Auto, aether_exec.hook_runner.HookRunner.disabled(), move blobs, .None)?
+        settings.with_job_dir(.Some(jobs.clone()))
+        let executor = aether_exec.executor.ToolExecutor.new(move settings, "attempt-1")
+        executor.set_default_detach_after(.Some(30))
+        provide {
+            Process.DetachRunner(runner),
+            Tools.Exec(share_executor(move executor)),
+            aether_exec.services.SessionOps.Tree(std.sync.Shared.new_mutex(aether_core.SessionTree.in_memory("s1"))),
+            aether_exec.services.TaskJournal.Ledger(std.sync.Shared.new_mutex(aether_core.TaskState.new("s1", "goal"))),
+            aether_exec.services.ReceiptLedger.Memory,
+            aether_exec.services.Approver.AllowAll,
+            aether_exec.services.Seatbelt.Live,
+            aether_exec.shell.Cancellation.Never,
+        } {
+            aether_agent.Tools.mark_completed_jobs_seen()
+            let args = std.json.Value.parse("{\"cmd\":\"echo sample\"}")?
+            let fast = aether_agent.Tools.execute_batch([aether_core.ToolCall { id: "fast", name: "exec", arguments: args.clone() }])
+            assert fast.results.len() == 1
+            assert !fast.results[0].is_error
+            assert std.text.split_views(fast.results[0].output, "DETACHED_OUTPUT").len() == 2
+            assert fast.settled_job_ids.len() == 1
+            assert aether_agent.Tools.new_job_notices().is_empty()
+
+            let hold = std.path.join(jobs, "hold")
+            std.sys.write_text(hold, "")?
+            let slow_args = std.json.Value.parse("{\"cmd\":\"echo sample\",\"detach_after_s\":1}")?
+            let slow = aether_agent.Tools.execute_batch([aether_core.ToolCall { id: "slow", name: "exec", arguments: slow_args }])
+            assert slow.settled_job_ids.is_empty()
+            assert slow.results[0].output.contains("state=running")
+            assert aether_agent.Tools.new_job_notices().is_empty()
+            std.sys.Fs.remove(hold)?
+            let slow_id = ""
+            for job in aether_supervisor.list_jobs(jobs) {
+                if job.id != fast.settled_job_ids[0] {
+                    slow_id = job.id.clone()
+                }
+            }
+            assert !slow_id.is_empty()
+            assert aether_exec.job_client.wait_job(jobs, slow_id, .Some(5000))?.state == .Done
+            let another = aether_agent.Tools.execute_batch([aether_core.ToolCall { id: "fast2", name: "exec", arguments: args }])
+            assert another.settled_job_ids.len() == 1
+            let notices = aether_agent.Tools.new_job_notices()
+            assert notices.len() == 1
+            assert notices[0].contains(slow_id)
+            assert notices[0].contains("DETACHED_OUTPUT")
+            assert aether_agent.Tools.new_job_notices().is_empty()
+        }
+    }
+}
+
+test "the next agent request contains the settled tool result but no async completion" {
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
+        let temp = std.r#test.TempDir.with_prefix("agent-live-settled")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let fx = fixture(temp.path())?
+        let runner = detach_runner(fx.root)?
+        provide { Process.DetachRunner(runner) } {
+            let replies: Vec<Reply> = [shell("c1", "echo sample"), says("ok")]
+            let .Some(seen) = run_plan(fx, Plan { prompt: "run", replies, keys: ["key-a"], checks: [], detach_after_s: .Some(30) })? else {
+                assert false
+                return
+            }
+            assert seen.failure == ""
+            assert seen.requests.len() == 2
+            assert std.text.split_views(seen.requests[1], "DETACHED_OUTPUT").len() == 2
+            assert !seen.requests[1].contains("[async jobs completed]")
+            assert !seen.transcript.contains("[async jobs completed]")
+        }
     }
 }
 
