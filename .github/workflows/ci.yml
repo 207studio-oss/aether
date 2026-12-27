@@ -3,8 +3,16 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '*.md'
+      - 'docs/**'
+      - 'audits/**.md'
   pull_request:
     branches: [main]
+    paths-ignore:
+      - '*.md'
+      - 'docs/**'
+      - 'audits/**.md'
 
 concurrency:
   group: ci-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
@@ -66,16 +74,13 @@ jobs:
       - name: Publish rolling nightly release
         env:
           GH_TOKEN: ${{ github.token }}
+          GIT_HASH: ${{ needs.build.outputs.git_hash }}
         run: |
-          GIT_HASH=$(git rev-parse --short=7 HEAD)
           SUBJECT=$(git log -1 --pretty=%s)
           NOTES=$(printf 'Rolling Blood 0.0.19 CI build from `main` commit `%s` — %s\n\nUpdate to the latest nightly build:\n```sh\naether update --nightly\n```\n' "$GIT_HASH" "$SUBJECT")
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -f nightly "${{ github.sha }}"
           git push -f origin refs/tags/nightly
           if gh release view nightly >/dev/null 2>&1; then
-            gh release delete-asset nightly aether-x86_64-unknown-linux-gnu --yes 2>/dev/null || true
             gh release upload nightly dist/* --clobber
             gh release edit nightly --title "Aether nightly ($GIT_HASH)" --notes "$NOTES" --prerelease
           else

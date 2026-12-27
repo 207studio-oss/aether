@@ -2,11 +2,11 @@
   "checks": [
     {
       "name": "blood-check",
-      "run": ["env", "PATH=/Users/207studio/.blood/toolchains/v0.0.19:/Users/207studio/.blood/bin:/usr/local/bin:/usr/bin:/bin", "blood", "check"]
+      "run": ["sh", ".github/scripts/blood-gate.sh", "check"]
     },
     {
       "name": "blood-test",
-      "run": ["env", "PATH=/Users/207studio/.blood/toolchains/v0.0.19:/Users/207studio/.blood/bin:/usr/local/bin:/usr/bin:/bin", "blood", "test"]
+      "run": ["sh", ".github/scripts/blood-gate.sh", "test"]
     }
   ]
 }

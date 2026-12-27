@@ -1,0 +1,36 @@
+name: Set up Blood and Vein
+description: Install the pinned compiler and reuse Vein and locked packages
+runs:
+  using: composite
+  steps:
+    - name: Install Blood
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      run: |
+        curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.19/tools/install/install.sh
+        sh install.sh --version 0.0.19
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+    - uses: actions/cache@v6
+      id: tools
+      with:
+        path: |
+          ${{ runner.temp }}/bin/vein
+          .blood/pkgs
+        key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/actions/setup-blood/action.yml', 'package.lock') }}
+    - name: Bootstrap Vein 0.1.0
+      if: steps.tools.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      run: |
+        mkdir -p vein-src bin
+        curl -fsSL https://github.com/207studio-oss/vein/archive/ef9634f503d1cf5a5a7e860f53bcff6f2170b8f1.tar.gz | tar -xz -C vein-src --strip-components=1
+        cd vein-src
+        blood pkg fetch
+        blood build --dev vein_cli.main -o "$RUNNER_TEMP/bin/vein"
+    - name: Verify tools and dependencies
+      shell: bash
+      run: |
+        blood --version
+        vein --version
+        blood pkg fetch
