@@ -72,13 +72,19 @@ jobs:
           PY
           cat manifest.json
       - name: Publish rolling nightly release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GIT_HASH: ${{ needs.build.outputs.git_hash }}
         run: |
           SUBJECT=$(git log -1 --pretty=%s)
           NOTES=$(printf 'Rolling Blood 0.0.19 CI build from `main` commit `%s` — %s\n\nUpdate to the latest nightly build:\n```sh\naether update --nightly\n```\n' "$GIT_HASH" "$SUBJECT")
-          git tag -f nightly "${{ github.sha }}"
+          MAIN_SHA=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+          if [[ "$GITHUB_SHA" != "$MAIN_SHA" ]]; then
+            echo "Skipping nightly for $GITHUB_SHA, main is at $MAIN_SHA"
+            exit 0
+          fi
+          git tag -f nightly "$GITHUB_SHA"
           git push -f origin refs/tags/nightly
           if gh release view nightly >/dev/null 2>&1; then
             gh release upload nightly dist/* --clobber
