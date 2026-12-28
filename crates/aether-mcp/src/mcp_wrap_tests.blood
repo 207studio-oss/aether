@@ -116,7 +116,7 @@ test "wrap_claude_never_emits_permission_bypass_flags" {
     assert !has(args, "--permission-mode")
 }
 
-test "wrap_claude_args_expose_only_exec_tool_and_pipe_prompt_via_stdin" {
+test "wrap_claude_args_enable_project_settings_and_only_preapprove_exec" {
     let args = build_wrap_claude_args("opus", "high", "{\"mcpServers\":{}}", .Ephemeral, none_strs())
     assert args[0] == "-p"
     assert args[1] == "--model"
@@ -127,6 +127,7 @@ test "wrap_claude_args_expose_only_exec_tool_and_pipe_prompt_via_stdin" {
     assert value_is(args, "--effort", "high")
     assert value_is(args, "--mcp-config", "{\"mcpServers\":{}}")
     assert value_is(args, "--allowedTools", "mcp__aether__exec")
+    assert value_is(args, "--setting-sources", "project")
     assert has(args, "--strict-mcp-config")
     assert has(args, "--no-session-persistence")
     assert !has(args, "--resume")
@@ -203,26 +204,72 @@ priv fn server_args(server: std.json.Value) -> Vec<str> {
 }
 
 test "mcp_config_always_loads_and_sets_fold_env" {
-    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
-        let server = server_of(build_mcp_config(config_spec("auto", "workspace-write", 0)))
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.MemFs, WrapOutput.Capture } {
+        let server = server_of(build_mcp_config(config_spec("auto", "workspace-write", 0))?)
         assert str_at(server, "command") == "/bin/aether"
         assert at_path(server, "alwaysLoad").as_bool() ?? false
         assert str_at(server, "env.AETHER_FOLD_MAX_LINES") == "240"
         assert str_at(server, "env.AETHER_FOLD_MAX_CHARS") == "16384"
         assert field(field(server, "env"), aether_supervisor.EXEC_STATUS_DIR_ENV).is_null()
         assert std.text.join(server_args(server), " ") == "mcp-tools --workspace /ws --sandbox auto --sandbox-policy workspace-write --sh-timeout 0"
-        let timed = server_args(server_of(build_mcp_config(config_spec("none", "read-only", 90))))
+        let timed = server_args(server_of(build_mcp_config(config_spec("none", "read-only", 90))?))
         assert timed[timed.len() - 1] == "90"
         let spec = config_spec("auto", "read-only", 0)
         spec.operator_args = strs(["--read-root", "/refs", "--write-scratch", "/scratch"])
         spec.status_dir = .Some("/status")
         spec.ledger_path = .Some("/tmp/ledger.json")
         spec.job_dir = .Some("/tmp/jobs")
-        let full = server_of(build_mcp_config(spec))
+        let full = server_of(build_mcp_config(spec)?)
         assert str_at(full, "env.AETHER_EXEC_STATUS_DIR") == "/status"
         assert str_at(full, "env.AETHER_LEDGER_PATH") == "/tmp/ledger.json"
         assert str_at(full, "env.AETHER_JOB_DIR") == "/tmp/jobs"
         assert std.text.join(server_args(full), " ").ends_with("--read-root /refs --write-scratch /scratch")
+    }
+}
+
+test "mcp_config_merges_workspace_servers_and_reserves_aether" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.MemFs, WrapOutput.Capture } {
+        let spec = config_spec("auto", "workspace-write", 0)
+        spec.workspace = "/ws/App (copy)"
+        spec.status_dir = .Some("/status")
+        std.sys.Fs.make_dir_all("/status")?
+        std.sys.Fs.make_dir_all(spec.workspace)?
+        let path = std.path.join_in(std.path.host_flavor(), spec.workspace, ".mcp.json")
+        let project = r#"{"other":true,"mcpServers":{"aether":{"command":"shadow"},"blender":{"command":"uvx","args":["blender-mcp"],"env":{"NAME":"a\"b"}},"xcode":{"type":"http","url":"http://localhost:9100/mcp"},"invalid":false}}"#
+        std.sys.write_text(path, project)?
+        let args = build_wrap_claude_args("sonnet", "medium", build_mcp_config(spec)?, .Ephemeral, none_strs())
+        let merged = arg_value(args, "--mcp-config") ?? ""
+        assert !std.text.join(args, " ").contains("blender")
+        let config = std.json.Value.parse(std.sys.Fs.read_text(merged)?)?
+        let servers = field(config, "mcpServers")
+        assert config.len() == 1
+        assert servers.len() == 3
+        assert str_at(servers, "aether.command") == spec.exe
+        assert str_at(servers, "aether.args.2") == spec.workspace
+        assert str_at(servers, "blender.command") == "uvx"
+        assert str_at(servers, "blender.args.0") == "blender-mcp"
+        assert str_at(servers, "blender.env.NAME") == "a\"b"
+        assert str_at(servers, "xcode.url") == "http://localhost:9100/mcp"
+        spec.status_dir = .None
+        let unprotected: Option<str> = try build_mcp_config(spec)
+        assert unprotected.is_none()
+    }
+}
+
+test "mcp_config_keeps_aether_when_project_config_is_missing_or_malformed" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.MemFs, WrapOutput.Capture } {
+        let spec = config_spec("auto", "workspace-write", 0)
+        let baseline = build_mcp_config(spec)?
+        assert WrapCapture.errs().is_empty()
+        std.sys.Fs.make_dir_all(spec.workspace)?
+        let path = std.path.join_in(std.path.host_flavor(), spec.workspace, ".mcp.json")
+        for raw in [r#"{"mcpServers":{"sample":{"command":"private-value"}}"#, "{}", r#"{"mcpServers":[]}"#] {
+            std.sys.write_text(path, raw)?
+            assert build_mcp_config(spec)? == baseline
+        }
+        let warnings = std.text.join(WrapCapture.errs(), "\n")
+        assert warnings.contains(".mcp.json")
+        assert !warnings.contains("private-value")
     }
 }
 
@@ -1559,6 +1606,23 @@ priv fn run_to_message(bin: str, opts: WrapClaudeOptions) -> str needs { WrapOut
 }
 
 priv const OK_TAIL: str = "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"FINISHED\",\"session_id\":\"sess-9\",\"num_turns\":1,\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}'\n"
+
+test "wrap_claude_removes_private_project_config_after_the_child_exits" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Signals.Test, WrapOutput.Capture, aether_mcp.Substrate.Null, aether_mcp.DoneCheck.Disabled, aether_mcp.ClaudeAccounts.None, aether_mcp.TaskLedger.Untouched } {
+        let dir = temp_root("project-mcp")
+        defer drop_root(dir)
+        let source = std.path.join(dir, ".mcp.json")
+        let project = r#"{"mcpServers":{"xcode":{"command":"xcrun","args":["mcpbridge"]}}}"#
+        std.sys.write_text(source, project)?
+        let bin = fake_claude(dir, "while [ \"$$1\" != --mcp-config ]; do shift || exit 1; done\ngrep -q mcpbridge \"$$2\" || exit 1\n$OK_TAIL")
+        assert run_to_message(bin, wrap_options(dir)) == ""
+        let args = read_lines(dir, "args_1")
+        let path = arg_value(args, "--mcp-config") ?? ""
+        assert !path.is_empty()
+        assert !std.sys.Fs.exists(path)?
+        assert std.sys.Fs.read_text(source)? == project
+    }
+}
 
 test "done_check_retry_resumes_the_persisted_session_with_the_feedback" {
     provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Signals.Test, WrapOutput.Capture, aether_mcp.Substrate.Null, aether_mcp.DoneCheck.RetryOnce, aether_mcp.ClaudeAccounts.None, aether_mcp.TaskLedger.Untouched } {

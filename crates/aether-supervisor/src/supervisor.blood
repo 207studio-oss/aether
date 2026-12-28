@@ -223,8 +223,9 @@ priv fn spawn_supervised(spec: aether_exec.supervisor.SpawnSpec, stdio: [i32; 3]
     let envp: Vec<str> = []
     for pair in spec.env { envp.push("${pair[0]}=${pair[1]}") }
     let program: str = resolve_program(spec)
+    let rc = aether_exec.spawn.set_cwd(mut actions, spec.cwd)
+    if rc != 0 { fail aether_exec.supervisor.SupervisorError { reason: os_error_text(rc) } }
     let code: i32 = try {
-        let _ = std.sys.ProcSys.actions_dir(mut actions, spec.cwd)?
         std.sys.ProcSys.spawn_attrs(mut pid, program, .Some(actions), .Some(attrs), argv, envp)?
     } catch {
         std.os.Errno { code } => code

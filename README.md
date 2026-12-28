@@ -262,6 +262,8 @@ Use `lens view vis:HASH` with the short ID from a receipt to recall a stored ima
 | Browser OAuth launch | `open` | `xdg-open` | `rundll32 url.dll,FileProtocolHandler` |
 | Verified test suite | **736/736 passing** (macOS arm64, Blood 0.0.19) | **736/736 passing** (Linux x86_64, Blood 0.0.19) | CI native link + `doctor` + `bench` |
 
+Linux builds use `posix_spawn_file_actions_addchdir_np` to set the child's working directory. On GNU/Linux this symbol requires glibc 2.29 or later.
+
 PolicyGate is a best-effort command filter, not an isolation boundary: on Linux and Windows there is no OS-level sandbox, so use `--sandbox-policy read-only` as a guard rail rather than a security guarantee.
 
 ### Native `aether run` vs `aether wrap-claude` (honest)
@@ -291,7 +293,7 @@ PolicyGate is a best-effort command filter, not an isolation boundary: on Linux 
 | Capability line | Meaning |
 | --- | --- |
 | `read-only · Seatbelt enforced` | Seatbelt denies all writes except `/dev/null` and the private per-session scratch |
-| `workspace-write · Seatbelt enforced` | Writes limited to the workspace and `/tmp`; `.aether`, `.git/hooks`, `.git/config` stay denied |
+| `workspace-write · Seatbelt enforced` | Shells can write to the workspace, `/tmp`, [toolchain caches](./docs/CLI.md#kernel-os-seatbelt-boundaries-macos), and the Git common directory, including its config. Seatbelt still protects `.aether`, Git hooks, the vault, and Cargo credentials. |
 | `full-access · Seatbelt vault guard only` | Only the Aether vault is denied |
 | `read-only · command filtering only · no OS isolation` | `--sandbox none`, Linux, or Windows: best-effort PolicyGate filter, not a boundary |
 | `<policy> · Seatbelt unavailable · strict mode refuses exec` | `--sandbox strict` fails closed and never falls back to unsandboxed execution |

@@ -14,7 +14,7 @@ priv fn outcome(gate: PolicyGate, path: str, is_write: bool) -> str needs { std.
     }
 }
 
-priv fn profile(ws: str, policy: SandboxPolicy, vault: Option<str>, scratch: Option<str>) -> str needs { std.sys.Fs } fails { PolicyError, SandboxError } {
+priv fn profile(ws: str, policy: SandboxPolicy, vault: Option<str>, scratch: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } fails { PolicyError, SandboxError } {
     build_macos_sbpl_with_extras(PolicyGate.new(ws, policy, vault)?, scratch, [])?
 }
 
@@ -57,7 +57,7 @@ priv fn sandboxed_status(sbpl: str, script: str) -> bool needs { std.sys.Process
     }
 }
 
-priv fn unsafe_vault_refused(ws: str, policy: SandboxPolicy, vault: str) -> bool needs { std.sys.Fs } fails { PolicyError } {
+priv fn unsafe_vault_refused(ws: str, policy: SandboxPolicy, vault: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { PolicyError } {
     let gate = PolicyGate.new(ws, policy, .Some(vault.clone()))?
     try {
         let _ = build_macos_sbpl_with_extras(gate, .None, [])?
@@ -97,7 +97,8 @@ test "sbpl_with_vault_enforces_strict_boundaries" {
         let sbpl = profile(t.path(), SandboxPolicy.WorkspaceWrite, .Some("${t.path()}/vault"), .None)?
         assert sbpl.contains("(deny file-read*")
         assert sbpl.contains("(deny file-write*")
-        assert sbpl.contains(".git/config")
+        assert sbpl.contains(".git/hooks")
+        assert !sbpl.contains(".git/config")
     }
 }
 
@@ -212,10 +213,10 @@ test "readonly_scratch_overlapping_workspace_vault_or_unsafe_fails_closed" {
         let ws_inner = "$ws/inner"
         let vault_inner = "$vault/inner"
         let outside = "$root/outside"
-        let quoted = "$root/bad\"dir"
-        make_dirs([ws_inner.clone(), vault_inner.clone(), outside.clone(), quoted.clone()])?
+        let unsafe = "$root/bad\ndir"
+        make_dirs([ws_inner.clone(), vault_inner.clone(), outside.clone(), unsafe.clone()])?
         let strict = profile(ws, SandboxPolicy.ReadOnly, .Some(vault.clone()), .None)?
-        let bad: Vec<str> = [ws.clone(), ws_inner.clone(), vault.clone(), vault_inner.clone(), root.clone(), quoted.clone(), "relative/scratch"]
+        let bad: Vec<str> = [ws.clone(), ws_inner.clone(), vault.clone(), vault_inner.clone(), root.clone(), unsafe.clone(), "relative/scratch"]
         for scratch in bad {
             assert profile(ws, SandboxPolicy.ReadOnly, .Some(vault.clone()), .Some(scratch.clone()))? == strict
             assert !readonly_scratch_is_isolated(ws, .Some(vault.clone()), scratch)
@@ -339,10 +340,9 @@ test "sbpl_vault_denies_are_last_and_unsafe_vault_paths_fail" {
         defer t.close()?
         let root = std.sys.Fs.resolve(t.path())?
         let ws = "$root/ws"
-        let quoted = "$root/bad\"vault"
-        let parens = "$root/bad(vault)"
-        make_dirs(["$ws/state/vault", parens.clone()])?
-        std.sys.Fs.symlink(parens, "$root/safe-name")?
+        let unsafe = "$root/bad\nvault"
+        make_dirs(["$ws/state/vault", unsafe.clone()])?
+        std.sys.Fs.symlink(unsafe, "$root/safe-name")?
         let tmp_real = if std.os.target() == std.os.Os.MacOs { "/private/tmp/aether-policy-vault" } else { "/tmp/aether-policy-vault" }
         let placements: Vec<(str, str)> = [("$ws/state/vault", "$ws/state/vault"), ("/tmp/aether-policy-vault", tmp_real)]
         for (vault, real) in placements {
@@ -352,7 +352,7 @@ test "sbpl_vault_denies_are_last_and_unsafe_vault_paths_fail" {
             }
         }
         for policy in [SandboxPolicy.ReadOnly, SandboxPolicy.WorkspaceWrite, SandboxPolicy.FullAccess] {
-            for vault in [quoted.clone(), parens.clone(), "$root/safe-name"] {
+            for vault in [unsafe.clone(), "$root/safe-name"] {
                 assert unsafe_vault_refused(ws, policy, vault)?
             }
         }

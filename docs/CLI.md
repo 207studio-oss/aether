@@ -76,7 +76,9 @@ Timeout flags take whole seconds up to `31536000` (one year). `0` or `unlimited`
 
 ## 2. Claude Code Slim Wrapper (`aether wrap-claude`)
 
-Wraps the official `claude` binary with `--setting-sources "" --strict-mcp-config --disable-slash-commands --no-chrome --tools ""`, replacing stock tool bloat with Aether's single sandboxed `mcp__aether__exec` tool (zero credential scraping).
+The wrapper launches `claude` with `--setting-sources project --strict-mcp-config --disable-slash-commands --no-chrome --tools ""`. It merges `mcpServers` from the workspace's `.mcp.json` with Aether's own server, reserves the name `aether`, and preapproves only `mcp__aether__exec`. If the file is unreadable, malformed, or larger than 1 MiB, the wrapper prints a warning and starts with Aether alone.
+
+Review project settings and MCP commands before running the wrapper in a new workspace. Project servers run separately from Aether's sandboxed shell.
 
 ```sh
 export AETHER_CLAUDE_ACCOUNT_DIRS="/path/acct-1:/path/acct-2:/path/acct-3"
@@ -153,8 +155,10 @@ aether bg kill <job-id>
 | Policy | Writes Allowed | Denied |
 | --- | --- | --- |
 | `read-only` | Private per-session `0700` scratch (`TMPDIR`) + optional `--write-scratch` | Entire workspace, `/tmp`, vault, `$HOME` credentials |
-| `workspace-write` | Workspace + `/tmp` + optional `--write-scratch` | `.aether/`, `.git/hooks`, `.git/config`, vault, `$HOME` credentials |
+| `workspace-write` | Workspace, Git common directory (including `config`), toolchain caches, `/tmp`, optional `--write-scratch` | `.aether/`, Git hooks, vault, Cargo credentials, explicit read roots |
 | `full-access` | Host paths outside vault | Aether encrypted vault |
+
+Under `workspace-write`, Seatbelt permits writes to `$CARGO_HOME`, `~/.cargo`, `~/.rustup`, `~/.npm`, `~/.blood`, `~/.cache`, `~/Library/Caches`, and `~/Library/Developer`. Both Cargo locations protect `credentials` and `credentials.toml` from reads and writes. The Git common directory also applies to linked worktrees and workspaces opened in repository subdirectories.
 
 Use `--sandbox strict` in CI or untrusted swarm pools to fail closed whenever OS-level Seatbelt enforcement is unavailable.
 

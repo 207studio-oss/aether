@@ -26,7 +26,6 @@ pub struct SpawnRequest {
     pub program: str
     pub argv: Vec<str>
     pub env: Vec<str>
-    pub cwd: str = ""
     pub fds: Vec<FdMap>
     pub new_group: bool = false
     pub new_session: bool = false
@@ -127,6 +126,26 @@ pub fn env_entries(overrides: Vec<str>) -> Vec<str> needs { std.sys.Env } {
 }
 
 pub fn spawn(req: SpawnRequest) -> i32 needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+    spawn_with(req, { mut _ => .None })?
+}
+
+pub fn spawn_in(req: SpawnRequest, cwd: str) -> i32 needs { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo } fails { std.sys.IoError } {
+    spawn_with(req, { mut actions =>
+        let rc = set_cwd(mut actions, cwd)
+        if rc == 0 { .None } else { .Some(errno_io(rc, cwd)) }
+    })?
+}
+
+pub fn set_cwd(mut actions: std.sys.SpawnActions, cwd: str) -> i32 needs { aether_exec.supervisor.ProcInfo } {
+    if cwd.is_empty() { return 0 }
+    if std.os.target() is .Windows { return std.os.ENOSYS }
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(cwd) catch { std.Malformed { .. } => return std.os.EINVAL }
+        aether_exec.supervisor.ProcInfo.actions_dir(mut actions, path)
+    }
+}
+
+priv fn spawn_with(req: SpawnRequest, prepare: |mut std.sys.SpawnActions| -> Option<std.sys.IoError>) -> i32 needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
     if std.os.target() is .Windows { fail errno_io(std.os.ENOSYS, req.program) }
     let actions = std.sys.SpawnActions { words: [0u64; 12] }
     let attrs = std.sys.SpawnAttrs { words: [0u64; 48] }
@@ -157,10 +176,7 @@ pub fn spawn(req: SpawnRequest) -> i32 needs { std.os.Libc, std.sys.ProcSys } fa
         let rc = std.sys.ProcSys.actions_dup(mut actions, map.parent, map.child)
         if rc != 0 { fail errno_io(rc, "dup2") }
     }
-    if !req.cwd.is_empty() {
-        let rc = std.sys.actions_dir(mut actions, req.cwd)
-        if rc != 0 { fail errno_io(rc, req.cwd) }
-    }
+    if prepare(mut actions) is .Some(error) { fail error }
 
     let pid = std.sys.SpawnPid { value: 0 }
     let rc = try {

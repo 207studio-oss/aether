@@ -24,7 +24,7 @@ pub enum SandboxConfig {
 priv fn is_sbpl_safe(path: str) -> bool {
     for c in path.chars() {
         let v: u32 = c
-        if v < 32 || (v >= 127 && v <= 159) || v == '"' || v == '\\' || v == '(' || v == ')' || v == ';' {
+        if v < 32 || (v >= 127 && v <= 159) {
             return false
         }
     }
@@ -35,7 +35,7 @@ pub fn sanitize_sbpl_path(path: str) -> str fails { SandboxError } {
     if !is_sbpl_safe(path) {
         fail SandboxError.UnsafePath(path.clone())
     }
-    path.clone()
+    path.replace("\\", "\\\\").replace("\"", "\\\"")
 }
 
 pub fn readonly_scratch_is_isolated(workspace: str, vault_dir: Option<str>, scratch: str) -> bool needs { std.sys.Fs } {
@@ -71,10 +71,65 @@ priv fn push_deny(mut profile: str, verb: str, kind: str, path: str) fails { San
     profile.push("(deny $verb $filter)\n")
 }
 
-priv fn push_control_denies(mut profile: str, base: str) fails { SandboxError } {
-    push_deny(mut profile, "file-write*", "subpath", child_path(base, ".aether"))?
-    push_deny(mut profile, "file-write*", "subpath", child_path(child_path(base, ".git"), "hooks"))?
-    push_deny(mut profile, "file-write*", "literal", child_path(child_path(base, ".git"), "config"))?
+priv fn git_pointer(dir: str, name: str, prefix: str) -> Option<str> needs { std.sys.Fs } {
+    let path = child_path(dir, name)
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 4096) catch { std.sys.IoError { .. } => return .None }
+    let line = std.text.from_utf8_slice(data.view_of()) catch { std.Malformed { .. } => return .None }
+    if !line.starts_with(prefix) { return .None }
+    let target = line[prefix.len()..line.len()].trim_end()
+    if target.is_empty() || !is_sbpl_safe(target) { return .None }
+    try canonical(std.path.join_in(std.path.host_flavor(), dir, target))
+}
+
+priv fn git_common_dir(workspace: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = workspace.clone()
+    loop {
+        let marker = child_path(dir, ".git")
+        let meta: Option<std.sys.Stat> = try std.sys.Fs.lstat(marker)
+        if meta is .Some(info) {
+            if info.kind == .Dir { return .Some(marker) }
+            let .Some(admin) = git_pointer(dir, ".git", "gitdir: ") else { return .None }
+            let .Some(common) = git_pointer(admin, "commondir", "") else { return .None }
+            let .Some(backlink) = git_pointer(admin, "gitdir", "") else { return .None }
+            if !same_path(backlink, marker) || !path_under(admin, child_path(common, "worktrees")) || path_under(workspace, common) {
+                return .None
+            }
+            return .Some(common.clone())
+        }
+        dir = std.path.parent_in(std.path.host_flavor(), dir) catch { std.NotFound { .. } => return .None }
+    }
+}
+
+priv fn env_dir(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(raw) = std.sys.Env.var(name) else { return .None }
+    if !raw.starts_with("/") { return .None }
+    let real = std.sys.Fs.resolve(raw) catch { std.sys.IoError { .. } => return .None }
+    if real == "/" || !is_sbpl_safe(real) { return .None }
+    .Some(real)
+}
+
+priv fn push_toolchain_caches(mut allow: str, mut denies: str) needs { std.sys.Fs, std.sys.Env } fails { SandboxError } {
+    let home = env_dir("HOME")
+    let cargo_dirs: Vec<str> = []
+    if home is .Some(base) {
+        cargo_dirs.push(child_path(base, ".cargo"))
+        for rel in [".rustup", ".npm", ".blood", ".cache", "Library/Caches", "Library/Developer"] {
+            let filter = sbpl_filter("subpath", child_path(base, rel))?
+            allow.push(" $filter")
+        }
+    }
+    if env_dir("CARGO_HOME") is .Some(cargo) {
+        if !(home is .Some(base) && (path_under(base, cargo) || same_path(cargo, child_path(base, ".cargo")))) {
+            cargo_dirs.push(cargo.clone())
+        }
+    }
+    for dir in cargo_dirs {
+        let filter = sbpl_filter("subpath", dir)?
+        allow.push(" $filter")
+        for file in ["credentials", "credentials.toml"] {
+            push_vault_denies(mut denies, child_path(dir, file))?
+        }
+    }
 }
 
 priv fn push_vault_denies(mut profile: str, vault: str) needs { std.sys.Fs } fails { SandboxError } {
@@ -94,7 +149,7 @@ pub fn build_macos_sbpl_with_extras(
     gate: PolicyGate,
     scratch: Option<str>,
     extra_write_dirs: [str],
-) -> str needs { std.sys.Fs } fails { SandboxError } {
+) -> str needs { std.sys.Fs, std.sys.Env } fails { SandboxError } {
     let workspace = PolicyGate.workspace(gate)
     let vault_dir = PolicyGate.vault_dir(gate)
     let operator_allow: str = ""
@@ -133,8 +188,18 @@ pub fn build_macos_sbpl_with_extras(
         SandboxPolicy.WorkspaceWrite => {
             let allow = sbpl_filter("subpath", workspace)?
             allow.push(operator_allow)
+            let denies: str = ""
+            push_deny(mut denies, "file-write*", "subpath", child_path(workspace, ".aether"))?
+            let git = child_path(workspace, ".git")
+            push_deny(mut denies, "file-write*", "subpath", child_path(git, "hooks"))?
+            if git_common_dir(workspace) is .Some(common) && !same_path(common, git) {
+                let filter = sbpl_filter("subpath", common)?
+                allow.push(" $filter")
+                push_deny(mut denies, "file-write*", "subpath", child_path(common, "hooks"))?
+            }
+            push_toolchain_caches(mut allow, mut denies)?
             profile.push("(deny file-write*)\n(allow file-write* $allow (subpath \"/tmp\") (subpath \"/private/tmp\") (literal \"/dev/null\"))\n")
-            push_control_denies(mut profile, workspace)?
+            profile.push(denies)
         },
     }
     for root in PolicyGate.read_roots(gate) {

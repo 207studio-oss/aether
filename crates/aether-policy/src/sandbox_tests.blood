@@ -34,13 +34,14 @@ test "sandbox_config_and_error_wire_forms" {
     assert "${SandboxError.UnsafePath("p")}" == "unsafe path for SBPL profile: p"
 }
 
-test "sbpl_paths_refuse_every_rule_breaking_character" {
-    let unsafe_paths: Vec<str> = ["/a\"b", "/a\\b", "/a\nb", "/a\rb", "/a\0b", "/a(b", "/a)b", "/a;b", "/a\tb", "/a\u{7F}b", "/a\u{85}b"]
+test "sbpl_paths_quote_literals_and_reject_control_characters" {
+    let unsafe_paths: Vec<str> = ["/a\nb", "/a\rb", "/a\0b", "/a\tb", "/a\u{7F}b", "/a\u{85}b"]
     for path in unsafe_paths {
         let got = try { sanitize_sbpl_path(path)? } catch { SandboxError.UnsafePath(_) => "refused" }
         assert got == "refused"
     }
-    assert sanitize_sbpl_path("/Library/Application Support/é")? == "/Library/Application Support/é"
+    assert sanitize_sbpl_path("/Library/Application Support/é (copy)")? == "/Library/Application Support/é (copy)"
+    assert sanitize_sbpl_path("/a\\b\";")? == "/a\\\\b\\\";"
 }
 
 test "seatbelt_probe_reports_the_host" {
@@ -54,8 +55,96 @@ test "sbpl_workspace_write_text_is_exact" {
         let t = std.r#test.TempDir.with_prefix("aether-policy")?
         defer t.close()?
         let ws = std.sys.Fs.resolve(t.path())?
-        let want = "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write* (subpath \"$ws\") (subpath \"/nonexistent-s\") (subpath \"/tmp\") (subpath \"/private/tmp\") (literal \"/dev/null\"))\n(deny file-write* (subpath \"$ws/.aether\"))\n(deny file-write* (subpath \"$ws/.git/hooks\"))\n(deny file-write* (literal \"$ws/.git/config\"))\n(deny file-write* (subpath \"/nonexistent-r\"))\n(deny file-read* (subpath \"/nonexistent-v\"))\n(deny file-write* (subpath \"/nonexistent-v\"))\n"
+        let want = "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write* (subpath \"$ws\") (subpath \"/nonexistent-s\") (subpath \"/tmp\") (subpath \"/private/tmp\") (literal \"/dev/null\"))\n(deny file-write* (subpath \"$ws/.aether\"))\n(deny file-write* (subpath \"$ws/.git/hooks\"))\n(deny file-write* (subpath \"/nonexistent-r\"))\n(deny file-read* (subpath \"/nonexistent-v\"))\n(deny file-write* (subpath \"/nonexistent-v\"))\n"
         let gate = PolicyGate.with_operator_roots(PolicyGate.new(ws, SandboxPolicy.WorkspaceWrite, .Some("/nonexistent-v"))?, ["/nonexistent-r"], .Some("/nonexistent-s"))
-        assert build_macos_sbpl_with_extras(gate, .None, [])? == want
+        provide { std.sys.Env.Empty } {
+            assert build_macos_sbpl_with_extras(gate, .None, [])? == want
+        }
+    }
+}
+
+test "sbpl_workspace_paths_are_literal_even_with_parentheses_and_quotes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        let root = std.sys.Fs.resolve(t.path())?
+        for ws in ["$root/App (copy)", "$root/a\\b\")) (allow file-write*) ;"] {
+            make_dirs(["$ws/.aether"])?
+            let sbpl = profile(ws, .WorkspaceWrite, .None, .None)?
+            let literal = sanitize_sbpl_path(ws)?
+            assert sbpl.contains("(subpath \"$literal\")")
+            if std.os.target() == .MacOs {
+                assert sandboxed_status(sbpl, "echo ok > '$ws/ok'")
+                assert !sandboxed_status(sbpl, "echo no > '$ws/.aether/no'")
+            }
+        }
+    }
+}
+
+test "sbpl_workspace_write_allows_toolchain_caches_but_protects_credentials" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        let root = std.sys.Fs.resolve(t.path())?
+        let home = "$root/home"
+        let cargo = "$root/custom cargo (copy)"
+        let ws = "$root/ws"
+        let caches: Vec<str> = [cargo.clone(), "$home/.cargo", "$home/.rustup", "$home/.npm", "$home/.blood", "$home/.cache", "$home/Library/Caches", "$home/Library/Developer"]
+        make_dirs(caches)?
+        make_dirs([ws.clone()])?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CARGO_HOME", cargo)
+            let sbpl = profile(ws, .WorkspaceWrite, .Some("$home/.cache/vault"), .None)?
+            let ro = profile(ws, .ReadOnly, .None, .None)?
+            for cache in caches {
+                assert sbpl.contains("(subpath \"$cache\")")
+                assert !ro.contains(cache)
+            }
+            assert !sbpl.contains("(subpath \"$home\")")
+            assert sbpl.contains("(deny file-read* (subpath \"$home/.cache/vault\"))")
+            for dir in [cargo.clone(), "$home/.cargo"] {
+                for file in ["credentials", "credentials.toml"] {
+                    assert sbpl.contains("(deny file-read* (subpath \"$dir/$file\"))")
+                    if std.os.target() == .MacOs {
+                        std.sys.write_text("$dir/$file", "private")?
+                        assert !sandboxed_status(sbpl, "cat '$dir/$file'")
+                    }
+                }
+            }
+            if std.os.target() == .MacOs {
+                assert sandboxed_status(sbpl, "echo ok > '$cargo/ok' && echo ok > '$home/Library/Developer/ok'")
+            }
+        }
+    }
+}
+
+test "sbpl_workspace_write_tracks_git_common_dir_from_subdirectories_and_linked_worktrees" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        let root = std.sys.Fs.resolve(t.path())?
+        let repo = "$root/repo (copy)"
+        let common = "$repo/.git"
+        let admin = "$common/worktrees/linked"
+        let linked = "$root/linked"
+        make_dirs(["$repo/src", "$linked/src", "$common/hooks", admin.clone()])?
+        std.sys.write_text("$linked/.git", "gitdir: ../repo (copy)/.git/worktrees/linked\n")?
+        std.sys.write_text("$admin/commondir", "../..\n")?
+        std.sys.write_text("$admin/gitdir", "$linked/.git\n")?
+        for ws in ["$repo/src", "$linked/src"] {
+            let sbpl = profile(ws, .WorkspaceWrite, .None, .None)?
+            assert sbpl.contains("(subpath \"$common\")")
+            assert !sbpl.contains("(subpath \"$repo\")")
+            assert sbpl.contains("(deny file-write* (subpath \"$common/hooks\"))")
+            assert !sbpl.contains("$common/config")
+            assert !profile(ws, .ReadOnly, .None, .None)?.contains(common)
+            if std.os.target() == .MacOs {
+                assert sandboxed_status(sbpl, "echo ok > '$common/config'")
+                assert !sandboxed_status(sbpl, "echo no > '$common/hooks/pre-commit'")
+            }
+        }
+        std.sys.write_text("$admin/commondir", "$root\n")?
+        assert !profile(linked, .WorkspaceWrite, .None, .None)?.contains("(subpath \"$root\")")
     }
 }

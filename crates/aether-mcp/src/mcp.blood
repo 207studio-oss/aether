@@ -8,7 +8,7 @@ Tool:
 - `lens view PATH|vis:HASH`, `lens compare REF CUR`, `lens sheet PATH...` return images inline.
 
 Rules:
-- Use only `mcp__aether__exec`. Batch independent read-only calls in parallel when helpful.
+- Use `mcp__aether__exec` for shell commands and project MCP tools for their specialized tasks. Batch independent read-only calls in parallel when helpful.
 - Detach long commands via `bg start` or `detach_after_s`; verify deliverables before finishing.
 - Do not delete build caches such as `.bench-target` after passing tests.
 - Keep final responses concise.
@@ -631,7 +631,7 @@ priv fn build_wrap_claude_args(
     args.push(model.clone())
     args.push("--effort")
     args.push(effort.clone())
-    for flag in ["--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands", "--no-chrome"] {
+    for flag in ["--setting-sources", "project", "--strict-mcp-config", "--disable-slash-commands", "--no-chrome"] {
         args.push(flag.clone())
     }
     match session_mode {
@@ -689,19 +689,40 @@ pub struct McpConfigSpec {
     pub job_dir: Option<str>,
 }
 
-priv fn json_string_list(items: Vec<str>) -> str {
-    let parts: Vec<str> = []
-    for item in items {
-        parts.push(aether_core.encode_str(item))
+@derive(std.Json)
+priv struct ProjectMcpConfig {
+    @std.Json(rename: "mcpServers")
+    servers: Map<str, std.json.Value>,
+}
+
+priv const MAX_PROJECT_MCP_BYTES: u64 = 1048576
+
+priv fn write_project_servers(mut w: std.json.Writer, workspace: str) -> bool needs { std.sys.Fs, WrapOutput } {
+    let path = std.path.join_in(std.path.host_flavor(), workspace, ".mcp.json")
+    let data = std.sys.Fs.read_regular_bounded(path, MAX_PROJECT_MCP_BYTES) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        std.sys.IoError { kind, .. } => {
+            WrapOutput.err("[aether wrap-claude] warning: cannot read .mcp.json ($kind, limit 1 MiB), using Aether alone")
+            return false
+        },
     }
-    "[${std.text.join(parts, ",")}]"
+    let project = std.json.decode_bytes<ProjectMcpConfig>(data.view_of()) catch {
+        std.json.Bad { .. } => {
+            WrapOutput.err("[aether wrap-claude] warning: invalid .mcp.json, expected an mcpServers object")
+            return false
+        },
+    }
+    let merged = false
+    project.servers.for_each(|name: str, server: std.json.Value| {
+        if name != "aether" && !name.trim().is_empty() && server.is_object() {
+            w.field(name, server)
+            merged = true
+        }
+    })
+    merged
 }
 
-priv fn env_entry(mut parts: Vec<str>, key: str, value: str) {
-    parts.push("${aether_core.encode_str(key)}:${aether_core.encode_str(value)}")
-}
-
-priv fn build_mcp_config(spec: McpConfigSpec) -> str needs { std.sys.Env } {
+priv fn build_mcp_config(spec: McpConfigSpec) -> str needs { std.sys.Env, std.sys.Fs, WrapOutput } fails { WrapError } {
     let server_args = owned_strs(["mcp-tools", "--workspace"])
     server_args.push(spec.workspace.clone())
     server_args.push("--sandbox")
@@ -717,20 +738,45 @@ priv fn build_mcp_config(spec: McpConfigSpec) -> str needs { std.sys.Env } {
     for arg in spec.operator_args {
         server_args.push(arg.clone())
     }
-    let env: Vec<str> = []
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("mcpServers")
+    w.begin_object()
+    w.key("aether")
+    w.begin_object()
+    w.field_bool("alwaysLoad", true)
+    w.field("args", server_args)
+    w.field_str("command", spec.exe)
+    w.key("env")
+    w.begin_object()
     if spec.status_dir is .Some(dir) {
-        env_entry(mut env, aether_supervisor.EXEC_STATUS_DIR_ENV, dir)
+        w.field_str(aether_supervisor.EXEC_STATUS_DIR_ENV, dir)
     }
-    env_entry(mut env, "AETHER_FOLD_MAX_CHARS", resolve_fold_env(std.sys.Env.var("AETHER_FOLD_MAX_CHARS"), FOLD_MAX_CHARS_DEFAULT))
-    env_entry(mut env, "AETHER_FOLD_MAX_LINES", resolve_fold_env(std.sys.Env.var("AETHER_FOLD_MAX_LINES"), FOLD_MAX_LINES_DEFAULT))
+    w.field_str("AETHER_FOLD_MAX_CHARS", resolve_fold_env(std.sys.Env.var("AETHER_FOLD_MAX_CHARS"), FOLD_MAX_CHARS_DEFAULT))
+    w.field_str("AETHER_FOLD_MAX_LINES", resolve_fold_env(std.sys.Env.var("AETHER_FOLD_MAX_LINES"), FOLD_MAX_LINES_DEFAULT))
     if spec.job_dir is .Some(dir) {
-        env_entry(mut env, aether_exec.shell.AETHER_JOB_DIR_ENV, dir)
+        w.field_str(aether_exec.shell.AETHER_JOB_DIR_ENV, dir)
     }
     if spec.ledger_path is .Some(path) {
-        env_entry(mut env, aether_exec.shell.AETHER_LEDGER_PATH_ENV, path)
+        w.field_str(aether_exec.shell.AETHER_LEDGER_PATH_ENV, path)
     }
-    let command = aether_core.encode_str(spec.exe)
-    "{\"mcpServers\":{\"aether\":{\"alwaysLoad\":true,\"args\":${json_string_list(server_args)},\"command\":$command,\"env\":{${std.text.join(env, ",")}}}}}"
+    w.end_object()
+    w.end_object()
+    let merged = write_project_servers(mut w, spec.workspace)
+    w.end_object()
+    w.end_object()
+    let json = w.finish()
+    if !merged { return json }
+    let .Some(dir) = spec.status_dir else {
+        fail WrapError { message: "cannot create private directory for project MCP config" }
+    }
+    let path = std.path.join_in(std.path.host_flavor(), dir, "mcp.json")
+    try {
+        std.sys.write_text(path, json)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail WrapError { message: "write project MCP config: $kind" },
+    }
+    path
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -2690,9 +2736,13 @@ pub fn run_wrap_claude_with(claude_bin: str, opts: WrapClaudeOptions) needs {
         }
         std.path.join_in(std.path.host_flavor(), cwd, opts.workspace)
     }
-    let tmp = if std.os.windows() { aether_exec.windows_temp_dir() } else { std.sys.Env.var("TMPDIR") ?? "/tmp" }
-    let candidate = std.path.join_in(std.path.host_flavor(), tmp, "aether-exec-status-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
-    let made: Option<()> = try std.sys.Fs.make_dir_all(candidate)
+    let candidate = std.path.join_in(std.path.host_flavor(), aether_exec.temp_root(), "aether-exec-status-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
+    let made: Option<()> = try std.sys.Fs.create_dir_mode(candidate, 448)
+    defer {
+        if made.is_some() {
+            let _: Option<()> = try std.sys.Fs.remove_tree(candidate)
+        }
+    }
     let status_dir: Option<str> = .None
     if made.is_some() {
         status_dir = .Some(candidate.clone())
@@ -2708,7 +2758,7 @@ pub fn run_wrap_claude_with(claude_bin: str, opts: WrapClaudeOptions) needs {
         status_dir: status_dir.clone(),
         ledger_path: opts.ledger_path.clone(),
         job_dir: opts.job_dir.clone(),
-    })
+    })?
     let passthrough = filter_claude_passthrough(opts.claude_args)
     if passthrough.len() != opts.claude_args.len() {
         WrapOutput.err("[aether wrap-claude] warning: ignored permission-bypass flags in passthrough claude args")
@@ -2722,9 +2772,6 @@ pub fn run_wrap_claude_with(claude_bin: str, opts: WrapClaudeOptions) needs {
     let launch = Launch { ws_abs, mcp_cfg, passthrough, status_dir }
     let started = std.sys.Clock.now()
     let outcome = supervise_sessions(claude_bin, opts, launch, user_disabled)
-    if launch.status_dir is .Some(dir) {
-        let _: Option<()> = try std.sys.Fs.remove_tree(dir)
-    }
     let failure: Option<str> = match outcome.verdict {
         .Ok => .None,
         .Reported { message } => .Some(message.clone()),

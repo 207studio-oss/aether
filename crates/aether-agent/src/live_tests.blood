@@ -325,6 +325,31 @@ priv fn has_event(events: Vec<aether_agent.AgentEvent>, want: aether_agent.Agent
     false
 }
 
+test "live runner executes in the requested subdirectory without changing the parent directory" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, aether_exec.services.Seatbelt.Off, aether_exec.shell.Cancellation.Never } {
+        let temp = std.r#test.TempDir.with_prefix("agent-runner")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let fx = fixture(temp.path())?
+        let dir = std.path.join(fx.workspace, "App (copy)")
+        std.sys.Fs.make_dir_all(dir)?
+        let parent = std.sys.Fs.resolve(".")?
+        let blobs = aether_core.BlobStore.new(std.path.join(fx.root, "blobs"))?
+        let settings = aether_exec.executor.ExecSettings.new(fx.workspace, .WorkspaceWrite, .None, aether_exec.hook_runner.HookRunner.disabled(), move blobs, .None)?
+        settings.with_supervisor(.InProcess)
+        let executor = share_executor(aether_exec.executor.ToolExecutor.new(move settings, "attempt-1"))
+        let state = std.sync.Shared.new_mutex(aether_core.TaskState.new("s1", "goal"))
+        provide { Runner.Live(move executor, move state, .None) } {
+            let result = aether_agent.exit_hook.Runner.run_shell("pwd -P", .Some(dir.clone()), .Some(5))?
+            assert result.exit_code == 0
+            assert result.output.trim() == dir
+            let invalid = try aether_agent.exit_hook.Runner.run_shell("pwd -P", .Some("$dir\0extra"), .Some(5))
+            assert invalid is .Err(.CancelUnconfirmed(reason)) && reason.starts_with("supervisor start failed:")
+        }
+        assert std.sys.Fs.resolve(".")? == parent
+    }
+}
+
 test "hosted turn writes a real file through the executor and records it" {
     provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
         let temp = std.r#test.TempDir.with_prefix("agent-live-tool")?

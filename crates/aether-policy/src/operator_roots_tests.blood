@@ -20,7 +20,7 @@ test "operator_roots_reject_workspace_vault_credentials_and_overlaps" {
         let ssh = "$home/.ssh"
         let codex = "$home/.codex"
         let file = "$root/file.txt"
-        make_dirs([ws.clone(), vault.clone(), refs.clone(), ssh.clone(), codex.clone(), "$ws/sub", "$refs/nested", "$root/bad(dir)"])?
+        make_dirs([ws.clone(), vault.clone(), refs.clone(), ssh.clone(), codex.clone(), "$ws/sub", "$refs/nested", "$root/bad\ndir"])?
         std.sys.write_text(file, "x")?
         std.sys.write_text("$codex/auth.json", "{}")?
         let link = "$root/refs-link"
@@ -43,7 +43,7 @@ test "operator_roots_reject_workspace_vault_credentials_and_overlaps" {
             assert got.contains(why)
         }
         if std.os.target() == std.os.Os.MacOs {
-            assert authorized("$root/bad(dir)", OperatorRootKind.ReadRoot, guards).contains("unsafe for Seatbelt rules")
+            assert authorized("$root/bad\ndir", OperatorRootKind.ReadRoot, guards).contains("unsafe for Seatbelt rules")
             assert authorized("$home/.SSH", OperatorRootKind.ReadRoot, guards).contains("protected credential path")
             assert authorized("$root/VAULT", OperatorRootKind.ReadRoot, guards).contains("credential vault")
         }

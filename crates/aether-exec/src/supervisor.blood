@@ -21,6 +21,8 @@ pub shareable extern service ProcInfo {
     fn pidinfo(pid: i32, flavor: i32, arg: u64, mut buf: [u8]) -> i32 = "proc_pidinfo";
     @target(os: "linux", os: "macos")
     fn actions_close(mut actions: std.sys.SpawnActions, fd: i32) -> i32 = "posix_spawn_file_actions_addclose";
+    @target(os: "linux", os: "macos")
+    fn actions_dir(mut actions: std.sys.SpawnActions, path: std.ffi.CStr) -> i32 = "posix_spawn_file_actions_addchdir_np";
 }
 
 pub shareable extern service Posix {
@@ -310,7 +312,7 @@ priv fn env_strings(env: Vec<Vec<str>>) -> Vec<str> {
     out
 }
 
-priv fn spawn_piped(program: str, argv: Vec<str>, move env: Vec<str>, cwd: str, pipe_stdin: bool, extra: Vec<aether_exec.spawn.FdMap>, mut p: SupervisedProcess) -> i32 needs { std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } fails { std.sys.IoError } {
+priv fn spawn_piped(program: str, argv: Vec<str>, move env: Vec<str>, cwd: str, pipe_stdin: bool, extra: Vec<aether_exec.spawn.FdMap>, mut p: SupervisedProcess) -> i32 needs { std.os.Libc, std.sys.ProcSys, ProcInfo, aether_exec.win32.Kernel32 } fails { std.sys.IoError } {
     let out = aether_exec.spawn.open_pipe()?
     errdefer aether_exec.spawn.close_fd(out.read)
     defer aether_exec.spawn.close_fd(out.write)
@@ -336,8 +338,8 @@ priv fn spawn_piped(program: str, argv: Vec<str>, move env: Vec<str>, cwd: str, 
     for map in extra { fds.push(map) }
     let args: Vec<str> = []
     for a in argv { args.push(a.clone()) }
-    let request = aether_exec.spawn.SpawnRequest { program: program.clone(), argv: move args, env: move env, cwd: cwd.clone(), fds: move fds, new_group: true }
-    let pid = aether_exec.spawn.spawn(request)?
+    let request = aether_exec.spawn.SpawnRequest { program: program.clone(), argv: move args, env: move env, fds: move fds, new_group: true }
+    let pid = aether_exec.spawn.spawn_in(request, cwd)?
     set_fd_nonblocking(out.read)
     set_fd_nonblocking(err.read)
     p.stdin_fd = parent_in
@@ -575,7 +577,7 @@ priv fn close_stdio(mut p: SupervisedProcess) needs { std.os.Libc, aether_exec.w
     p.stderr_fd = 0 - 1
 }
 
-priv fn start_inline(spec: SpawnSpec, pipe_stdin: bool) -> SupervisedProcess needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock, aether_exec.win32.Kernel32 } fails { SupervisorError } {
+priv fn start_inline(spec: SpawnSpec, pipe_stdin: bool) -> SupervisedProcess needs { std.os.Libc, std.sys.ProcSys, ProcInfo, std.sys.Clock, aether_exec.win32.Kernel32 } fails { SupervisorError } {
     let p = blank_process(true)
     let argv: Vec<str> = [spec.program.clone()]
     for a in spec.args { argv.push(a.clone()) }
