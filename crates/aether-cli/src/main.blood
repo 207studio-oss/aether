@@ -381,6 +381,7 @@ pub fn main() -> u8 {
             aether_exec.supervisor.Posix,
             aether_exec.win32.Kernel32,
             aether_exec.supervisor.ProcInfo,
+            aether_wire.TlsRootsFallback,
             http.DnsLookup,
         } {
             provide { http.Client.Reactor(provider_client_config()) } { run_process() }

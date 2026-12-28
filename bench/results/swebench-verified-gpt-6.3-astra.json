@@ -1,0 +1,106 @@
+{
+  "benchmark": "SWE-bench/SWE-bench_Verified",
+  "grader": "swebench==5.0.2 (official Docker evaluation)",
+  "date": "2026-12-28",
+  "host": "Apple Silicon macOS (ARM64) + Colima Docker",
+  "sampling": {
+    "method": "stratified_random_1_per_repo",
+    "seed": 20261228,
+    "repos": [
+      "psf/requests",
+      "pallets/flask",
+      "pytest-dev/pytest",
+      "pylint-dev/pylint",
+      "django/django",
+      "sympy/sympy"
+    ]
+  },
+  "controls": {
+    "model": "gpt-6.3-astra",
+    "reasoning_effort": "high",
+    "aether_effort_mode": "fixed",
+    "codex_binary": "native ARM64 binary (codex-cli 0.179.0), --ignore-user-config --ignore-rules --no-subagents --ephemeral",
+    "aether_binary": "aether 0.1.0 (3f6f7d1), Blood 0.0.19 --release --opt z",
+    "sandbox": "disabled on both (--dangerously-bypass-approvals-and-sandbox vs --sandbox none)",
+    "order": "interleaved AB/BA/AB/BA/AB/BA",
+    "token_normalization": "OpenAI API total input = uncached + cached on both harnesses"
+  },
+  "summary": {
+    "codex": {
+      "resolved": 5,
+      "total": 6,
+      "resolve_rate_pct": 83.3,
+      "errors": 0,
+      "wall_s_total": 860.3,
+      "avg_peak_rss_mb": 437.8,
+      "total_input_tokens": 2352787,
+      "uncached_input_tokens": 156871,
+      "cached_input_tokens": 2195916,
+      "output_tokens": 13710,
+      "tool_calls": 126
+    },
+    "aether": {
+      "resolved": 5,
+      "total": 6,
+      "resolve_rate_pct": 83.3,
+      "errors": 0,
+      "wall_s_total": 721.0,
+      "avg_peak_rss_mb": 65.7,
+      "total_input_tokens": 864314,
+      "uncached_input_tokens": 92257,
+      "cached_input_tokens": 772057,
+      "output_tokens": 13977,
+      "tool_calls": 97
+    },
+    "ratios": {
+      "total_input_tokens_reduction": "2.72x (-63.3%)",
+      "uncached_input_tokens_reduction": "1.70x (-41.2%)",
+      "avg_peak_rss_reduction": "6.66x (-85.0%)",
+      "wall_time_speedup": "1.19x (-16.2%)"
+    }
+  },
+  "instances": [
+    {
+      "instance_id": "psf__requests-5414",
+      "difficulty": "<15 min fix",
+      "order": "codex_first",
+      "codex": {"resolved": true, "wall_s": 53.3, "peak_rss_mb": 466.3, "tool_calls": 15, "total_input_tokens": 187943, "uncached_input_tokens": 18460, "cached_input_tokens": 169483, "output_tokens": 1213},
+      "aether": {"resolved": true, "wall_s": 43.0, "peak_rss_mb": 72.7, "tool_calls": 11, "total_input_tokens": 29092, "uncached_input_tokens": 7748, "cached_input_tokens": 21344, "output_tokens": 1093}
+    },
+    {
+      "instance_id": "pallets__flask-5014",
+      "difficulty": "<15 min fix",
+      "order": "aether_first",
+      "codex": {"resolved": true, "wall_s": 69.2, "peak_rss_mb": 474.4, "tool_calls": 16, "total_input_tokens": 218978, "uncached_input_tokens": 16538, "cached_input_tokens": 202440, "output_tokens": 1220},
+      "aether": {"resolved": true, "wall_s": 51.1, "peak_rss_mb": 58.6, "tool_calls": 9, "total_input_tokens": 43240, "uncached_input_tokens": 10180, "cached_input_tokens": 33060, "output_tokens": 1027}
+    },
+    {
+      "instance_id": "pytest-dev__pytest-7571",
+      "difficulty": "15 min - 1 hour",
+      "order": "codex_first",
+      "codex": {"resolved": true, "wall_s": 72.5, "peak_rss_mb": 449.5, "tool_calls": 18, "total_input_tokens": 222085, "uncached_input_tokens": 20932, "cached_input_tokens": 201153, "output_tokens": 1652},
+      "aether": {"resolved": true, "wall_s": 76.6, "peak_rss_mb": 51.8, "tool_calls": 14, "total_input_tokens": 69714, "uncached_input_tokens": 12024, "cached_input_tokens": 57690, "output_tokens": 1538}
+    },
+    {
+      "instance_id": "pylint-dev__pylint-8898",
+      "difficulty": "1-4 hours",
+      "order": "aether_first",
+      "codex": {"resolved": false, "wall_s": 227.0, "peak_rss_mb": 366.2, "tool_calls": 34, "total_input_tokens": 800032, "uncached_input_tokens": 41234, "cached_input_tokens": 758798, "output_tokens": 5276},
+      "aether": {"resolved": false, "wall_s": 342.4, "peak_rss_mb": 59.0, "tool_calls": 37, "total_input_tokens": 576730, "uncached_input_tokens": 35658, "cached_input_tokens": 541072, "output_tokens": 7116}
+    },
+    {
+      "instance_id": "django__django-11299",
+      "difficulty": "<15 min fix",
+      "order": "codex_first",
+      "codex": {"resolved": true, "wall_s": 104.7, "peak_rss_mb": 435.5, "tool_calls": 21, "total_input_tokens": 326469, "uncached_input_tokens": 22566, "cached_input_tokens": 303903, "output_tokens": 2077},
+      "aether": {"resolved": true, "wall_s": 123.4, "peak_rss_mb": 65.7, "tool_calls": 13, "total_input_tokens": 61659, "uncached_input_tokens": 12893, "cached_input_tokens": 48766, "output_tokens": 1645}
+    },
+    {
+      "instance_id": "sympy__sympy-22714",
+      "difficulty": "<15 min fix",
+      "order": "aether_first",
+      "codex": {"resolved": true, "wall_s": 333.6, "peak_rss_mb": 435.0, "tool_calls": 22, "total_input_tokens": 597280, "uncached_input_tokens": 37141, "cached_input_tokens": 560139, "output_tokens": 2272},
+      "aether": {"resolved": true, "wall_s": 84.5, "peak_rss_mb": 86.6, "tool_calls": 13, "total_input_tokens": 83879, "uncached_input_tokens": 13754, "cached_input_tokens": 70125, "output_tokens": 1558}
+    }
+  ]
+}

@@ -76,6 +76,7 @@ priv struct MutableState {
     shell_timeout_s: Option<Seconds> = .Some(Seconds { value: 60 })
     detach_after_s: Option<Seconds> = .None
     pending_runners: Vec<i32> = []
+    mutating_detached_jobs: Vec<str> = []
     watch: aether_exec.workspace_watch.WorkspaceFileWatch
     session: aether_exec.shell.ShellSession
 }
@@ -527,7 +528,25 @@ priv fn make_parents(path: str) needs { std.sys.Fs } {
     }
 }
 
-priv fn take_advisory(mut s: MutableState, workspace: str, cwd: str, cmd: str, mutating: bool) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+priv fn reconcile_mutating_detached_jobs(mut s: MutableState, workspace: str, job_dir: Option<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if s.mutating_detached_jobs.is_empty() { return }
+    s.watch.refresh_after_self_mutation(workspace)
+    let .Some(dir) = job_dir else {
+        s.mutating_detached_jobs = []
+        return
+    }
+    let still_running: Vec<str> = []
+    for id in s.mutating_detached_jobs {
+        let loaded: Result<aether_exec.job_client.AsyncJobRecord, aether_exec.job_client.JobError> = try aether_exec.job_client.load_job(dir, id)
+        if loaded is .Ok(rec) && !rec.state.is_terminal() {
+            still_running.push(id.clone())
+        }
+    }
+    s.mutating_detached_jobs = still_running
+}
+
+priv fn take_advisory(mut s: MutableState, workspace: str, cwd: str, cmd: str, mutating: bool, job_dir: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    reconcile_mutating_detached_jobs(mut s, workspace, job_dir)
     let conflicts = s.watch.check_external_conflicts(workspace)
     if !mutating {
         let reread: Set<str> = Set.new()
@@ -602,11 +621,15 @@ priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mu
     let workspace = settings.gate.workspace().clone()
     let cmd_cwd = args.cwd.clone() ?? workspace.clone()
     let mutating = aether_policy.is_mutating_shell_cmd(args.cmd) || args.cmd.contains("apply_patch")
-    let advisory = std.sync.Shared.with_mutex(state, { mut s => take_advisory(mut s, workspace, cmd_cwd, args.cmd, mutating) })
+    let advisory = std.sync.Shared.with_mutex(state, { mut s => take_advisory(mut s, workspace, cmd_cwd, args.cmd, mutating, settings.job_dir) })
     if detach_window(settings, args.cmd, args.detach_after_s) is .Some(secs) && settings.job_dir is .Some(job_dir) {
         if detach(settings, state, call, args, job_dir, secs) is .Some(done) {
             if mutating && (done.settled_job.is_some() || done.detached_job.is_some()) {
-                std.sync.Shared.with_mutex(state, { mut s => absorb_mutation(mut s, workspace, cmd_cwd, args.cmd) })
+                let detached_id = done.detached_job.clone()
+                std.sync.Shared.with_mutex(state, { mut s =>
+                    absorb_mutation(mut s, workspace, cmd_cwd, args.cmd)
+                    if detached_id is .Some(id) { s.mutating_detached_jobs.push(id.clone()) }
+                })
             }
             return with_advisory(move done, advisory)
         }

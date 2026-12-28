@@ -128,6 +128,31 @@ Evaluated across the same **12 Polyglot tasks** on **`claude-sonnet-5-5`** compa
 
 ---
 
+## 3. Official SWE-bench Verified (`swebench==5.0.2` Docker Grader · `gpt-6.3-astra`)
+
+Evaluated on a deterministic, stratified 6-repository sample from [`SWE-bench/SWE-bench_Verified`](https://huggingface.co/datasets/SWE-bench/SWE-bench_Verified) (fixed seed `20261228`, 1 issue each from `psf/requests`, `pallets/flask`, `pytest-dev/pytest`, `pylint-dev/pylint`, `django/django`, `sympy/sympy`; raw record in [`bench/results/swebench-verified-gpt-6.3-astra.json`](./bench/results/swebench-verified-gpt-6.3-astra.json)).
+
+- **Strict apples-to-apples controls:** Identical `gpt-6.3-astra` with locked `reasoning_effort = "high"` (`--effort-mode fixed` on Aether); Codex CLI `0.179.0` invoked via its **native ARM64 binary directly** (bypassing the 95 ms Node wrapper) with `--ignore-user-config --ignore-rules --no-subagents --ephemeral`; interleaved `AB/BA` order; kernel Peak RSS measured via `/usr/bin/time -l`; both harnesses normalized to exact OpenAI API totals (`Total Input = Uncached + Cached`); graded by official `python -m swebench.harness.run_evaluation` (`0` errors).
+
+| Instance (Difficulty) | Engine | Official Docker Grade | Wall Time | Peak RSS | Tools | Total Input | Uncached Input | Output |
+| :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `psf__requests-5414` (`<15m`) | Codex CLI | RESOLVED | 53.3s | 466.3 MB | 15 | 187,943 | 18,460 | 1,213 |
+| | **Aether (`3f6f7d1`)** | **RESOLVED** | **43.0s** | **72.7 MB** | **11** | **29,092** | **7,748** | **1,093** |
+| `pallets__flask-5014` (`<15m`) | Codex CLI | RESOLVED | 69.2s | 474.4 MB | 16 | 218,978 | 16,538 | 1,220 |
+| | **Aether (`3f6f7d1`)** | **RESOLVED** | **51.1s** | **58.6 MB** | **9** | **43,240** | **10,180** | **1,027** |
+| `pytest-dev__pytest-7571` (`15m–1h`) | Codex CLI | RESOLVED | **72.5s** | 449.5 MB | 18 | 222,085 | 20,932 | 1,652 |
+| | **Aether (`3f6f7d1`)** | **RESOLVED** | 76.6s | **51.8 MB** | **14** | **69,714** | **12,024** | **1,538** |
+| `pylint-dev__pylint-8898` (`1–4h`) | Codex CLI | UNRESOLVED | **227.0s** | 366.2 MB | **34** | 800,032 | 41,234 | **5,276** |
+| | **Aether (`3f6f7d1`)** | UNRESOLVED | 342.4s | **59.0 MB** | 37 | **576,730** | **35,658** | 7,116 |
+| `django__django-11299` (`<15m`) | Codex CLI | RESOLVED | **104.7s** | 435.5 MB | 21 | 326,469 | 22,566 | 2,077 |
+| | **Aether (`3f6f7d1`)** | **RESOLVED** | 123.4s | **65.7 MB** | **13** | **61,659** | **12,893** | **1,645** |
+| `sympy__sympy-22714` (`<15m`) | Codex CLI | RESOLVED | 333.6s | 435.0 MB | 22 | 597,280 | 37,141 | 2,272 |
+| | **Aether (`3f6f7d1`)** | **RESOLVED** | **84.5s** | **86.6 MB** | **13** | **83,879** | **13,754** | **1,558** |
+| **TOTAL (6 Repos · 12 Runs)** | Codex CLI (`0.179.0`) | **5/6 (83.3%)** | 860.3s | 437.8 MB avg | 126 | 2,352,787 | 156,871 | **13,710** |
+| **TOTAL (6 Repos · 12 Runs)** | **Aether (`3f6f7d1`)** | **5/6 (83.3%)** | **721.0s (1.19x↑)** | **65.7 MB avg (6.66x↓)** | **97** | **864,314 (2.72x↓)** | **92,257 (1.70x↓)** | 13,977 |
+
+---
+
 ## Quickstart (30 Seconds)
 
 ### 1. Install

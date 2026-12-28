@@ -45,14 +45,17 @@ jobs:
           path: binaries
       - name: Package archives
         run: |
-          mkdir -p dist/raw dist/archives package-mac package-linux package-win
-          cp binaries/aether-aarch64-apple-darwin binaries/aether-x86_64-unknown-linux-gnu binaries/aether-x86_64-pc-windows-msvc.exe dist/raw/
+          mkdir -p dist/raw dist/archives package-mac package-linux package-linux-arm64 package-win
+          cp binaries/aether-aarch64-apple-darwin binaries/aether-x86_64-unknown-linux-gnu binaries/aether-aarch64-unknown-linux-gnu binaries/aether-x86_64-pc-windows-msvc.exe dist/raw/
           cp binaries/aether-aarch64-apple-darwin package-mac/aether
           chmod +x package-mac/aether
           tar -czf dist/archives/aether-aarch64-apple-darwin.tar.gz -C package-mac aether
           cp binaries/aether-x86_64-unknown-linux-gnu package-linux/aether
           chmod +x package-linux/aether
           tar -czf dist/archives/aether-x86_64-unknown-linux-gnu.tar.gz -C package-linux aether
+          cp binaries/aether-aarch64-unknown-linux-gnu package-linux-arm64/aether
+          chmod +x package-linux-arm64/aether
+          tar -czf dist/archives/aether-aarch64-unknown-linux-gnu.tar.gz -C package-linux-arm64 aether
           cp binaries/aether-x86_64-pc-windows-msvc.exe package-win/aether.exe
           zip -j dist/archives/aether-x86_64-pc-windows-msvc.zip package-win/aether.exe
       - name: Generate SHA256SUMS.txt and manifest.json
@@ -78,7 +81,7 @@ jobs:
                   digest, name = parts
                   target = name.removeprefix("aether-").removesuffix(".exe")
                   assets[target] = {"name": name, "sha256": digest}
-          targets = {"aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"}
+          targets = {"aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc"}
           raw = set()
           archives = set()
           for target in targets:
@@ -132,8 +135,8 @@ jobs:
           files = [*dist.glob("archives/*"), *dist.glob("raw/*"),
                    dist / "SHA256SUMS.txt", dist / "manifest.json"]
           expected = {p.name for p in files}
-          if len(files) != 8 or len(expected) != 8 or not all(p.is_file() for p in files):
-              raise SystemExit("Expected 8 distinct release files")
+          if len(files) != 10 or len(expected) != 10 or not all(p.is_file() for p in files):
+              raise SystemExit("Expected 10 distinct release files")
 
           stale_ids = drafts()
           for old_id in stale_ids:

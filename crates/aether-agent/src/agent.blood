@@ -309,7 +309,7 @@ priv fn begin_turn(mut a: AgentLoop, cfg: AgentConfig, user_prompt: str, media: 
     let extra = if cfg.system_prompt is .Some(text) { text.trim() } else { "" }
     let effective_system = if extra.is_empty() { base } else { "$base\n\n$extra" }
     let max_turns: Option<u64> = if cfg.max_turns is .Some(n) && n > 0 { .Some(n) } else { .None }
-    let base_route = ModelRoute { provider: cfg.provider.clone(), model: cfg.model.clone(), effort: cfg.reasoning_effort }
+    let base_route = ModelRoute { provider: cfg.provider.clone(), model: cfg.model.clone(), effort: cfg.reasoning_effort.clone() }
     let gearshift = GearshiftController.new(cfg.reasoning_effort, a.effort_mode).with_routes(move base_route, a.route_orient.clone(), a.route_escalate.clone())
     let snapshots_enabled = a.cow_rollback_enabled && Tools.can_write_workspace()
     Tools.mark_completed_jobs_seen()
@@ -610,7 +610,7 @@ priv fn stream_step(mut a: AgentLoop, st: TurnState, cfg: AgentConfig, step: Ste
             cache_anchor_index: assembled.cache_anchor_index,
             cache_breakpoint_index: assembled.cache_breakpoint_index,
             max_tokens: cfg.max_tokens,
-            reasoning_effort: step.effort,
+            reasoning_effort: step.effort.clone(),
             prompt_cache_key: .Some(cache_key),
             cache_ttl: cfg.cache_ttl.clone(),
             service_tier: cfg.service_tier.clone(),

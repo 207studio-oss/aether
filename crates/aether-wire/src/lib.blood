@@ -15,7 +15,7 @@ pub struct CompletionRequest {
     pub cache_ttl: Option<str> = .None,
 }
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub enum ReasoningEffort {
     None
     Minimal
@@ -23,14 +23,31 @@ pub enum ReasoningEffort {
     Medium
     High
     XHigh
+    Custom { value: str }
+}
+
+priv fn valid_effort_token(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    let first = name.byte(0)
+    if !(first >= 'a' && first <= 'z') { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
 }
 
 pub fn ReasoningEffort.parse(raw: str) -> Option<ReasoningEffort> {
     let name = std.text.ascii_lower_str(raw.trim())
-    for effort in [ReasoningEffort.None, .Minimal, .Low, .Medium, .High, .XHigh] {
-        if effort.wire_name() == name { return .Some(effort) }
-    }
-    .None
+    if !valid_effort_token(name) { return .None }
+    if name == "none" { return .Some(.None) }
+    if name == "minimal" { return .Some(.Minimal) }
+    if name == "low" { return .Some(.Low) }
+    if name == "medium" { return .Some(.Medium) }
+    if name == "high" { return .Some(.High) }
+    if name == "xhigh" { return .Some(.XHigh) }
+    .Some(ReasoningEffort.Custom { value: name })
 }
 
 pub fn ReasoningEffort.wire_name(effort: ReasoningEffort) -> str {
@@ -41,6 +58,7 @@ pub fn ReasoningEffort.wire_name(effort: ReasoningEffort) -> str {
         .Medium => "medium",
         .High => "high",
         .XHigh => "xhigh",
+        .Custom { value } => value.clone(),
     }
 }
 

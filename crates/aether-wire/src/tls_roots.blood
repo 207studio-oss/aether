@@ -1,0 +1,26 @@
+namespace aether_wire
+
+priv fn roots_empty(source: std.sys.RootSource) -> bool {
+    match source {
+        .Pem { bytes } => bytes.is_empty(),
+        .Der { certs, .. } => certs.is_empty(),
+    }
+}
+
+pub fn embedded_tls_roots() -> std.sys.RootSource {
+    std.sys.RootSource.Pem { bytes: std.bytes.Bytes.from_vec(std.bytes.of_str(embedded_root_cas_pem())) }
+}
+
+pub fn resolve_tls_roots() -> std.sys.RootSource needs { std.sys.TlsRoots } {
+    let loaded: Result<std.sys.RootSource, std.sys.IoError> = try std.sys.TlsRoots.system_roots()
+    match loaded {
+        .Ok(source) => if roots_empty(source) { embedded_tls_roots() } else { source },
+        .Err(_) => embedded_tls_roots(),
+    }
+}
+
+pub layer TlsRootsFallback: std.sys.TlsRoots needs { std.sys.TlsRoots } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        resolve_tls_roots()
+    }
+}

@@ -63,6 +63,9 @@ jobs:
 
   linux-build:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.identity.outputs.version }}
+      git_hash: ${{ steps.identity.outputs.git_hash }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-blood
@@ -80,6 +83,7 @@ jobs:
       - name: Test workspace
         run: vein blood test
       - name: Stamp build identity
+        id: identity
         run: sh .github/workflows/identity.sh stamp
       - name: Build Linux x86_64 binary and verify
         run: |
@@ -94,6 +98,53 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: binary-linux
+          path: dist/
+          if-no-files-found: error
+          retention-days: 3
+      - name: Emit Linux arm64 LLVM IR
+        run: |
+          vein blood build aether_cli.main --emit ir --target aarch64-unknown-linux-gnu -o dist-linux-arm64-ir
+      - name: Upload Linux arm64 IR artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-arm64-ir
+          path: dist-linux-arm64-ir/
+          if-no-files-found: error
+          retention-days: 1
+
+  linux-arm64-link-and-test:
+    needs: linux-build
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-arm64-ir
+          path: linux-arm64-ir
+      - name: Link native Linux arm64 binary
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld >/dev/null
+          (cd linux-arm64-ir && CC=clang sh bootstrap.sh)
+          mkdir -p dist
+          cp linux-arm64-ir/blood0 dist/aether-aarch64-unknown-linux-gnu
+          chmod +x dist/aether-aarch64-unknown-linux-gnu
+      - name: Verify native Linux arm64 binary
+        env:
+          EXPECTED: aether ${{ needs.linux-build.outputs.version }} (${{ needs.linux-build.outputs.git_hash }})
+        run: |
+          actual=$(./dist/aether-aarch64-unknown-linux-gnu --version)
+          if [ "$actual" != "$EXPECTED" ]; then
+            echo "binary reports '$actual', expected '$EXPECTED'" >&2
+            exit 1
+          fi
+          ./dist/aether-aarch64-unknown-linux-gnu inspect-prompt
+          ./dist/aether-aarch64-unknown-linux-gnu doctor
+          ./dist/aether-aarch64-unknown-linux-gnu bench
+      - name: Upload Linux arm64 binary
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v7
+        with:
+          name: binary-linux-arm64
           path: dist/
           if-no-files-found: error
           retention-days: 3

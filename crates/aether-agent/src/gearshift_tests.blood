@@ -2,7 +2,7 @@ namespace aether_agent
 
 priv fn check_effort(mut gs: GearshiftController, step: u64, last: Option<StepFeedback>, effort: aether_wire.ReasoningEffort, reason: str) needs { std.test.Asserts } {
     let got = gs.next_effort(step, last)
-    assert got.effort == .Some(effort)
+    assert got.effort == .Some(effort.clone())
     assert got.reason == reason
 }
 

@@ -450,7 +450,7 @@ test "rpc_wrong_typed_and_unknown_params_are_rejected_never_defaulted" {
                     ("session/create", "[\"s-x\"]"),
                     ("turn/cancel", "{\"session_id\":7}"),
                     ("turn/run", "{\"session_id\":\"s-x\",\"prompt\":\"hi\",\"compaction_threshold_tokens\":\"9\"}"),
-                    ("turn/run", "{\"session_id\":\"s-x\",\"prompt\":\"hi\",\"effort\":\"extreme\"}"),
+                    ("turn/run", "{\"session_id\":\"s-x\",\"prompt\":\"hi\",\"effort\":\"bad value\"}"),
                     ("turn/run", "{\"session_id\":\"s-x\",\"prompt\":\"  \"}"),
                     ("turn/run", "{\"session_id\":\"s-x\"}"),
                 ]

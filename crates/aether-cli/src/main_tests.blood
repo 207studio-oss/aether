@@ -493,7 +493,8 @@ test "removed and out of range flags are usage errors" {
             assert stop.code == (if ok { 99u8 } else { 2u8 })
         }
     }
-    assert stop_of(["run", "x", "--reasoning-effort", "enormous"]).code == 2
+    assert stop_of(["run", "x", "--reasoning-effort", "bad value"]).code == 2
+    assert stop_of(["run", "x", "--reasoning-effort", "max"]).code == 99
 }
 
 test "policy names from the environment are parsed once and unknown names fail" {

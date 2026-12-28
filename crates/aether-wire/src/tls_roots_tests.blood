@@ -1,0 +1,39 @@
+namespace aether_wire
+
+priv layer FailingTlsRoots: std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        fail std.sys.io(.NotFound, "/system/etc/security/cacerts")
+    }
+}
+
+priv layer CustomTlsRoots: std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        std.sys.RootSource.Pem { bytes: std.bytes.Bytes.from_vec(std.bytes.of_str("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n")) }
+    }
+}
+
+test "resolve_tls_roots_falls_back_on_missing_system_store" {
+    provide { FailingTlsRoots } {
+        let resolved = resolve_tls_roots()
+        assert resolved is .Pem { bytes } && bytes.len() > 50_000
+        if resolved is .Pem { bytes } {
+            let text = std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => "" }
+            assert text.contains("-----BEGIN CERTIFICATE-----")
+            assert text.contains("-----END CERTIFICATE-----")
+        }
+    }
+}
+
+test "resolve_tls_roots_falls_back_on_empty_system_store" {
+    provide { std.sys.TlsRoots.Empty } {
+        let resolved = resolve_tls_roots()
+        assert resolved is .Pem { bytes } && bytes.len() > 50_000
+    }
+}
+
+test "resolve_tls_roots_preserves_nonempty_system_store" {
+    provide { CustomTlsRoots } {
+        let resolved = resolve_tls_roots()
+        assert resolved is .Pem { bytes } && bytes.len() < 100
+    }
+}

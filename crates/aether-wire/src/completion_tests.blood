@@ -224,11 +224,13 @@ test "provider_errors_classify_numeric_string_and_google_codes" {
 }
 
 test "reasoning_effort_parses_to_a_closed_set" {
-    for name in ["none", "minimal", "low", "medium", "high", "xhigh"] {
+    for name in ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "future_tier-2"] {
         assert ReasoningEffort.parse(name) is .Some(effort) && effort.wire_name() == name
     }
     assert ReasoningEffort.parse(" High ") == .Some(.High)
-    assert ReasoningEffort.parse("turbo") == .None
+    assert ReasoningEffort.parse(" MAX ") == .Some(ReasoningEffort.Custom { value: "max" })
+    assert ReasoningEffort.parse("") == .None
+    assert ReasoningEffort.parse("bad value") == .None
 }
 
 test "request_options_map_natively_or_are_refused" {

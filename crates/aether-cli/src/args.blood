@@ -672,7 +672,7 @@ priv fn daemon_idle_of(p: Parsed) -> std.time.Duration fails { CliStop } {
 priv fn reasoning_of(p: Parsed) -> Option<aether_wire.ReasoningEffort> fails { CliStop } {
     let .Some(raw) = p.opt("reasoning-effort") else { return .None }
     let .Some(found) = aether_wire.ReasoningEffort.parse(raw) else {
-        fail bad_choice("reasoning-effort", raw, "none, minimal, low, medium, high, xhigh")
+        fail bad_choice("reasoning-effort", raw, "non-empty ASCII effort name (e.g. low, medium, high, xhigh, max, or any provider-supported value)")
     }
     .Some(found)
 }

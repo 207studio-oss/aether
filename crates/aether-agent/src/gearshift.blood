@@ -86,16 +86,23 @@ pub struct GearshiftController {
 }
 
 priv fn tier_down(ceiling: aether_wire.ReasoningEffort) -> aether_wire.ReasoningEffort {
-    if ceiling == .XHigh { .High } else if ceiling == .High { .Medium } else { .Low }
+    match ceiling {
+        .Custom { .. } | .XHigh => .High,
+        .High => .Medium,
+        _ => .Low,
+    }
 }
 
 priv fn orient_tier(ceiling: aether_wire.ReasoningEffort) -> aether_wire.ReasoningEffort {
-    if ceiling == .XHigh || ceiling == .High { .Medium } else { .Low }
+    match ceiling {
+        .Custom { .. } | .XHigh | .High => .Medium,
+        _ => .Low,
+    }
 }
 
 pub fn GearshiftController.new(ceiling: Option<aether_wire.ReasoningEffort>, mode: EffortMode) -> GearshiftController {
     GearshiftController {
-        ceiling,
+        ceiling: ceiling.clone(),
         mode,
         consecutive_failures: 0,
         synthesis_done: false,
@@ -119,7 +126,7 @@ pub fn GearshiftController.with_routes(move g: GearshiftController, move base: M
 pub fn GearshiftController.next_route(mut g: GearshiftController, step: u64, last: Option<StepFeedback>) -> StepRoute {
     let choice = g.next_effort(step, last)
     let reason = choice.reason.clone()
-    let fallback = if g.base_route is .Some(base) { base.clone() } else { ModelRoute { provider: "", model: "", effort: choice.effort } }
+    let fallback = if g.base_route is .Some(base) { base.clone() } else { ModelRoute { provider: "", model: "", effort: choice.effort.clone() } }
     let chosen = if reason == "init_orient" || reason == "early_orient" || reason == "cruise" {
         if g.orient_route is .Some(route) { route.clone() } else { fallback }
     } else if reason == "synthesis_pivot" || reason == "escalate_recovery" || reason == "escalate_failure" || reason == "recovery_verify" || reason == "post_impl_audit" || reason == "periodic_audit" {
@@ -132,7 +139,7 @@ pub fn GearshiftController.next_route(mut g: GearshiftController, step: u64, las
         let count = g.route_counts.lookup(label) ?? 0
         g.route_counts.insert(label, count + 1)
     }
-    let effort: Option<aether_wire.ReasoningEffort> = if chosen.effort is .Some(own) { .Some(own) } else { choice.effort }
+    let effort: Option<aether_wire.ReasoningEffort> = if chosen.effort is .Some(own) { .Some(own.clone()) } else { choice.effort.clone() }
     StepRoute { provider: chosen.provider.clone(), model: chosen.model.clone(), effort, reason }
 }
 
@@ -145,10 +152,10 @@ pub fn GearshiftController.next_effort(mut g: GearshiftController, step: u64, la
     if g.mode == .Fixed || ceil == .Low || ceil == .None || ceil == .Minimal {
         let reason = if g.mode == .Fixed { "fixed" } else { "ceiling_low" }
         record_gear(mut g, step, ceil, reason)
-        return EffortChoice { effort: .Some(ceil), reason }
+        return EffortChoice { effort: .Some(ceil.clone()), reason }
     }
 
-    let chosen = ceil
+    let chosen = ceil.clone()
     let reason: str = "init_orient"
     let fb = last ?? StepFeedback {}
     if step <= 1 || last.is_none() {
@@ -197,7 +204,7 @@ pub fn GearshiftController.next_effort(mut g: GearshiftController, step: u64, la
         }
     }
     record_gear(mut g, step, chosen, reason)
-    EffortChoice { effort: .Some(chosen), reason }
+    EffortChoice { effort: .Some(chosen.clone()), reason }
 }
 
 pub fn GearshiftController.counts_by_effort(g: GearshiftController) -> Map<str, u64> {
@@ -211,5 +218,5 @@ pub fn GearshiftController.counts_by_effort(g: GearshiftController) -> Map<str, 
 }
 
 priv fn record_gear(mut g: GearshiftController, step: u64, effort: aether_wire.ReasoningEffort, reason: str) {
-    g.history.push(GearshiftEntry { step, effort, reason: reason.clone() })
+    g.history.push(GearshiftEntry { step, effort: effort.clone(), reason: reason.clone() })
 }
