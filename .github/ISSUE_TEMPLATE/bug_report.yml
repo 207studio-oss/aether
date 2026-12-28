@@ -14,7 +14,7 @@ body:
     id: version
     attributes:
       label: Aether version & OS
-      placeholder: "e.g. aether 0.1.0 (311bfa9) · macOS 15 arm64"
+      placeholder: "e.g. aether 0.2.0 (311bfa9) · macOS 15 arm64"
     validations:
       required: true
   - type: textarea

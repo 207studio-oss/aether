@@ -94,6 +94,7 @@ priv fn read_ctrl(mut ctrl: Ctrl, wait_ns: u64) -> Option<bool> needs { std.sys.
         .Some(n == 0)
     } catch {
         std.sys.IoError { kind, .. } => {
+            if kind is .Other { code } && code == std.os.EINTR { return .None }
             let text: str = io_text(kind)
             fail aether_exec.supervisor.SupervisorError { reason: "ctrl read failed: $text" }
         }
@@ -190,7 +191,7 @@ priv fn hidden_fds() -> Vec<i32> needs { std.sys.Fs } {
     out
 }
 
-priv fn spawn_supervised(spec: aether_exec.supervisor.SpawnSpec, stdio: [i32; 3]) -> i32 needs { std.sys.ProcSys, std.sys.Fs } fails { aether_exec.supervisor.SupervisorError } {
+priv fn spawn_supervised(spec: aether_exec.supervisor.SpawnSpec, stdio: [i32; 3]) -> i32 needs { std.sys.ProcSys, std.sys.Fs, aether_exec.supervisor.ProcInfo } fails { aether_exec.supervisor.SupervisorError } {
     if std.os.target() is .Windows { fail aether_exec.supervisor.SupervisorError { reason: "POSIX process groups are unavailable on Windows" } }
     let actions: std.sys.SpawnActions = std.sys.SpawnActions { words: [0; 12] }
     let attrs: std.sys.SpawnAttrs = std.sys.SpawnAttrs { words: [0; 48] }
@@ -212,8 +213,10 @@ priv fn spawn_supervised(spec: aether_exec.supervisor.SpawnSpec, stdio: [i32; 3]
     for target in 0..3u64 {
         let _ = std.sys.ProcSys.actions_dup(mut actions, stdio[target], target.to_u32().to_i32())
     }
-    for fd in hidden_fds() {
-        let _ = std.sys.ProcSys.actions_open(mut actions, fd, "/dev/null", 0i32, 0u16)
+    if is_linux() {
+        for fd in hidden_fds() {
+            let _ = aether_exec.supervisor.ProcInfo.actions_close(mut actions, fd)
+        }
     }
     let argv: Vec<str> = [spec.program.clone()]
     for arg in spec.args { argv.push(arg.clone()) }

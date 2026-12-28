@@ -19,6 +19,8 @@ pub shareable extern service ProcInfo {
     fn listpgrppids(pgrp: i32, mut buf: [u8]) -> i32 = "proc_listpgrppids";
     @target(os: "macos")
     fn pidinfo(pid: i32, flavor: i32, arg: u64, mut buf: [u8]) -> i32 = "proc_pidinfo";
+    @target(os: "linux")
+    fn actions_close(mut actions: std.sys.SpawnActions, fd: i32) -> i32 = "posix_spawn_file_actions_addclose";
 }
 
 pub shareable extern service Posix {

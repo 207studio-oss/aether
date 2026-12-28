@@ -1,13 +1,13 @@
 # AETHER Harness Architecture (`aether`)
 
-**AETHER** is a Rust-native, OAuth-subscription universal agent harness synthesized from Microsoft **Freehand**, Mario Zechner's **Pi**, OpenAI **Codex CLI**, Anthropic **Claude Code**, and real-world agentic production telemetry.
+**AETHER** is a native **Blood 0.0.19**, OAuth-subscription universal agent harness synthesized from Microsoft **Freehand**, Mario Zechner's **Pi**, OpenAI **Codex CLI**, Anthropic **Claude Code**, and real-world agentic production telemetry.
 
 ## 1. Extracted Philosophies & Destructive Re-Examination
 
 | Reference Harness | Extracted Core Strength | Flaw Exposed by Destructive Review | AETHER's Solution |
 | --- | --- | --- | --- |
 | **Microsoft Freehand** | Bitter-Lesson ultra-short prompt, `bash`-first tool surface, model-managed memory, live resource meter | Editing `transcript.json` in-place mutates earlier tokens and invalidates KV prefix caches; raw `sed`/shell edits drift on whitespace; zero sandbox by default | **Append-only DAG + Persistent Lazy Masking (`compact_epoch`)** preserves 100% ancestor KV prefix hashes until intentional epoch compaction; **`patch(hash_replace)`** anchors edits with `<line>:<2hex>` |
-| **Pi (`pi.dev`)** | Minimal tool core, 4 normalized wire protocols, branching JSONL tree sessions, RPC mode | Node.js/TypeScript startup latency & memory floor; lacks OS seatbelt isolation and structured Read/Cargo compaction | **Static Rust binary (4.6 MB, 2.15 ms p50 cold start, 3.42 MB RSS)** + 4 native streaming protocols + macOS Seatbelt SBPL + structured Read/Cargo/Diff/rg compactors |
+| **Pi (`pi.dev`)** | Minimal tool core, 4 normalized wire protocols, branching JSONL tree sessions, RPC mode | Node.js/TypeScript startup latency & memory floor; lacks OS seatbelt isolation and structured Read/Cargo compaction | **Native Blood binary (4.38 MiB macOS / 5.05 MiB Linux / 6.12 MiB Windows, ~3.3–3.8 MB idle RSS)** + 4 native streaming protocols + macOS Seatbelt SBPL + structured Read/Cargo/Diff/rg compactors |
 | **OpenAI Codex CLI** | Rust systems kernel, decoupled NDJSON-RPC 2.0 App Server, OS-native sandboxes | Heavy tool schemas; lacks built-in multi-provider / multi-account OAuth pool + 429 rotation | **4 native wire protocols + built-in driver manifests** + **AES-256-GCM Vault (`0o600` + `flock`)** + **Single-Flight OAuth Refresh + 429 Failover Pool** |
 | **`TaskState`** Handoff + Idempotency | Limit resets re-read entire files; intermediate read-only files triggered ping-pong `sed` loops | Smart anti-ping-pong spill (**16 KB / 320 lines** shell, **12 KB / 300 lines** unbounded file read), **`prompt_cache_key`** KV pinning, exponential backoff (`401` force-refresh + `429/5xx` + `StreamClosed` turn recovery) |
 | **Production Telemetry & Red-Team Audit** | Live traces showed `Read` = 66.6% of tool bytes, periodic routines = 47.7% of spend, limit restarts wasted tokens | Chat-as-unit-of-work re-reads 181K–367K contexts 100+ times; wrapper tax `τ > 1.0` adds overhead | **`InjectionMode::Native`** (`τ = 1.000`, 0 extra bytes), **`AuthBoundary`** TOS separation, **0 idle CLI processes** |
@@ -55,13 +55,13 @@ crates/
 
 ## 5. Measured Benchmark Results (Post-Audit Hardened Release Build)
 
-All measurements below were observed directly after the dual Astra + Claude security audit fixes (`cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --release --target-dir target`, and `./target/release/aether bench`):
+Host microbenchmark summary for the 10-crate **Blood 0.0.19** workspace (`blood check`, `blood test`, `blood build aether_cli.main --release --opt z -o aether`, and `./aether bench`):
 
 | Metric | Observed Measured Result (`v0.1.0` / `311bfa9`) |
 | --- | --- |
-| Workspace Test Suite (`cargo test --workspace`) | **402 passed, 0 failed, 0 warnings** on macOS arm64 (`342` on Linux aarch64; 10-crate workspace) |
+| Workspace Test Suite (`blood test`) | **736 passed, 0 failed** on macOS arm64 & **736 passed, 0 failed** on Linux x86_64 (10-crate Blood 0.0.19 workspace) |
 | Clippy Lint Gate (`cargo clippy --workspace --all-targets -- -D warnings`) | **0 warnings, exit 0** |
-| Release Binary Size (`target/release/aether`, macOS arm64) | **6.09 MiB** stripped (`lto = "thin"`, `codegen-units = 1`) |
+| Release Binary Size (`--release --opt z`) | **4.38 MiB** macOS arm64 · **5.05 MiB** Linux x86_64 · **6.12 MiB** Windows x64 |
 | Cold Startup Latency (`aether bench`, `311bfa9`) | **min = 2.02 ms**, **p50 = 2.33 ms** |
 | Live Process Max RSS (`getrusage`, `311bfa9`) | **3.94 MB** idle (Python tasks peak at **21.5 MB**) |
 | Turn-0 Fixed Token Overhead | **197 est.** (**202** API tok on `gpt-6.3-astra`, **649** on `claude-sonnet-5-5`, **1,407** via `wrap-claude`; historical 3-tool `v0.1.0`: `538`) |

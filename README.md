@@ -2,17 +2,17 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/media/hero-banner-dark.svg"/>
     <source media="(prefers-color-scheme: light)" srcset="./docs/media/hero-banner-light.svg"/>
-    <img src="./docs/media/hero-banner-light.svg" alt="Aether — Pure Rust Execution Harness Built for Agent Swarms" width="100%"/>
+    <img src="./docs/media/hero-banner-light.svg" alt="Aether — Native Blood Execution Harness Built for Agent Swarms" width="100%"/>
   </picture>
 </p>
 
 <p align="center">
   <a href="https://github.com/207studio-oss/aether/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/207studio-oss/aether/ci.yml?branch=main&style=flat-square&label=CI&labelColor=191918&color=4A7C59" alt="CI"/></a>
-  <img src="https://img.shields.io/badge/Rust-2021-D97757?style=flat-square&labelColor=191918" alt="Rust 2021"/>
-  <img src="https://img.shields.io/badge/Tests-402%20macOS%20Pass-4A7C59?style=flat-square&labelColor=191918" alt="402 macOS Tests Pass"/>
+  <img src="https://img.shields.io/badge/Blood-0.0.19-D97757?style=flat-square&labelColor=191918" alt="Blood 0.0.19"/>
+  <img src="https://img.shields.io/badge/Tests-736%20macOS%20%7C%20736%20Linux-4A7C59?style=flat-square&labelColor=191918" alt="736 macOS and 736 Linux Tests Pass"/>
   <img src="https://img.shields.io/badge/Turn--0-202%20tok-D97757?style=flat-square&labelColor=191918" alt="202 Turn-0 Tokens"/>
-  <img src="https://img.shields.io/badge/Cold%20Start-2.33%20ms-7A756B?style=flat-square&labelColor=191918" alt="2.33 ms Cold Start"/>
-  <img src="https://img.shields.io/badge/Idle%20RSS-3.94%20MB-7A756B?style=flat-square&labelColor=191918" alt="3.94 MB Idle RSS"/>
+  <img src="https://img.shields.io/badge/Cold%20Start-0.79%20ms%20Linux-7A756B?style=flat-square&labelColor=191918" alt="0.79 ms Linux Cold Start"/>
+  <img src="https://img.shields.io/badge/Idle%20RSS-3.3%E2%80%933.8%20MB-7A756B?style=flat-square&labelColor=191918" alt="3.3-3.8 MB Idle RSS"/>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-7A756B?style=flat-square&labelColor=191918" alt="MIT License"/></a>
   <a href="https://207studio-oss.github.io/aether/"><img src="https://img.shields.io/badge/Live%20Explorer-GitHub%20Pages-D97757?style=flat-square&labelColor=191918" alt="Interactive Dashboard"/></a>
 </p>
@@ -27,8 +27,9 @@
   <a href="#documentation">Docs</a>
 </p>
 
-> **Aether (`aether`) is not a CLI for humans — it is a pure Rust execution harness built from the ground up for autonomous agent swarms.**  
-> In direct `"Reply with exactly OK."` probes with personal MCPs and user settings stripped, **Codex CLI (`17,952`–`19,509` tok)** and **Claude Code (`18,986`–`20,427` tok)** burn ~18,000–20,400 input tokens on Turn-0 (`21,743`–`33,406` tok with default config). Aether compiles to a **6.09 MiB Rust binary** (macOS arm64), boots in **2.33 ms**, idles at **3.94 MB RSS**, uses a **197-token estimated Turn-0 footprint** (**`202` API-billed tokens** on OpenAI `gpt-6.3-astra`, **`649` API-billed tokens** on Anthropic `claude-sonnet-5-5`, and **`1,407` tokens** via `aether wrap-claude` on the 1-tool `exec` build), and across **108 controlled runs on a 12-task Aider Polyglot subset** matches **36/36** Codex parity (`34/36` initial + `2` untouched Sol Rust re-grades) using **11.41x fewer input tokens** (**12.35x** on fresh `gpt-6.3-astra`), **6.08x lower RAM**, and **1.57x faster** wall time—while `aether wrap-claude` cuts Claude Code (`2.1.353`) input tokens by **7.10x**, runs **1.17x faster**, and reduces normalized API-equivalent cost estimate by **2.25x (-55.6%)**.
+> **When tokens are abundant, the bottleneck isn't the model — it's your local machine's RAM, CPU, and process table.**  
+> **Aether (`aether`) is a native [Blood](https://github.com/anomalyco/blood) execution harness built from the ground up for autonomous multi-agent swarms.**  
+> While human-facing coding CLIs spin up ~158–524 MB per worker and burn ~18,000–20,400 input tokens on Turn-0, Aether `v0.2.0` compiles to a **4.38 MiB** macOS arm64 (**5.05 MiB** Linux x86_64, **6.12 MiB** Windows x64) native binary, boots in **0.79 ms** on Linux (**3.3–3.8 MB** idle RSS), holds **10 concurrent live `aether serve` sessions in ~7.6–9.4 MB peak RSS** (**32 idle `aether serve` daemons in ~113.6 MiB total**), and uses a **197-token** estimated Turn-0 footprint. In controlled **108-run Aider Polyglot benchmarks** (historical `311bfa9` suite), Aether matched **36/36** Codex parity with **11.41x fewer input tokens** (**12.35x** on `gpt-6.3-astra`), **6.08x lower RAM**, and **1.57x faster** wall time.
 
 **[Interactive Benchmark Explorer + Launch Film ->](https://207studio-oss.github.io/aether/)** · **[CLI & Operator Guide ->](./docs/CLI.md)** · **[Raw Benchmark Records ->](./bench/results/README.md)** · **[Full Methodology ->](./docs/BENCHMARKS.md)** · **[Architecture ->](./ARCHITECTURE.md)** · **[Security Model ->](./SECURITY.md)**
 
@@ -104,7 +105,7 @@ Evaluated across **12 exercises** (**4 Rust, 4 Go, 4 Python**) from [`Aider-AI/p
 
 ## 2. Anthropic `claude-sonnet-5-5`: Stock vs Wrapper vs Native (`36 Controlled Runs`)
 
-Evaluated across the same **12 Polyglot tasks** on **`claude-sonnet-5-5`** comparing Stock Claude Code (`2.1.353`), **Aether Official Wrapper** (`aether wrap-claude` `311bfa9` — launches official `claude` with `--tools ""` + 1-tool `mcp__aether__exec` server, zero credential scraping, interleaved AB/BA on identical accounts), and **Aether Native Rust** (`aether run --provider anthropic`, `311bfa9`):
+Evaluated across the same **12 Polyglot tasks** on **`claude-sonnet-5-5`** comparing Stock Claude Code (`2.1.353`), **Aether Official Wrapper** (`aether wrap-claude` `311bfa9` — launches official `claude` with `--tools ""` + 1-tool `mcp__aether__exec` server, zero credential scraping, interleaved AB/BA on identical accounts), and **Aether Native** (`aether run --provider anthropic`, `311bfa9`):
 
 <p align="center">
   <picture>
@@ -118,7 +119,7 @@ Evaluated across the same **12 Polyglot tasks** on **`claude-sonnet-5-5`** compa
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Stock Claude Code (`2.1.353`) | **12/12** | 172.98s | 158.50 MB | 907,583 | 129,344 | 18,139 | `$0.9905` (CLI est. `$0.7764`) |
 | **Aether Wrapper (`aether wrap-claude`)** | **12/12** | **148.17s (1.17x↑)** | 163.93 MB | **127,911 (7.10x↓)** | **44,916 (2.88x↓)** | **16,427** | **`$0.4397` (2.25x↓, -55.6%; CLI est. `$0.3521`)** |
-| **Aether Native Rust (`aether run`)** | **12/12** | 173.41s | **81.67 MB (1.94x↓)** | **147,589 (6.15x↓)** | **52,254 (2.48x↓)** | 20,366 | **`$0.5300` (1.87x↓, -46.5%)** |
+| **Aether Native (`aether run`)** | **12/12** | 173.41s | **81.67 MB (1.94x↓)** | **147,589 (6.15x↓)** | **52,254 (2.48x↓)** | 20,366 | **`$0.5300` (1.87x↓, -46.5%)** |
 
 - Using `aether wrap-claude` (`311bfa9`) preserves full Claude Max / Pro CLI authentication cleanly while cutting Turn-0 `"OK"` input overhead from `20,427` stripped tokens (`33,406` with user settings) down to **`1,407` tokens** (`14.5x` reduction), winning **10/12** tasks on wall time (`148.17s` vs `172.98s`), and reducing normalized input-token API estimate by **73.1%** (`$0.7185 -> $0.1933`) and total normalized estimate by **55.6%** *(subscription runs had $0 per-token invoice; CLI-reported internal estimates were `$0.7764 -> $0.3521`, -54.7%)*.
 - Using native `aether run --provider anthropic` (`311bfa9`) matches Stock Claude Code wall time (`173.41s` vs `172.98s`) while cutting input tokens **6.15x** (`147,589` vs `907,583`) and dropping Python exercise peak RAM to **`21.3–21.5 MB`** (`7.24x` lower than Stock Claude Code).
@@ -130,17 +131,15 @@ Evaluated across the same **12 Polyglot tasks** on **`claude-sonnet-5-5`** compa
 ## Quickstart (30 Seconds)
 
 ### 1. Install
-The installers default to rolling `nightly` builds from `main`. Once installed, `aether update` defaults to the latest stable `v*` GitHub release. Before the first stable release, `aether update --check` reports `no_stable_release` and installation via `aether update` stops. Use `aether update --nightly` to keep tracking `main`.
+Prebuilt SHA-256 verified binaries are published for **macOS (Apple Silicon)**, **Linux (`x86_64`)**, and **Windows (`x64`)**. Pass `--stable` (or `-Stable` on Windows) for the latest `v*` stable release, or omit it for rolling `nightly` builds from `main`. Once installed, `aether update` defaults to the latest stable `v*` release (`--nightly` tracks `main`).
 
-Prebuilt binaries are published for Apple Silicon macOS and Windows x64.
-
-macOS (SHA-256 verified rolling `nightly`, pass `--stable` for tagged releases):
+macOS & Linux (`x86_64`) — SHA-256 verified:
 ```sh
-curl -fsSL https://raw.githubusercontent.com/207studio-oss/aether/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/207studio-oss/aether/main/install.sh | sh -s -- --stable
 ```
 Windows (PowerShell — SHA-256 verified + automatic `PATH` setup):
 ```powershell
-irm https://raw.githubusercontent.com/207studio-oss/aether/main/install.ps1 | iex
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/207studio-oss/aether/main/install.ps1))) -Stable
 ```
 Update any installed host atomically in place:
 ```sh
@@ -156,7 +155,7 @@ Or build from source with [Blood](https://github.com/anomalyco/blood) 0.0.19:
 ```sh
 git clone https://github.com/207studio-oss/aether && cd aether
 blood pkg fetch
-blood build aether_cli.main --release -o aether
+blood build aether_cli.main --release --opt z -o aether
 ```
 On Windows, install [Git for Windows](https://git-scm.com/download/win) so the shell tool gets a POSIX `sh.exe` (found on `PATH` outside `System32`, in the default `Program Files\Git\bin` / `usr\bin` install, or via an absolute `AETHER_SHELL` path; `aether doctor` reports which one it resolved). Without `sh.exe` the shell tool falls back to `cmd.exe` and `ReadOnly` commands are refused.
 
@@ -196,10 +195,12 @@ aether mcp-tools --workspace /path/to/repo
   </picture>
 </p>
 
-| Host Microbenchmark (`./target/release/aether bench`) | Measured Result |
+| Host Microbenchmark (`aether bench`, Blood 0.0.19 `v0.2.0`) | Measured Result |
 | --- | --- |
-| Stripped release binary (`target/release/aether`, macOS arm64) | **6.09 MiB** / `6,387,184 B` (`thin LTO`, `codegen-units = 1`) |
-| Cold startup / process peak RSS (`311bfa9`) | **2.33 ms p50** (`2.02 ms` min) · **3.94 MB RSS** |
+| Release binary (`--release --opt z`) | **4.38 MiB** macOS arm64 (`4,591,192 B`) · **5.05 MiB** Linux x86_64 (`5,293,000 B`) · **6.12 MiB** Windows x64 (`6,420,480 B`) |
+| Cold startup p50 / live process peak RSS | **0.79 ms** / **3.76 MB** (Linux x86_64) · **4.3–6.3 ms** / **3.31 MB** (macOS arm64, under host load) · **11.92 ms** / **5.98 MB** (Windows x64) |
+| 10-session concurrent `aether serve` (50 real-tool turns) | **5.13 MB** live / **9.35 MB** peak (Linux) · **7.58 MB** live / **7.91 MB** peak (macOS) · **11.56 MB** live / **12.31 MB** peak (Windows) |
+| Multi-worker daemon scaling (`bench/multiworker_load.sh`) | Clean VM real-load CPU/RAM/disk table pending final `v0.2.0` benchmark run |
 | Turn-0 fixed overhead (prompt + tools) | **197 tokens** est. (`202` API tok on `gpt-6.3-astra`, `649` API tok on `claude-sonnet-5-5`, `1,407` via `wrap-claude`; 0 added by multimodal support) |
 | Skydive-style video `--attach` (`mpdecimate` delta grid) | **Whole MP4 -> 1 adaptive delta-grid JPEG** (`~585` tokens on 2-state test, raw `video/mp4` on Google) |
 | `Read(66%) + Cargo + Diff` compaction | **48,367 B -> 7,609 B (-84.3%)**, `error_preserved = true` |
@@ -211,14 +212,14 @@ aether mcp-tools --workspace /path/to/repo
 
 | Capability | macOS | Linux | Windows |
 | --- | --- | --- | --- |
-| Prebuilt release | `aarch64` `.tar.gz` | none | `x86_64-pc-windows-msvc` `.zip` |
-| CI matrix | `macos-latest`: check, test, build, bench, doctor | none | `windows-latest`: link, bench, doctor |
+| Prebuilt release | `aarch64-apple-darwin` raw + `.tar.gz` | `x86_64-unknown-linux-gnu` raw + `.tar.gz` | `x86_64-pc-windows-msvc` `.exe` + `.zip` |
+| CI matrix | `macos-latest`: check, test (736), build, bench, doctor | `ubuntu-latest`: check, test (736), build, bench, doctor | `windows-latest`: link, version, inspect-prompt, bench, doctor |
 | OS sandbox | **Seatbelt** (SBPL, `--sandbox strict` fails closed) | **None** (PolicyGate static filter only) | **None** (PolicyGate static filter only) |
 | Process isolation | Supervisor kills the child's process group | Supervisor kills the child's process group | Job Object lifetime isolation (kill-on-close; **not** a sandbox) |
 | Vault (AES-256-GCM) | file mode `0600` | file mode `0600` | user-profile ACL (`%LOCALAPPDATA%\aether\vault`), no POSIX mode bits |
 | Shell tool | `/bin/sh` | `/bin/sh` | POSIX `sh.exe` (Git for Windows, or `AETHER_SHELL`); falls back to `cmd.exe` with a one-time note, where `ReadOnly` is refused; `aether doctor` reports the resolved shell |
 | Browser OAuth launch | `open` | `xdg-open` | `rundll32 url.dll,FileProtocolHandler` |
-| Local test evidence | **402 tests passing** (macOS arm64) | **342 tests passing** (Linux aarch64, Docker) | CI |
+| Verified test suite | **736/736 passing** (macOS arm64, Blood 0.0.19) | **736/736 passing** (Linux x86_64, Blood 0.0.19) | CI native link + `doctor` + `bench` |
 
 PolicyGate is a best-effort command filter, not an isolation boundary: on Linux and Windows there is no OS-level sandbox, so use `--sandbox-policy read-only` as a guard rail rather than a security guarantee.
 
@@ -226,7 +227,7 @@ PolicyGate is a best-effort command filter, not an isolation boundary: on Linux 
 
 | | `aether run` (native) | `aether wrap-claude` |
 | --- | --- | --- |
-| Loop & auth | Aether's Rust loop; OAuth / BYOK from the Aether vault | Official `claude` CLI with its own login; Aether only serves the `exec` MCP tool (no credential scraping) |
+| Loop & auth | Aether's native Blood loop; OAuth / BYOK from the Aether vault | Official `claude` CLI with its own login; Aether only serves the `exec` MCP tool (no credential scraping) |
 | Context | `--compact-threshold` defaults to **160k** tokens | Runs **outside** Aether's compaction loop; the stderr meter shows `ctx=` (latest-turn context) next to cumulative `in=`. Automatic **baton-touch** hands off to a fresh `claude` session when `ctx` reaches `--baton-threshold` (default `180000`), up to `--baton-max` times (default `2`; `0` disables either). Once batons are off or used up, a one-time zero-LLM advisory prints at 180k (stderr only, never in the prompt) |
 | Tool execution | Aether `exec` (PolicyGate + Seatbelt) | Same `exec` via `mcp-tools` with a lean **16 KiB / 240-line** output budget (`AETHER_FOLD_MAX_CHARS` / `AETHER_FOLD_MAX_LINES` override it); calls past 30 s report `exec running\|draining\|reaping Ns (last output Ms ago)` from supervisor state |
 | Exit | Deterministic exit + stdout/stderr EOF in text and `--json` modes | Exits when `claude` exits |
@@ -242,7 +243,7 @@ PolicyGate is a best-effort command filter, not an isolation boundary: on Linux 
   - error lines from recent failures;
   - the last assistant note.
 
-  Each handoff logs one stderr line: `[aether wrap-claude] baton 1/2 ctx=185k -> fresh session`. Regression tests: [`wrap_claude_baton_e2e.rs`](./crates/aether-cli/tests/wrap_claude_baton_e2e.rs) (mock `claude`) and [`mcp_tools_diet_e2e.rs`](./crates/aether-cli/tests/mcp_tools_diet_e2e.rs).
+  Each handoff logs one stderr line: `[aether wrap-claude] baton 1/2 ctx=185k -> fresh session`. Regression tests: [`crates/aether-mcp/src/live_tests.blood`](./crates/aether-mcp/src/live_tests.blood) and [`crates/aether-cli/src/run_tests.blood`](./crates/aether-cli/src/run_tests.blood).
 
 **Sandbox enforcement.** One capability line is printed to stderr at startup and never sent to the model:
 
@@ -258,7 +259,7 @@ PolicyGate is a best-effort command filter, not an isolation boundary: on Linux 
 - `--write-scratch <PATH>` adds an opt-in writable directory outside the workspace, exported as `AETHER_WRITE_SCRATCH` (e.g. `CARGO_TARGET_DIR=$AETHER_WRITE_SCRATCH/target`), so read-only audits can validate builds. Nothing outside it becomes writable.
 - Denials name the boundary they hit: `workspace escape denied`, `read-only mutation denied`, `sandbox unavailable`, `external read root not authorized`.
 
-**Exit/EOF guarantee.** `aether run` exits and reaches stdout/stderr EOF within a bounded deadline in both text and `--json` modes. This covers success, provider errors, and tool use. It also covers a provider that keeps the SSE socket open after its terminal event: completed streams are closed at once, while truncated streams still fail closed. Regression tests: [`crates/aether-cli/tests/run_exit_e2e.rs`](./crates/aether-cli/tests/run_exit_e2e.rs) (5 s deadline per run) and `completed_streams_close_promptly_while_server_holds_socket_open` in [`crates/aether-wire/src/lib.rs`](./crates/aether-wire/src/lib.rs).
+**Exit/EOF guarantee.** `aether run` exits and reaches stdout/stderr EOF within a bounded deadline in both text and `--json` modes. This covers success, provider errors, and tool use. It also covers a provider that keeps the SSE socket open after its terminal event: completed streams are closed at once, while truncated streams still fail closed. Regression tests: [`crates/aether-cli/src/run_tests.blood`](./crates/aether-cli/src/run_tests.blood) and [`crates/aether-wire/src/lib_tests.blood`](./crates/aether-wire/src/lib_tests.blood).
 
 Prior to release, two independent read-only security & edge-case audits covered all 5 crates: [`audits/astra-audit.md`](./audits/astra-audit.md) and [`audits/claude-audit.md`](./audits/claude-audit.md). See [`SECURITY.md`](./SECURITY.md) and [`ARCHITECTURE.md`](./ARCHITECTURE.md) for details.
 

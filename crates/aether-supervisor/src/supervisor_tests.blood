@@ -52,14 +52,25 @@ priv fn hang_up(mut driver: Driver) needs { std.sys.Fs } {
     driver.ctrl = 0i32 - 1i32
 }
 
-priv fn next_event(mut driver: Driver) -> str needs { std.sys.Fs, std.sys.Poll } fails { std.sys.IoError, aether_exec.supervisor.SupervisorError } {
+priv fn next_event(mut driver: Driver) -> str needs { std.sys.Fs, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, aether_exec.supervisor.SupervisorError } {
+    let deadline: u64 = std.sys.Clock.now() + 8000000000
     while driver.queued.is_empty() {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline { fail aether_exec.supervisor.SupervisorError { reason: "no supervisor event within 8s" } }
         let poller: std.sys.Poller = std.sys.Poll.open()?
         std.sys.Poll.register(mut poller, driver.status, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
         let events: Vec<std.sys.PollEvent> = []
-        let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(8000000000))?
+        let ready: u64 = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Poll.close(mut poller)?
+                if kind is .Other { code } && code == std.os.EINTR { continue }
+                fail std.sys.IoError { kind, path }
+            }
+        }
         std.sys.Poll.close(mut poller)?
-        if ready == 0 { fail aether_exec.supervisor.SupervisorError { reason: "no supervisor event within 8s" } }
+        if ready == 0 { continue }
         let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
         let n: u64 = read_raw(driver.status, mut chunk)?
         if n == 0 { fail aether_exec.supervisor.SupervisorError { reason: "status stream closed" } }
@@ -72,7 +83,7 @@ priv fn next_event(mut driver: Driver) -> str needs { std.sys.Fs, std.sys.Poll }
     first
 }
 
-priv fn event_or_blank(mut driver: Driver) -> str needs { std.sys.Fs, std.sys.Poll } {
+priv fn event_or_blank(mut driver: Driver) -> str needs { std.sys.Fs, std.sys.Poll, std.sys.Clock } {
     try { next_event(mut driver)? } catch {
         std.sys.IoError { .. } | aether_exec.supervisor.SupervisorError { .. } => ""
     }
@@ -463,7 +474,7 @@ test "a signalled child reports the same exit code through the helper and the in
 }
 
 test "supervisor exit wakes a long poll without control traffic" {
-    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, std.sys.ProcSys, std.os.Libc } {
         if std.os.target() is .Windows { return }
         let dir = std.r#test.TempDir.with_prefix("aesup")?
         defer std.r#test.TempDir.close(move dir)?

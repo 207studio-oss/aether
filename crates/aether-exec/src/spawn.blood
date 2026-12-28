@@ -6,9 +6,8 @@ const SPAWN_SETSIGMASK: i16 = 8
 const MACOS_SETSID: i16 = 1024
 const MACOS_CLOEXEC_DEFAULT: i16 = 16384
 const LINUX_SETSID: i16 = 128
-const F_DUPFD: i32 = 0
-const F_SETFD: i32 = 2
-const FD_CLOEXEC: i32 = 1
+const F_DUPFD_CLOEXEC_MACOS: i32 = 67
+const F_DUPFD_CLOEXEC_LINUX: i32 = 1030
 const FD_FLOOR: i32 = 64
 
 @derive(Copy)
@@ -41,7 +40,7 @@ pub fn open_pipe() -> Pipe needs { std.os.Libc, std.sys.ProcSys, aether_exec.win
     if std.os.target() is .Windows { return aether_exec.win32.open_pipe()? }
     let pair = std.sys.PipePair { read: 0, write: 0 }
     try {
-        let _ = std.sys.ProcSys.pipe(mut pair)?
+        let _ = if std.os.target() is .Linux { std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC)? } else { std.sys.ProcSys.pipe(mut pair)? }
     } catch {
         std.os.Errno { code } => fail errno_io(code, "pipe"),
     }
@@ -65,10 +64,8 @@ pub fn open_pipe() -> Pipe needs { std.os.Libc, std.sys.ProcSys, aether_exec.win
 priv fn lift(fd: i32) -> i32 needs { std.os.Libc, aether_exec.win32.Kernel32 } fails { std.os.Errno } {
     if std.os.target() is .Windows { return fd }
     defer close_fd(fd)
-    let high = std.os.Libc.fcntl(fd, F_DUPFD, FD_FLOOR)?
-    errdefer close_fd(high)
-    let _ = std.os.Libc.fcntl(high, F_SETFD, FD_CLOEXEC)?
-    high
+    let cmd = if std.os.target() is .Linux { F_DUPFD_CLOEXEC_LINUX } else { F_DUPFD_CLOEXEC_MACOS }
+    std.os.Libc.fcntl(fd, cmd, FD_FLOOR)?
 }
 
 pub fn close_fd(fd: i32) needs { std.os.Libc, aether_exec.win32.Kernel32 } {
@@ -103,7 +100,7 @@ pub fn write_fd(fd: i32, data: [u8]) -> i64 needs { std.os.Libc, aether_exec.win
 
 pub fn null_fd(writable: bool) -> i32 needs { std.os.Libc, aether_exec.win32.Kernel32 } fails { std.sys.IoError } {
     if std.os.target() is .Windows { return aether_exec.win32.open_nul(writable)? }
-    let flags = if writable { std.os.O_WRONLY } else { std.os.O_RDONLY }
+    let flags = (if writable { std.os.O_WRONLY } else { std.os.O_RDONLY }) | std.os.O_CLOEXEC
     try {
         let fd = std.os.Libc.open("/dev/null", flags, 0u32)?
         lift(fd)?
@@ -161,7 +158,6 @@ pub fn spawn(req: SpawnRequest) -> i32 needs { std.os.Libc, std.sys.ProcSys } fa
         if rc != 0 { fail errno_io(rc, "dup2") }
     }
     if !req.cwd.is_empty() {
-        if !(std.os.target() is .MacOs) { fail errno_io(std.os.ENOSYS, req.cwd) }
         let rc = try {
             std.sys.ProcSys.actions_dir(mut actions, req.cwd)?
         } catch {

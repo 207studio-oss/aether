@@ -4,6 +4,20 @@ All notable changes to **Aether** are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-28
+
+First stable **Blood 0.0.19** release across all three desktop operating systems (**macOS arm64**, **Linux x86_64**, **Windows x64**).
+
+### Added
+- **10-crate native Blood 0.0.19 workspace** (`aether-core`, `aether-auth`, `aether-wire`, `aether-agent`, `aether-exec`, `aether-policy`, `aether-supervisor`, `aether-mcp`, `aether-rpc`, `aether-cli`), compiled with `--release --opt z` (~4.38 MiB macOS arm64, ~5.05 MiB Linux x86_64, ~6.12 MiB Windows x64).
+- **3-OS CI & release pipeline**: prebuilt SHA-256 verified binaries, archives, `SHA256SUMS.txt`, and `manifest.json` for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `x86_64-pc-windows-msvc`, with `install.sh`, `install.ps1`, and atomic `aether update`.
+- **Reproducible multi-worker benchmark script** (`bench/multiworker_load.sh`) measuring idle `aether serve` scaling and concurrent real-load CPU, RAM, and disk footprint.
+
+### Fixed
+- **Linux supervised execution (`aether-exec`, `aether-supervisor`)**: enabled `posix_spawn_file_actions_addchdir_np` working-directory handling on Linux (`spawn.blood`), closed inherited fds with `posix_spawn_file_actions_addclose` instead of reopening `/dev/null`, and handled `EINTR` during `Poll.wait` so all **736/736** workspace tests pass on both Linux x86_64 and macOS arm64.
+- **Exec performance & detach hygiene**: eliminated duplicate detach output, sped up exec dispatch, fixed `O(N^2)` hot loops, and enabled `--opt z` release builds.
+
+
 ### Added
 - **Swarm roll-up (`aether note merge`) and early blockers (`aether note block`)**: `note merge` reads worker ledgers without modifying them and writes a `SwarmReport` JSON with per-worker checks, blockers, files, dead ends, final text and usage, explicit `file_conflicts[]`, and a capsule filled in priority order. Missing or corrupt inputs are named in the report and make the command exit nonzero. `note block` stores a blocker that `run` and `wrap-claude` report as `program_status` `waiting`/`blocked` on their heartbeat.
 - **Complete done-check history and richer `session_end`**: every `--done-check` result (pass, fail and cached pass) is stored in the ledger's `checks[]`; other commands are labelled `observed: exit=N`. `session_end` events carry bounded `final_text`, usage totals and optional `cost_usd`.

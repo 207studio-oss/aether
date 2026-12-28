@@ -1,6 +1,6 @@
 namespace aether_cli
 
-pub const AETHER_VERSION: str = "0.1.0"
+pub const AETHER_VERSION: str = "0.2.0"
 pub const RUN_HEARTBEAT_SECS: u64 = 15
 pub const SUPERVISOR_SUBCOMMAND: str = "__supervise-exec"
 pub const BG_RUNNER_SUBCOMMAND: str = "__aether_bg_runner"

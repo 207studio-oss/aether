@@ -61,6 +61,43 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  linux-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-blood
+      - name: Restore Blood compiler objects
+        uses: actions/cache@v6
+        with:
+          path: |
+            .blood/store-main/k2-objects
+            .blood/store-main/k2-tests
+          key: objects-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/actions/setup-blood/action.yml', 'package.lock') }}-${{ hashFiles('workspace.blood', 'crates/**/*.blood') }}
+          restore-keys: |
+            objects-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/actions/setup-blood/action.yml', 'package.lock') }}-
+      - name: Check workspace
+        run: vein blood check
+      - name: Test workspace
+        run: vein blood test
+      - name: Stamp build identity
+        run: sh .github/workflows/identity.sh stamp
+      - name: Build Linux x86_64 binary and verify
+        run: |
+          mkdir -p dist
+          vein blood build aether_cli.main --release --opt z -o dist/aether-x86_64-unknown-linux-gnu
+          sh .github/workflows/identity.sh verify ./dist/aether-x86_64-unknown-linux-gnu
+          ./dist/aether-x86_64-unknown-linux-gnu inspect-prompt
+          ./dist/aether-x86_64-unknown-linux-gnu bench
+          ./dist/aether-x86_64-unknown-linux-gnu doctor
+      - name: Upload Linux binary
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v7
+        with:
+          name: binary-linux
+          path: dist/
+          if-no-files-found: error
+          retention-days: 3
+
   windows-ir:
     runs-on: ubuntu-latest
     outputs:

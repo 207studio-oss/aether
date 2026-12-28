@@ -7,7 +7,7 @@ body:
     id: suite
     attributes:
       label: Suite & Commit
-      placeholder: "e.g. Aider Polyglot (rev 7e0611e7) · aether 0.1.0 (311bfa9)"
+      placeholder: "e.g. Aider Polyglot (rev 7e0611e7) · aether 0.2.0 (311bfa9)"
     validations:
       required: true
   - type: input
