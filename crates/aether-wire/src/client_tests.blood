@@ -276,7 +276,7 @@ priv struct TestRun {
     before_stream: bool = false,
 }
 
-priv fn test_drain(client: WireClient, req: CompletionRequest, mut run: TestRun) needs { http.Client, AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { WireError } {
+priv fn test_drain(client: WireClient, req: CompletionRequest, mut run: TestRun) needs { http.Client, AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { WireError } {
     run.before_stream = true
     let stream = client.open_stream("openai", req, .StrictIsolated, .None)?
     defer EventStream.close(move stream)
@@ -284,14 +284,14 @@ priv fn test_drain(client: WireClient, req: CompletionRequest, mut run: TestRun)
     while stream.next()? is .Some(event) { run.events.push(event.clone()) }
 }
 
-priv fn test_collect(client: WireClient, req: CompletionRequest) -> TestRun needs { http.Client, AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+priv fn test_collect(client: WireClient, req: CompletionRequest) -> TestRun needs { http.Client, AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let run = TestRun {}
     let outcome: Result<(), WireError> = try test_drain(client, req, mut run)
     if outcome is .Err(error) { run.error = .Some(error.clone()) }
     run
 }
 
-priv fn test_cancel_after_first(tok: std.tasks.CancelToken) needs { http.Client, AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { WireError } {
+priv fn test_cancel_after_first(tok: std.tasks.CancelToken) needs { http.Client, AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { WireError } {
     let stream = test_unbounded().open_stream("openai", test_req(.None), .StrictIsolated, .Some(.None))?
     defer EventStream.close(move stream)
     while stream.next()?.is_some() { tok.cancel() }
@@ -313,7 +313,7 @@ priv fn test_unbounded() -> WireClient {
     WireClient.with_timeouts(WireTimeouts { stream_idle_timeout: .None, connect_timeout: .Some(std.time.seconds(5)) })
 }
 
-priv bundle TestNet = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.LiteralLookup, std.sys.TlsRoots.Empty }
+priv bundle TestNet = { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.LiteralLookup, std.sys.TlsRoots.Empty }
 
 priv const TEST_CHAT_OK: str = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
 
@@ -676,7 +676,7 @@ test "chat_stream_without_done_still_fails_closed_after_finish_reason" {
     }
 }
 
-priv fn test_pull(provider: str, times: u64) -> Vec<Result<Option<StreamEvent>, WireError>> needs { http.Client, AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { WireError } {
+priv fn test_pull(provider: str, times: u64) -> Vec<Result<Option<StreamEvent>, WireError>> needs { http.Client, AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { WireError } {
     let stream = test_unbounded().open_stream(provider, test_req(.None), .StrictIsolated, .None)?
     defer EventStream.close(move stream)
     let steps: Vec<Result<Option<StreamEvent>, WireError>> = []

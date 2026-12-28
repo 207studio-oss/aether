@@ -79,7 +79,7 @@ priv fn mailbox_for(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, id: u64) -> O
     })
 }
 
-priv fn pump_stream(messages: std.sync.Channel<WireMessage>, client: aether_wire.WireClient, job: WireJob) needs { http.Client, aether_wire.AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+priv fn pump_stream(messages: std.sync.Channel<WireMessage>, client: aether_wire.WireClient, job: WireJob) needs { http.Client, aether_wire.AccountPool, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     try {
         let stream = client.open_stream(job.provider, job.request, job.billing, job.idle)?
         defer aether_wire.EventStream.close(move stream)
@@ -93,7 +93,7 @@ priv fn pump_stream(messages: std.sync.Channel<WireMessage>, client: aether_wire
     }
 }
 
-priv fn run_pump(messages: std.sync.Shared<std.sync.Channel<WireMessage>>, dropped: std.tasks.CancelSource, client: aether_wire.WireClient, job: WireJob) needs { http.Client, aether_wire.AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+priv fn run_pump(messages: std.sync.Shared<std.sync.Channel<WireMessage>>, dropped: std.tasks.CancelSource, client: aether_wire.WireClient, job: WireJob) needs { http.Client, aether_wire.AccountPool, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     defer dropped.cancel()
     std.sync.Shared.with(messages, { channel => pump_stream(channel, client, job) })
 }
@@ -102,14 +102,14 @@ priv fn watch_stream(dropped: std.tasks.CancelSource) needs { std.tasks.Tasks } 
     dropped.token().wait()
 }
 
-priv fn serve_job(messages: std.sync.Shared<std.sync.Channel<WireMessage>>, dropped: std.tasks.CancelSource, client: aether_wire.WireClient, job: WireJob) needs { http.Client, aether_wire.AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+priv fn serve_job(messages: std.sync.Shared<std.sync.Channel<WireMessage>>, dropped: std.tasks.CancelSource, client: aether_wire.WireClient, job: WireJob) needs { http.Client, aether_wire.AccountPool, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     race {
         run_pump(messages, dropped, client, job),
         watch_stream(dropped),
     }
 }
 
-priv fn serve_wire(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, client: aether_wire.WireClient) needs { http.Client, aether_wire.AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+priv fn serve_wire(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, client: aether_wire.WireClient) needs { http.Client, aether_wire.AccountPool, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let jobs = std.sync.Shared.with_mutex(hub, { mut h => std.sync.Shared.share(h.jobs) })
     defer release_jobs(move jobs)
     loop {
@@ -122,11 +122,11 @@ priv fn serve_wire(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, client: aether
     }
 }
 
-pub fn run_wire_workers(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, client: aether_wire.WireClient) needs { http.Client, aether_wire.AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+pub fn run_wire_workers(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, client: aether_wire.WireClient) needs { http.Client, aether_wire.AccountPool, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     spawn_workers(hub, client, WIRE_WORKERS)
 }
 
-priv fn spawn_workers(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, client: aether_wire.WireClient, count: u64) needs { http.Client, aether_wire.AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+priv fn spawn_workers(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, client: aether_wire.WireClient, count: u64) needs { http.Client, aether_wire.AccountPool, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if count <= 1 {
         serve_wire(hub, client)
         return

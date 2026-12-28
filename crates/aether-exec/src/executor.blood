@@ -89,6 +89,7 @@ pub struct ExecSettings {
     pub supervisor: aether_exec.supervisor.SupervisorLauncher
     pub exec_status_dir: Option<str> = .None
     pub ledger_path: Option<str> = .None
+    pub lens_root: Option<str> = .None
     pub job_dir: Option<str> = .None
 }
 
@@ -104,6 +105,7 @@ pub fn ExecSettings.with_exec_status_dir(mut s: ExecSettings, dir: Option<str>) 
 
 pub fn ExecSettings.with_ledger_path(mut s: ExecSettings, path: Option<str>) {
     s.ledger_path = path.clone()
+    s.lens_root = if path is .Some(p) { .Some(aether_core.lens_store(p)) } else { .None }
 }
 
 pub fn ExecSettings.with_job_dir(mut s: ExecSettings, dir: Option<str>) {
@@ -309,6 +311,11 @@ priv fn execute_cancellable(settings: ExecSettings, state: std.sync.Shared<std.s
     }
 
     let outcome = dispatch(settings, state, call)
+    for item in outcome.result.media {
+        if !item.receipt.is_empty() && !outcome.result.output.contains(item.receipt) {
+            outcome.result.output.push("\n${item.receipt}")
+        }
+    }
     if outcome.cancelled { return outcome }
 
     if aether_exec.shell.Cancellation.requested() {
@@ -438,6 +445,7 @@ priv fn parse_duration_arg(args: std.json.Value, field: str, fallback: Option<Se
 
 priv fn requested_detach(state: std.sync.Shared<std.sync.Mutex<MutableState>>, args: std.json.Value) -> Option<Seconds> fails { ArgError } {
     let fallback = std.sync.Shared.with_mutex(state, { mut s => s.detach_after_s })
+    if fallback.is_some() && args.get_view("detach_after_s").is_none() && aether_policy.invokes_lens(arg_str(args, "cmd") ?? "") { return .None }
     parse_duration_arg(args, "detach_after_s", fallback)?
 }
 
@@ -501,6 +509,7 @@ priv fn detach(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mut
         std.sys.IoError { .. } => return .None,
     }
     let spec = job_spec(settings, args)
+    spec.lens = .Some(lens_call(settings))
     try {
         let started = aether_exec.job_client.start_detached_job(job_dir, spec, exe)?
         let pending: Option<i32> = .None
@@ -509,6 +518,7 @@ priv fn detach(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mut
         if waited.state.is_terminal() {
             let code = waited.exit_code ?? (0 - 1)
             let settled = finished(call, aether_exec.job_client.format_settled_exec(waited), code != 0)
+            settled.result.media = waited.media.clone()
             settled.settled_job = .Some(waited.id.clone())
             return .Some(move settled)
         }
@@ -586,6 +596,11 @@ priv fn harness_write_dirs(settings: ExecSettings) -> Vec<str> needs { std.sys.F
     dirs
 }
 
+priv fn lens_call(settings: ExecSettings) -> aether_exec.shell.LensCall needs { std.sys.Fs, aether_exec.services.SessionOps } {
+    let root = settings.lens_root ?? std.path.join_in(std.path.host_flavor(), settings.blobs.root, "lens")
+    aether_exec.shell.LensCall.new(root, aether_exec.services.SessionOps.lens_epoch())
+}
+
 priv fn shell_request(settings: ExecSettings, args: ShellArgs) -> aether_exec.shell.ShellRequest needs { std.sys.Fs } {
     let request = aether_exec.shell.ShellRequest.new(args.cmd, raw_seconds(args.timeout_s), settings.sandbox, settings.supervisor)
     request.cwd_override = args.cwd.clone()
@@ -636,6 +651,8 @@ priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mu
     }
 
     let request = shell_request(settings, args)
+    let lens = lens_call(settings)
+    lens.export_to(mut request)
     let session = std.sync.Shared.with_mutex(state, { mut s => borrow_session(mut s) })
 
     let result: OneOutcome = try {
@@ -651,6 +668,7 @@ priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mu
         err => failed(call, "exec error: ${err.message()}"),
     }
     std.sync.Shared.with_mutex(state, { mut s => return_session(mut s, session) })
+    result.result.media = lens.collect()
     with_advisory(move result, advisory)
 }
 

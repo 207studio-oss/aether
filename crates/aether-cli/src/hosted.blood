@@ -27,6 +27,7 @@ pub fn run_mcp_tools(paths: aether_rpc.AppPaths, args: McpToolsArgs) needs { Exe
 priv fn wrap_config(paths: aether_rpc.AppPaths, args: WrapClaudeArgs, roots: OperatorRoots, ledger: str, prompt: str) -> aether_mcp.WrapClaudeConfig needs { std.sys.Fs, std.sys.Process } {
     aether_mcp.WrapClaudeConfig {
         prompt: prompt.clone(),
+        attach: args.attach.clone(),
         model: args.model.clone(),
         effort: args.effort.clone(),
         workspace: args.workspace.clone(),

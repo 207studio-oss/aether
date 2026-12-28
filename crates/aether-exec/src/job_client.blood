@@ -39,6 +39,7 @@ pub struct AsyncJobSpec {
     pub read_roots: Vec<str> = []
     pub write_scratch: Option<str> = .None
     pub extra_write_dirs: Vec<str> = []
+    pub lens: Option<aether_exec.shell.LensCall> = .None
 }
 
 pub fn AsyncJobSpec.gate(s: AsyncJobSpec) -> aether_policy.PolicyGate needs { std.sys.Fs } fails { aether_policy.PolicyError } {
@@ -51,6 +52,7 @@ pub fn AsyncJobSpec.shell_request(s: AsyncJobSpec, job_dir: str, launcher: aethe
     request.cwd_override = .Some(s.cwd.clone())
     for dir in s.extra_write_dirs { request.extra_write_dirs.push(dir.clone()) }
     request.export_harness_paths(s.ledger_path, .Some(job_dir.clone()))
+    if s.lens is .Some(lens) { lens.export_to(mut request) }
     request
 }
 
@@ -69,6 +71,7 @@ pub struct AsyncJobRecord {
     pub log_path: str
     pub folded_summary: str = ""
     pub output_hash: Option<str> = .None
+    pub media: Vec<aether_core.MediaRef> = []
 }
 
 pub struct JobError {

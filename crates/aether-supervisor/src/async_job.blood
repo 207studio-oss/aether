@@ -223,6 +223,7 @@ pub fn run_bg_runner_main(job_dir: str, job_id: str) -> u8
     save_quietly(job_dir, rec)
 
     let ran: Result<aether_exec.supervisor.Verdict, aether_exec.shell.ShellError> = try run_planned_job(job_dir, spec, log)
+    if spec.lens is .Some(lens) { rec.media = lens.collect() }
     let exit: JobExit = match move ran {
         .Ok(verdict) => job_exit(verdict, spec.timeout_s ?? 0u64),
         .Err(e) => {

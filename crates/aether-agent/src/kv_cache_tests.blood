@@ -129,3 +129,17 @@ test "miss on a clean local prefix names no slot" {
     assert kv_slot_after(kv_next("sys", ["a", "b", "c"])) == .None
     assert kv_slot_after(kv_next("sys", ["a", "b", "c", "d"])) == .None
 }
+
+test "lens KV shape tracks hashes without touching disk and stays append-only for 50 renders" {
+    let messages: Vec<aether_core.Message> = [aether_core.Message.user_text("render")]
+    let previous = kv_shape("anthropic", "model", "sys", messages)
+    for version in 1..=50u64 {
+        let media = aether_core.MediaRef { hash: digest("render $version"), store: "unavailable", width: 640, height: 480 }
+        let result = aether_core.ToolResult { name: "exec", tool_call_id: "call", is_error: false, output: "folded", media: [move media] }
+        messages.push(aether_core.Message.tool_results([move result]))
+        let next = kv_shape("anthropic", "model", "sys", messages)
+        assert is_prefix_extension(next, previous)
+        if version > 1 { assert next.message_hashes[version] != next.message_hashes[version - 1] }
+        previous = move next
+    }
+}

@@ -51,6 +51,12 @@ priv fn catalog(from: u64, to: u64) -> str {
     "[${std.text.join(parts, ",")}]"
 }
 
+test "lens_mcp_bridge_renders_image_receipts_without_printing_base64" {
+    let response = std.json.Value.parse(r#"{"content":[{"type":"text","text":"ok"},{"type":"image","mimeType":"image/png","data":"YWJj"}]}"#)?
+    let hash = aether_exec.blake3_hex(std.bytes.of_str("abc"))
+    assert call_text(response) == "ok\nvis:${hash[0..12]}"
+}
+
 priv fn rpc_result(id: u64, result: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
 }

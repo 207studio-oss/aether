@@ -4,6 +4,7 @@ Package {
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     ffi: Ffi { symbols: [] }
     deps: [
+        Dep { name: "image", source: .Blood }
         Dep { name: "aether_auth", source: .Path { path: "../aether-auth" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "aether_core", source: .Path { path: "../aether-core" } }
         Dep { name: "aether_exec", source: .Path { path: "../aether-exec" }, allow_ffi: true }

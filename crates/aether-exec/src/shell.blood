@@ -163,6 +163,40 @@ pub fn ShellRequest.export_harness_paths(mut req: ShellRequest, ledger_path: Opt
     if job_dir is .Some(dir) { req.extra_env.push([AETHER_JOB_DIR_ENV.clone(), dir.clone()]) }
 }
 
+@derive(std.Json)
+pub struct LensCall {
+    pub store: str
+    pub sidecar: str
+    pub epoch: str
+}
+
+pub fn LensCall.new(root: str, epoch: str) -> LensCall needs { std.sys.Fs } {
+    let store = try {
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.resolve(root)?
+    } catch { std.sys.IoError { .. } => root.clone() }
+    let (pid, seq) = std.sys.Fs.temp_seed("lens")
+    let sidecar = std.path.join_in(std.path.host_flavor(), store, "exec-$pid-$seq.jsonl")
+    LensCall { store, sidecar, epoch: epoch.clone() }
+}
+
+pub fn LensCall.export_to(lens: LensCall, mut request: ShellRequest) {
+    request.extra_write_dirs.push(lens.store.clone())
+    request.extra_env.push(["AETHER_LENS_OUT", lens.sidecar.clone()])
+    request.extra_env.push(["AETHER_LENS_STORE", lens.store.clone()])
+    request.extra_env.push(["AETHER_LENS_EPOCH", lens.epoch.clone()])
+}
+
+pub fn LensCall.collect(lens: LensCall) -> Vec<aether_core.MediaRef> needs { std.sys.Fs } {
+    let refs = aether_core.read_media_refs(lens.sidecar, lens.store, 4)
+    aether_exec.unlink_quiet(lens.sidecar)
+    let images: Vec<aether_core.MediaRef> = []
+    for item in refs {
+        if item.epoch == lens.epoch && item.mime_type == "image/png" { images.push(item.clone()) }
+    }
+    images
+}
+
 priv fn session_launcher(session: ShellSession) -> aether_exec.supervisor.SupervisorLauncher needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } {
     match session.launcher {
         .Some(chosen) => chosen.clone(),
@@ -232,7 +266,7 @@ priv fn windows_env_allowlist() -> Vec<str> {
 }
 
 priv fn is_reserved_env(name: str) -> bool {
-    name == "AETHER_WORKSPACE" || name == "AETHER_SANDBOX_POLICY" || name == "AETHER_WRITE_SCRATCH" || name == "AETHER_LEDGER_PATH" || name == "AETHER_JOB_DIR" || name == AETHER_VAULT_DIR_ENV
+    name == "AETHER_WORKSPACE" || name == "AETHER_SANDBOX_POLICY" || name == "AETHER_WRITE_SCRATCH" || name == "AETHER_LEDGER_PATH" || name == "AETHER_JOB_DIR" || name.starts_with("AETHER_LENS_") || name == AETHER_VAULT_DIR_ENV
 }
 
 priv fn base_environment() -> Vec<Vec<str>> needs { std.sys.Env } {
@@ -351,7 +385,7 @@ priv fn ensure_shim_link(dir: str, exe: str, stem: str) -> bool needs { std.sys.
 priv fn shim_dir_for_exe(base: str, exe: str) -> Option<str> needs { std.sys.Fs, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } {
     let dir = std.path.join_in(std.path.host_flavor(), base, "$SHIM_DIR_PREFIX${shim_dir_key(exe)}")
     if !aether_exec.private_dir(dir) { return .None }
-    for stem in ["apply_patch", "note", "bg"] {
+    for stem in ["apply_patch", "note", "bg", "lens"] {
         if !ensure_shim_link(dir, exe, stem) { return .None }
     }
     .Some(dir)

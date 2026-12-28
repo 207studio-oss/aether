@@ -48,7 +48,7 @@ test "openai_responses_stream_decodes_text_function_and_usage" {
 }
 
 test "openai_responses_replays_reasoning_in_order_and_guards_mismatch_or_orphan" {
-    let bare = aether_wire.openai_responses.build_body(test_req(.None))
+    let bare = test_wire_body(.OpenAiResponses, test_req(.None))?
     assert !test_has(bare, "include")
 
     let plan: Vec<std.json.Value> = [test_json(r#"{"type":"summary_text","text":"plan"}"#)]
@@ -69,14 +69,14 @@ test "openai_responses_replays_reasoning_in_order_and_guards_mismatch_or_orphan"
         aether_core.Message.assistant_blocks(move wrong),
         aether_core.Message.assistant_blocks(move orphan),
     ]
-    let body = aether_wire.openai_responses.build_body(CompletionRequest {
+    let body = test_wire_body(.OpenAiResponses, CompletionRequest {
         model: "gpt-6.3-astra",
         system_prompt: "sys",
         messages,
         tools: test_exec_tools(),
         reasoning_effort: .Some(.High),
         prompt_cache_key: .Some("aether:t1:e0"),
-    })
+    })?
     assert test_at(body, "include") == test_json(r#"["reasoning.encrypted_content"]"#)
     assert test_len(body, "input") == 5
     assert test_str(body, "input.0.role") == "user"
@@ -117,9 +117,9 @@ test "openai_responses_stream_decodes_reasoning_once_and_other_wires_omit_it" {
     ]
     let messages: Vec<aether_core.Message> = [aether_core.Message.assistant_blocks(move blocks)]
     let req = CompletionRequest { model: "m", system_prompt: "sys", messages, max_tokens: .Some(64) }
-    assert test_str(aether_wire.openai_chat.build_body(req), "messages.1.content") == "hi"
-    assert test_len(aether_wire.anthropic.build_body(req), "messages.0.content") == 1
-    assert test_len(aether_wire.google.build_body(req), "contents.0.parts") == 1
+    assert test_str(test_wire_body(.OpenAiChat, req)?, "messages.1.content") == "hi"
+    assert test_len(test_wire_body(.AnthropicMessages, req)?, "messages.0.content") == 1
+    assert test_len(test_wire_body(.GoogleGenAi, req)?, "contents.0.parts") == 1
 }
 
 test "openai_responses_classifies_overloaded_sse_error_as_503" {

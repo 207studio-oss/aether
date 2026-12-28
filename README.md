@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/207studio-oss/aether/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/207studio-oss/aether/ci.yml?branch=main&style=flat-square&label=CI&labelColor=191918&color=4A7C59" alt="CI"/></a>
-  <img src="https://img.shields.io/badge/Blood-0.0.19-D97757?style=flat-square&labelColor=191918" alt="Blood 0.0.19"/>
+  <img src="https://img.shields.io/badge/Blood-0.0.22-D97757?style=flat-square&labelColor=191918" alt="Blood 0.0.22"/>
   <img src="https://img.shields.io/badge/Tests-736%20macOS%20%7C%20736%20Linux-4A7C59?style=flat-square&labelColor=191918" alt="736 macOS and 736 Linux Tests Pass"/>
   <img src="https://img.shields.io/badge/Turn--0-202%20tok-D97757?style=flat-square&labelColor=191918" alt="202 Turn-0 Tokens"/>
   <img src="https://img.shields.io/badge/Cold%20Start-0.79%20ms%20Linux-7A756B?style=flat-square&labelColor=191918" alt="0.79 ms Linux Cold Start"/>
@@ -176,7 +176,7 @@ aether update --nightly # pull the rolling CI prerelease
 Choose one of `--stable` (default), `--nightly`, or `--tag TAG`. Switching from a newer nightly to stable may require `--force`. All channels compare SemVer first. For equal versions, a newer local commit blocks installation. If the remote commit timestamp is missing or zero, Aether uses `published_at` when available. Equal or unknown timestamps allow a different build to install. A build from source carries no commit identity, so replacing it with a release of the same version requires `--force`.
 
 `--check --json` exits zero for `local_ahead`, `up_to_date`, `update_available`, or `no_stable_release` and never downloads the binary, even with `--force`. A downgrade attempt exits nonzero before downloading unless you pass `--force` to install.
-Or build from source with [Blood](https://github.com/anomalyco/blood) 0.0.19:
+Or build from source with [Blood](https://github.com/anomalyco/blood) 0.0.22:
 ```sh
 git clone https://github.com/207studio-oss/aether && cd aether
 blood pkg fetch
@@ -202,6 +202,22 @@ aether wrap-claude "Implement feature and pass all tests" --model sonnet --effor
 aether serve --workspace /path/to/repo
 aether mcp-tools --workspace /path/to/repo
 ```
+
+### Lens
+
+Run Lens inside `exec` to return PNGs with the command output. Both `aether run` and `aether wrap-claude` put `lens` on PATH and accept `--attach reference.png` to pin an image from the start.
+
+```sh
+lens view reference.png --slot target --pin
+python render.py && lens compare reference.png out.png --slot hero
+lens view out.png --roi 24,48,320,180 --ruler
+lens sheet before.png after.png --cols 2
+lens sheet recording.mp4
+```
+
+Overviews fit a 1568-pixel long edge. Crops preserve source pixels. Compare reports changed pixels, maximum channel delta and up to three native regions. Sheets accept up to nine images or a single video via the FFmpeg Skydive grid. Each exec can return four images. The decoder accepts up to 64 million pixels per image.
+
+Use `lens view vis:HASH` with the short ID from a receipt to recall a stored image. An unchanged slot returns a receipt within the current epoch. Add `--force` to resend the image. Compaction and baton handoff retain pinned images and the newest two renders per slot. Use `aether lens` outside the harness for local receipts and PNGs under `.aether/lens`.
 
 `aether run` accepts two prompt cache and context options:
 

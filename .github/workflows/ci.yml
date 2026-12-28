@@ -78,7 +78,7 @@ jobs:
           GIT_HASH: ${{ needs.build.outputs.git_hash }}
         run: |
           SUBJECT=$(git log -1 --pretty=%s)
-          NOTES=$(printf 'Rolling Blood 0.0.19 CI build from `main` commit `%s` — %s\n\nUpdate to the latest nightly build:\n```sh\naether update --nightly\n```\n' "$GIT_HASH" "$SUBJECT")
+          NOTES=$(printf 'Rolling Blood 0.0.22 CI build from `main` commit `%s` — %s\n\nUpdate to the latest nightly build:\n```sh\naether update --nightly\n```\n' "$GIT_HASH" "$SUBJECT")
           MAIN_SHA=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
           if [[ "$GITHUB_SHA" != "$MAIN_SHA" ]]; then
             echo "Skipping nightly for $GITHUB_SHA, main is at $MAIN_SHA"

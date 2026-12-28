@@ -289,7 +289,7 @@ priv fn hang_up_after(events: std.sync.Channel<ServerEvent>, replies: u64) needs
     let _ = events.send(ServerEvent.Hangup { error: .None })
 }
 
-priv fn serve_lines(input: Vec<str>) needs { McpOutput, McpCapture, aether_mcp.ToolHost, std.tasks.Tasks, std.sys.Clock } {
+priv fn serve_lines(input: Vec<str>) needs { McpOutput, McpCapture, aether_mcp.ToolHost, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
     let events: std.sync.Channel<ServerEvent> = std.sync.Channel.new(0)
     for line in input {
         let _ = events.send(ServerEvent.Line { text: line.clone() })
@@ -513,7 +513,7 @@ priv fn feed_then_cancel(events: std.sync.Channel<ServerEvent>) needs { std.sys.
     let _ = events.send(ServerEvent.Hangup { error: .None })
 }
 
-priv fn serve_with_cancel() needs { McpOutput, aether_mcp.ToolHost, std.tasks.Tasks, std.sys.Clock } {
+priv fn serve_with_cancel() needs { McpOutput, aether_mcp.ToolHost, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
     let events: std.sync.Channel<ServerEvent> = std.sync.Channel.new(0)
     let ok: bool = false
     scope {
@@ -633,6 +633,62 @@ priv fn filled(n: u64, c: str) -> str {
         out.push(c)
     }
     out
+}
+
+priv const MCP_PIXEL: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+priv fn lens_fixture(store: str, bytes: Vec<u8>, version: u64) -> aether_core.MediaRef needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hash = aether_exec.blake3_hex(bytes)
+    let media = aether_core.MediaRef {
+        hash: hash.clone(), store: store.clone(), width: 1, height: 1, version, slot: "hero",
+        receipt: "vis:${hash[0..12]} slot=hero v$version 1x1",
+    }
+    std.sys.Fs.make_dir_all(store)?
+    std.sys.Fs.write(media.path(), bytes)?
+    media
+}
+
+test "lens_mcp_round_trip_preserves_text_and_maps_images_to_receipts" {
+    provide { std.sys.MemFs } {
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(MCP_PIXEL), .Standard)?
+        let media = lens_fixture("lens", bytes, 1)?
+        let result = std.json.Value.parse(tool_payload(media.receipt, false, [media.clone()]))?
+        assert !(at_path(result, "isError").as_bool() ?? true)
+        assert at_path(result, "content").len() == 2
+        assert str_at(result, "content.0.text") == media.receipt
+        assert str_at(result, "content.1.type") == "image"
+        assert str_at(result, "content.1.mimeType") == "image/png"
+        assert str_at(result, "content.1.data") == MCP_PIXEL
+        assert tool_result_text(result) == media.receipt
+        let image_only = std.json.Value.parse("{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"$MCP_PIXEL\"}}]}")?
+        assert tool_result_text(image_only) == "vis:${media.hash[0..12]}"
+        std.sys.Fs.remove(media.path())?
+        let unavailable = std.json.Value.parse(tool_payload("done", false, [media.clone()]))?
+        assert tool_result_text(unavailable).contains(media.receipt)
+        assert !unavailable.encode().contains(MCP_PIXEL)
+    }
+}
+
+test "lens_mcp_repeated_render_with_changing_pixels_does_not_collapse_or_warn" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, McpOutput.Buffer, aether_mcp.ToolHost.Shell("lens", false, .None) } {
+        let server = Server { memory: result_memory() }
+        let text = filled(700, "x")
+        for i in 1..6 {
+            handle_line(mut server, call_line(i, "exec", "./render.sh && lens view frame.png --slot hero"))
+            let .Some(job) = take_ready(mut server) else { assert false; return }
+            let result = tool_result(job.call, text, false)
+            result.media.push(lens_fixture("lens", std.bytes.of_str("render$i"), i)?)
+            server.running.push(move job)
+            handle_done(mut server, "$i", aether_exec.executor.ExecOutcome { result })
+        }
+        let written = McpCapture.lines()
+        assert written.len() == 5
+        for line in written {
+            let result = std.json.Value.parse(line)?
+            assert output_text(result) == text
+            assert str_at(result, "result.content.1.type") == "image"
+        }
+    }
 }
 
 test "repeat_guard_collapses_only_identical_successful_reads" {

@@ -1,0 +1,67 @@
+namespace aether_wire.parts
+
+pub fn text_part(wire: aether_auth.WireKind, text: str) -> std.json.Value {
+    if wire == .GoogleGenAi {
+        return aether_wire.jv.object([("text", aether_wire.jv.string(text))])
+    }
+    let kind = if wire == .OpenAiResponses { "input_text" } else { "text" }
+    aether_wire.jv.object([("type", aether_wire.jv.string(kind)), ("text", aether_wire.jv.string(text))])
+}
+
+pub fn media_part(wire: aether_auth.WireKind, mime: str, data: str) -> std.json.Value {
+    match wire {
+        .AnthropicMessages => aether_wire.jv.object([
+            ("type", aether_wire.jv.string("image")),
+            ("source", aether_wire.jv.object([
+                ("type", aether_wire.jv.string("base64")),
+                ("media_type", aether_wire.jv.string(mime)),
+                ("data", aether_wire.jv.string(data)),
+            ])),
+        ]),
+        .OpenAiResponses => aether_wire.jv.object([
+            ("type", aether_wire.jv.string("input_image")),
+            ("image_url", aether_wire.jv.string("data:$mime;base64,$data")),
+        ]),
+        .OpenAiChat => aether_wire.jv.object([
+            ("type", aether_wire.jv.string("image_url")),
+            ("image_url", aether_wire.jv.object([("url", aether_wire.jv.string("data:$mime;base64,$data"))])),
+        ]),
+        .GoogleGenAi => aether_wire.jv.object([("inlineData", aether_wire.jv.object([
+            ("mimeType", aether_wire.jv.string(mime)),
+            ("data", aether_wire.jv.string(data)),
+        ]))]),
+    }
+}
+
+pub fn visual(wire: aether_auth.WireKind, media: aether_core.MediaRef) -> std.json.Value needs { std.sys.Fs } {
+    if media.load_base64() is .Some(data) { return media_part(wire, media.mime_type, data) }
+    text_part(wire, "[media unavailable] ${media.receipt}")
+}
+
+pub fn tool_content(wire: aether_auth.WireKind, result: aether_core.ToolResult) -> std.json.Value needs { std.sys.Fs } {
+    if result.media.is_empty() { return aether_wire.jv.string(result.output) }
+    let parts: Vec<std.json.Value> = []
+    if !result.output.is_empty() { parts.push(text_part(wire, result.output)) }
+    for media in result.media { parts.push(visual(wire, media)) }
+    aether_wire.jv.list(parts)
+}
+
+pub fn openai_user_content(wire: aether_auth.WireKind, m: aether_core.Message) -> std.json.Value needs { std.sys.Fs } {
+    let has_media = false
+    for b in m.blocks {
+        if b is .Media { .. } || b is .Visual { .. } { has_media = true }
+    }
+    if !has_media { return aether_wire.jv.string(m.text_content()) }
+    let parts: Vec<std.json.Value> = []
+    for b in m.blocks {
+        match b {
+            .Text { text } => {
+                if !text.is_empty() { parts.push(text_part(wire, text)) }
+            },
+            .Media { mime_type, data_base64 } => parts.push(media_part(wire, mime_type, data_base64)),
+            .Visual { media } => parts.push(visual(wire, media)),
+            .ToolUse { .. } | .ToolResult { .. } | .Reasoning { .. } => (),
+        }
+    }
+    aether_wire.jv.list(parts)
+}

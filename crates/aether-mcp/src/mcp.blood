@@ -5,6 +5,7 @@ You are Aether, an autonomous engineering and systems agent. Act directly with m
 
 Tool:
 - mcp__aether__exec(cmd, cwd?, timeout_s?, detach_after_s?): Run workspace shell commands. `apply_patch` (diffs), `note` (persistent ledger), and `bg` (async jobs) are on PATH. Large outputs fold into previews; read the full output from the overflow log path in the fold header using `mcp__aether__exec`.
+- `lens view PATH|vis:HASH`, `lens compare REF CUR`, `lens sheet PATH...` return images inline.
 
 Rules:
 - Use only `mcp__aether__exec`. Batch independent read-only calls in parallel when helpful.
@@ -75,8 +76,34 @@ priv fn response_err(id: str, code: i64, message: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${aether_core.encode_str(message)}}}"
 }
 
-priv fn tool_payload(output: str, is_error: bool) -> str {
-    "{\"content\":[{\"text\":${aether_core.encode_str(output)},\"type\":\"text\"}],\"isError\":$is_error}"
+priv fn write_text_part(mut w: std.json.Writer, text: str) {
+    w.begin_object()
+    w.field_str("text", text)
+    w.field_str("type", "text")
+    w.end_object()
+}
+
+priv fn tool_payload(output: str, is_error: bool, media: Vec<aether_core.MediaRef>) -> str needs { std.sys.Fs } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("content")
+    w.begin_array()
+    write_text_part(mut w, output)
+    for item in media {
+        if item.load_base64() is .Some(data) {
+            w.begin_object()
+            w.field_str("type", "image")
+            w.field_str("data", data)
+            w.field_str("mimeType", item.mime_type)
+            w.end_object()
+        } else {
+            write_text_part(mut w, "[image unavailable] ${item.receipt}")
+        }
+    }
+    w.end_array()
+    w.field_bool("isError", is_error)
+    w.end_object()
+    w.finish()
 }
 
 priv struct ResultMemory {
@@ -247,11 +274,11 @@ priv fn index_of(jobs: Vec<Job>, key: str) -> Option<u64> {
     .None
 }
 
-priv fn handle_cancel(mut server: Server, key: str) needs { McpOutput, aether_mcp.ToolHost } {
+priv fn handle_cancel(mut server: Server, key: str) needs { McpOutput, aether_mcp.ToolHost, std.sys.Fs } {
     if index_of(server.queue, key) is .Some(at) {
         let taken = try server.queue.remove(at)
         if taken is .Ok(job) {
-            emit_line(mut server, response_ok(job.id, tool_payload("tool execution cancelled before start", true)))
+            emit_line(mut server, response_ok(job.id, tool_payload("tool execution cancelled before start", true, [])))
         }
         return
     }
@@ -261,13 +288,13 @@ priv fn handle_cancel(mut server: Server, key: str) needs { McpOutput, aether_mc
     }
 }
 
-priv fn hang_up(mut server: Server) needs { McpOutput, aether_mcp.ToolHost } {
+priv fn hang_up(mut server: Server) needs { McpOutput, aether_mcp.ToolHost, std.sys.Fs } {
     server.eof = true
     cancel_running(mut server)
     while !server.queue.is_empty() {
         let taken = try server.queue.remove(0)
         if taken is .Ok(job) {
-            emit_line(mut server, response_ok(job.id, tool_payload("not started: client closed stdin", true)))
+            emit_line(mut server, response_ok(job.id, tool_payload("not started: client closed stdin", true, [])))
         }
     }
 }
@@ -288,7 +315,7 @@ priv fn held_by(mut server: Server, job: Job) -> Option<str> needs { aether_mcp.
     .Some(id)
 }
 
-priv fn handle_line(mut server: Server, line: str) needs { McpOutput, aether_mcp.ToolHost } {
+priv fn handle_line(mut server: Server, line: str) needs { McpOutput, aether_mcp.ToolHost, std.sys.Fs } {
     let trimmed = line.trim()
     if trimmed.is_empty() {
         return
@@ -354,7 +381,7 @@ priv fn handle_line(mut server: Server, line: str) needs { McpOutput, aether_mcp
     })
 }
 
-priv fn handle_done(mut server: Server, key: str, outcome: aether_exec.executor.ExecOutcome) needs { McpOutput, aether_mcp.ToolHost } {
+priv fn handle_done(mut server: Server, key: str, outcome: aether_exec.executor.ExecOutcome) needs { McpOutput, aether_mcp.ToolHost, std.sys.Fs } {
     let .Some(at) = index_of(server.running, key) else { return }
     let taken = try server.running.remove(at)
     let .Ok(job) = move taken else { return }
@@ -375,8 +402,9 @@ priv fn handle_done(mut server: Server, key: str, outcome: aether_exec.executor.
             shown = aether_mcp.ToolHost.diet(job.cmd, shown)
         }
         let collapsible = shapes_exec && !job.mutating && !is_error
-        let stale = server.memory.stale.observe(job.sig, shown)
-        let repeated = observe_repeat(mut server.memory, job.sig, collapsible, shown)
+        let observed = if outcome.result.media.is_empty() { shown.clone() } else { "$shown\n${aether_core.visual_digest(outcome.result.media)}" }
+        let stale = server.memory.stale.observe(job.sig, observed)
+        let repeated = observe_repeat(mut server.memory, job.sig, collapsible, observed)
         if repeated {
             let log_path = aether_mcp.ToolHost.output_log_path(shown)
             if !log_path.is_empty() {
@@ -388,10 +416,10 @@ priv fn handle_done(mut server: Server, key: str, outcome: aether_exec.executor.
             shown.push(STALE_HINT)
         }
     }
-    emit_line(mut server, response_ok(job.id, tool_payload(shown, failed)))
+    emit_line(mut server, response_ok(job.id, tool_payload(shown, failed, outcome.result.media)))
 }
 
-priv fn server_loop(events: std.sync.Channel<ServerEvent>) -> Server needs { McpOutput, aether_mcp.ToolHost, std.tasks.Tasks } {
+priv fn server_loop(events: std.sync.Channel<ServerEvent>) -> Server needs { McpOutput, aether_mcp.ToolHost, std.tasks.Tasks, std.sys.Fs } {
     let server = Server { memory: result_memory() }
     let jobs: std.sync.Channel<Dispatch> = std.sync.Channel.new(0)
     scope(max_concurrency = 64) {
@@ -401,7 +429,7 @@ priv fn server_loop(events: std.sync.Channel<ServerEvent>) -> Server needs { Mcp
                 let .Some(job) = take_ready(mut server) else { break }
                 if held_by(mut server, job) is .Some(blocker) {
                     let refusal = "not started: blocked by $blocker (detached writer still running; bg wait $blocker | bg kill $blocker)"
-                    emit_line(mut server, response_ok(job.id, tool_payload(refusal, true)))
+                    emit_line(mut server, response_ok(job.id, tool_payload(refusal, true, [])))
                     continue
                 }
                 let _ = jobs.send(Dispatch {
@@ -446,7 +474,7 @@ priv fn server_loop(events: std.sync.Channel<ServerEvent>) -> Server needs { Mcp
     server
 }
 
-priv fn serve_mcp(events: std.sync.Channel<ServerEvent>) needs { McpOutput, aether_mcp.ToolHost, std.tasks.Tasks } fails { McpServerError } {
+priv fn serve_mcp(events: std.sync.Channel<ServerEvent>) needs { McpOutput, aether_mcp.ToolHost, std.tasks.Tasks, std.sys.Fs } fails { McpServerError } {
     let server = server_loop(events)
     if server.broken is .Some(detail) {
         fail McpServerError { message: detail.clone() }
@@ -497,7 +525,7 @@ priv fn pump_stdin(events: std.sync.Channel<ServerEvent>) needs { std.sys.Stdio 
     let _ = events.send(ServerEvent.Hangup { error })
 }
 
-pub fn run_mcp_tools_server() needs { McpOutput, aether_mcp.ToolHost, std.sys.Stdio, std.tasks.Tasks } fails { McpServerError } {
+pub fn run_mcp_tools_server() needs { McpOutput, aether_mcp.ToolHost, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs } fails { McpServerError } {
     let events: std.sync.Channel<ServerEvent> = std.sync.Channel.new(0)
     let failure: Option<str> = .None
     scope {
@@ -972,15 +1000,19 @@ priv fn content_blocks(event: std.json.Value) -> Vec<std.json.Value> {
 }
 
 priv fn tool_result_text(block: std.json.Value) -> str {
-    let content = field(block, "content")
+    let .Some(content) = block.get_view("content") else { return "" }
     if content.as_str() is .Some(text) {
         return text.clone()
     }
     let parts: Vec<str> = []
     if content.is_array() {
         for i in 0..content.len() {
-            if content.at_view(i) is .Some(part) && aether_mcp.str_member(part, "text") is .Some(text) {
+            let .Some(part) = content.at_view(i) else { continue }
+            if aether_mcp.str_member(part, "text") is .Some(text) {
                 parts.push(text.clone())
+            } else if aether_mcp.str_member(part, "type") == .Some("image") {
+                let id = aether_mcp.image_receipt(part)
+                if !std.text.join(parts, "\n").contains(id) { parts.push(id) }
             }
         }
     }
@@ -1567,6 +1599,41 @@ priv fn should_tee_event(line: str) -> bool {
     !(aether_mcp.str_member(event, "type") == .Some("stream_event") && aether_mcp.str_member(field(event, "event"), "type") == .Some("content_block_delta"))
 }
 
+priv fn write_event(mut w: std.json.Writer, value: std.json.Value) {
+    match value {
+        .Object { keys, values } => {
+            w.begin_object()
+            let kind = aether_mcp.str_member(value, "type") ?? ""
+            if kind == "image" || kind == "base64" {
+                w.field_str("type", kind)
+                w.field_str("receipt", aether_mcp.image_receipt(value))
+            } else {
+                for i in 0..keys.len() {
+                    w.key(keys[i])
+                    if keys[i] == "data_base64" { w.str("[redacted]") } else { write_event(mut w, values[i]) }
+                }
+            }
+            w.end_object()
+        },
+        .List { items } => {
+            w.begin_array()
+            for i in 0..items.len() { write_event(mut w, items[i]) }
+            w.end_array()
+        },
+        .Str { value: text } => w.str(if text.starts_with("data:image/") { "[redacted]" } else { text.clone() }),
+        _ => aether_core.write_value(mut w, value),
+    }
+}
+
+priv fn redact_media(line: str) -> str {
+    if !line.contains("image") && !line.contains("base64") { return line.clone() }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(line)
+    let .Some(event) = move parsed else { return r#"{"type":"redacted"}"# }
+    let w = std.json.Writer.new()
+    write_event(mut w, event)
+    w.finish()
+}
+
 priv fn append_event(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Append)?
     defer std.sys.Fs.close_quiet(move fd)
@@ -1630,15 +1697,16 @@ priv fn consume_line(mut pump: Pump, line: str) -> Option<PumpEnd> needs { std.s
     if line.trim().is_empty() {
         return .None
     }
-    if should_tee_event(line) && pump.events_path is .Some(path) {
-        let written: Option<()> = try append_event(path, line)
+    let sanitized = redact_media(line)
+    if should_tee_event(sanitized) && pump.events_path is .Some(path) {
+        let written: Option<()> = try append_event(path, sanitized)
         if written.is_none() {
             WrapOutput.err("[aether wrap-claude] warning: events tee write failed; disabling --events")
             pump.events_path = .None
         }
     }
     try {
-        let messages = observe(mut pump.progress, line, seconds_since(pump.started_ns))?
+        let messages = observe(mut pump.progress, sanitized, seconds_since(pump.started_ns))?
         for message in messages {
             WrapOutput.err(message)
             pump.last_emit_ns = std.sys.Clock.now()
@@ -2070,6 +2138,8 @@ priv fn hash_ledger(mut hasher: std.hash.Blake3, state: std.json.Value) {
 priv fn progress_evidence(workspace: str, ledger_path: Option<str>, edited: Vec<str>) -> Evidence needs { std.sys.Process, std.sys.Fs } {
     let hasher = std.hash.Blake3.new()
     if ledger_path is .Some(path) {
+        let media = aether_core.retained_media(aether_core.lens_history(path))
+        if !media.is_empty() { hash_tagged(mut hasher, "VIS", aether_core.visual_digest(media)) }
         let raw: Option<str> = try std.sys.Fs.read_text(path)
         if raw is .Some(text) {
             let parsed: Option<std.json.Value> = try std.json.Value.parse(text)
@@ -2200,6 +2270,7 @@ priv fn build_done_check_fresh_prompt(
 
 pub struct WrapClaudeOptions {
     pub prompt: str,
+    pub initial_media: Vec<aether_core.MediaRef> = [],
     pub model: str,
     pub effort: str,
     pub workspace: str,
@@ -2243,6 +2314,44 @@ priv struct Session {
     args: Vec<str>,
     prompt: str,
     persisted: bool,
+    reanchor: bool = false,
+}
+
+priv fn attach_prompt_media(mut call: ClaudeCall, history: Vec<aether_core.MediaRef>) needs { std.sys.Fs } {
+    if history.is_empty() { return }
+    let keep = aether_core.retained_media(history)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "user")
+    w.key("message")
+    w.begin_object()
+    w.field_str("role", "user")
+    w.key("content")
+    w.begin_array()
+    write_text_part(mut w, call.prompt)
+    let next: u64 = 0
+    for item in history {
+        write_text_part(mut w, if item.receipt.is_empty() { "vis:${item.hash[0..12]}" } else { item.receipt.clone() })
+        if next >= keep.len() || item != keep[next] { continue }
+        next += 1
+        let .Some(data) = item.load_base64() else { continue }
+        w.begin_object()
+        w.field_str("type", "image")
+        w.key("source")
+        w.begin_object()
+        w.field_str("type", "base64")
+        w.field_str("media_type", item.mime_type)
+        w.field_str("data", data)
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    call.prompt = w.finish()
+    call.prompt.push("\n")
+    call.args.push("--input-format")
+    call.args.push("stream-json")
 }
 
 priv fn session_args(opts: WrapClaudeOptions, launch: Launch, mode: WrapClaudeSessionMode) -> Vec<str> {
@@ -2389,6 +2498,11 @@ priv fn supervise_sessions(
             baton_threshold: baton_armed(opts.baton_threshold, opts.baton_max, batons),
             claude_config_dir: active_account.clone(),
         }
+        if session.reanchor && opts.ledger_path is .Some(path) {
+            attach_prompt_media(mut call, aether_core.lens_history(path))
+        } else if feedback_pending.is_none() && batons == 0 {
+            attach_prompt_media(mut call, opts.initial_media)
+        }
         let run = try {
             stream_claude(call, mut blockers)?
         } catch {
@@ -2450,6 +2564,7 @@ priv fn supervise_sessions(
             feedback_pending = .None
             session.args = session_args(opts, launch, fresh)
             session.persisted = fresh_persists
+            session.reanchor = true
             continue
         }
         let failed_report = reported_error(run.progress.final_result)
@@ -2490,6 +2605,7 @@ priv fn supervise_sessions(
                         }
                         session.args = session_args(opts, launch, fresh)
                         session.persisted = fresh_persists
+                        session.reanchor = true
                         continue
                     }
                 }
@@ -2516,10 +2632,12 @@ priv fn supervise_sessions(
                         session.prompt = feedback.clone()
                         session.args = session_args(opts, launch, WrapClaudeSessionMode.Resume { session_id: sid.clone() })
                         session.persisted = !user_disabled
+                        session.reanchor = false
                     } else {
                         session.prompt = build_done_check_fresh_prompt(feedback, opts.prompt, opts.ledger_path, launch.ws_abs)
                         session.args = session_args(opts, launch, fresh)
                         session.persisted = fresh_persists
+                        session.reanchor = true
                     }
                     continue
                 },

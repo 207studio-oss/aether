@@ -14,7 +14,7 @@ test "anthropic_two_messages_preserve_default_cache_bytes" {
         max_tokens: .Some(256),
     }
     let expected = r#"{"model":"m","max_tokens":256,"stream":true,"system":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":[{"type":"text","text":"u"}]},{"role":"assistant","content":[{"type":"text","text":"a","cache_control":{"type":"ephemeral"}}]}],"tools":[{"name":"t","description":"d","input_schema":{},"cache_control":{"type":"ephemeral"}}]}"#
-    assert aether_wire.anthropic.build_body(req).encode() == expected
+    assert test_wire_body(.AnthropicMessages, req)?.encode() == expected
 }
 
 test "anthropic_sliding_breakpoint_marks_the_original_message_end_in_a_merged_turn" {
@@ -37,7 +37,7 @@ test "anthropic_sliding_breakpoint_marks_the_original_message_end_in_a_merged_tu
     }
     for ttl in ["1h", "5m"] {
         req.cache_ttl = .Some(ttl.clone())
-        let body = aether_wire.anthropic.build_body(req)
+        let body = test_wire_body(.AnthropicMessages, req)?
         assert test_len(body, "messages") == 5
         assert test_str(body, "messages.4.content.1.type") == "image"
         assert test_cache_control_count(body) == 4
@@ -54,11 +54,11 @@ test "anthropic_sliding_breakpoint_alone_matches_overlapping_explicit_breakpoint
         system_prompt: "sys",
         messages: [aether_core.Message.user_text("u1"), aether_core.Message.assistant_text("a1"), aether_core.Message.user_text("u2")],
     }
-    let body = aether_wire.anthropic.build_body(req)
+    let body = test_wire_body(.AnthropicMessages, req)?
     assert test_cache_control_count(body) == 2
     assert test_str(body, "messages.0.content.0.cache_control.type") == "ephemeral"
     req.cache_breakpoint_index = .Some(0)
-    assert aether_wire.anthropic.build_body(req).encode() == body.encode()
+    assert test_wire_body(.AnthropicMessages, req)?.encode() == body.encode()
 }
 
 test "anthropic_skips_sliding_breakpoint_when_target_emits_no_content" {
@@ -74,7 +74,7 @@ test "anthropic_skips_sliding_breakpoint_when_target_emits_no_content" {
             messages: [aether_core.Message.user_text("u1"), target, aether_core.Message.assistant_text("a1"), aether_core.Message.user_text("u2")],
             cache_breakpoint_index: .Some(3),
         }
-        let body = aether_wire.anthropic.build_body(req)
+        let body = test_wire_body(.AnthropicMessages, req)?
         assert test_len(body, "messages") == 3
         assert test_cache_control_count(body) == 2
         assert test_str(body, "messages.2.content.0.cache_control.type") == "ephemeral"
@@ -100,7 +100,7 @@ test "anthropic_request_sets_cache_breakpoints_and_decodes_stream" {
         cache_breakpoint_index: .Some(1),
         max_tokens: .Some(1024),
     }
-    let body = aether_wire.anthropic.build_body(req)
+    let body = test_wire_body(.AnthropicMessages, req)?
     assert test_str(body, "system.0.cache_control.type") == "ephemeral"
     assert test_str(body, "messages.0.content.0.cache_control.type") == "ephemeral"
     assert test_str(body, "messages.1.content.0.cache_control.type") == "ephemeral"
@@ -143,7 +143,7 @@ test "anthropic_merges_consecutive_user_roles_after_compaction_and_steer" {
         cache_breakpoint_index: .Some(4),
         max_tokens: .Some(1024),
     }
-    let body = aether_wire.anthropic.build_body(req)
+    let body = test_wire_body(.AnthropicMessages, req)?
     assert test_len(body, "messages") == 3
     assert test_str(body, "messages.0.role") == "user"
     assert test_len(body, "messages.0.content") == 2

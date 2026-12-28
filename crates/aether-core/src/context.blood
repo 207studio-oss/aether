@@ -45,6 +45,7 @@ priv fn masked_message(message: Message) -> Message {
                 name: result.name.clone(),
                 output: "[masked stale output (${result.output.len()} bytes)]",
                 is_error: result.is_error,
+                media: result.media.clone(),
             }))
         } else {
             blocks.push(block.clone())
@@ -140,8 +141,15 @@ priv fn hash_block(mut hasher: std.hash.Blake3, block: ContentBlock) {
         .ToolResult { result } => {
             hasher.update(std.bytes.of_str("R"))
             push_terminated(mut hasher, result.tool_call_id)
+            push_terminated(mut hasher, result.name)
             hasher.update([if result.is_error { 1u8 } else { 0u8 }])
             push_sized(mut hasher, result.output)
+            if !result.media.is_empty() { push_sized(mut hasher, visual_digest(result.media)) }
+        },
+        .Visual { media } => {
+            hasher.update(std.bytes.of_str("V"))
+            push_terminated(mut hasher, media.mime_type)
+            push_sized(mut hasher, media.hash)
         },
         .Media { mime_type, data_base64 } => {
             hasher.update(std.bytes.of_str("M"))
@@ -157,6 +165,10 @@ priv fn hash_block(mut hasher: std.hash.Blake3, block: ContentBlock) {
             hasher.update(std.bytes.of_str(summary_json(reasoning.summary)))
         },
     }
+}
+
+pub fn Message.prompt_hash(msg: Message) -> str {
+    std.enc.hex_32(hash_emitted_message([0u8; 32], msg))
 }
 
 priv fn hash_emitted_message(prev: [u8; 32], msg: Message) -> [u8; 32] {

@@ -78,6 +78,8 @@ priv fn test_wire_spec(wire: aether_auth.WireKind) -> aether_auth.ProviderAuthSp
 }
 
 priv fn test_wire_body(wire: aether_auth.WireKind, req: CompletionRequest) -> std.json.Value fails { WireError } {
-    let (_, body) = build_endpoint_and_body(test_wire_spec(wire)?, req)?
-    body
+    provide { std.sys.Fs.Empty } {
+        let (_, body) = build_endpoint_and_body(test_wire_spec(wire)?, req)?
+        body
+    }
 }

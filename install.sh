@@ -124,7 +124,7 @@ elif curl -fsSL "$BASE_URL/${BIN_NAME}-${TARGET}.tar.gz" -o "$TMP_DIR/archive.ta
   fi
 else
   err "no prebuilt binary found for $TARGET (tag=$TAG). See https://github.com/$REPO/releases for available builds.
-To build from source, install Blood 0.0.19 (https://github.com/anomalyco/blood) and run from the repository root:
+To build from source, install Blood 0.0.22 (https://github.com/anomalyco/blood) and run from the repository root:
   blood pkg fetch
   blood build aether_cli.main --release --opt z -o aether"
 fi

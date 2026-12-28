@@ -114,7 +114,7 @@ pub fn WireClient.open_stream(
     req: CompletionRequest,
     billing: aether_auth.BillingPolicy,
     stream_idle_override: Option<Option<std.time.Duration>>,
-) -> EventStream needs { http.Client, AccountPool, std.tasks.Tasks, std.sys.Clock } fails { WireError } {
+) -> EventStream needs { http.Client, AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { WireError } {
     check_cancelled()?
     let .Some(spec) = AccountPool.spec(provider) else {
         fail WireError.Auth { source: aether_auth.AuthError.ProviderNotFound { provider: provider.clone() } }
@@ -245,7 +245,7 @@ priv fn quarantine(account_id: str, wait: std.time.Duration) needs { AccountPool
     }
 }
 
-pub fn build_endpoint_and_body(spec: aether_auth.ProviderAuthSpec, req: CompletionRequest) -> (str, std.json.Value) fails { WireError } {
+pub fn build_endpoint_and_body(spec: aether_auth.ProviderAuthSpec, req: CompletionRequest) -> (str, std.json.Value) needs { std.sys.Fs } fails { WireError } {
     let end = spec.base_url.len()
     while end > 0 && spec.base_url.byte(end - 1) == '/' { end -= 1 }
     let base = spec.base_url[0..end]

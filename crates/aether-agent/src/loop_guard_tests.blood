@@ -145,3 +145,17 @@ test "json key order is canonicalized and reset restores nudge budget" {
     assert guard.record_step(c2, ok) == .Continue
     expect_nudge(guard.record_step(c3, ok), .DirectRepeat)
 }
+
+test "lens changing visual outputs are progress even with identical folded text and alternating frames" {
+    let guard = LoopGuard.standard()
+    let calls: Vec<aether_core.ToolCall> = [tc("1", "exec", r#"{"cmd":"./render.sh && lens view frame.png"}"#)]
+    let result = tr("1", "exec", "rendered", false)
+    for step in 0..12u64 {
+        let frame = step % 2
+        let hash = std.enc.hex_32(std.hash.blake3(std.bytes.of_str("image $frame")))
+        result.media = [aether_core.MediaRef { hash, store: "lens", width: 120, height: 100 }]
+        assert guard.record_step(calls, [result.clone()]) == .Continue
+    }
+    assert guard.record_step(calls, [result.clone()]) == .Continue
+    expect_nudge(guard.record_step(calls, [result]), .DirectRepeat)
+}

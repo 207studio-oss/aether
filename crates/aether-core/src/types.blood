@@ -54,6 +54,7 @@ pub struct ToolResult {
     pub name: str,
     pub output: str,
     pub is_error: bool,
+    pub media: Vec<MediaRef> = [],
 }
 
 @derive(Eq)
@@ -70,6 +71,7 @@ pub enum ContentBlock {
     ToolUse { call: ToolCall }
     ToolResult { result: ToolResult }
     Media { mime_type: str, data_base64: str }
+    Visual { media: MediaRef }
     Reasoning { reasoning: ReasoningBlock }
 }
 
@@ -170,8 +172,13 @@ pub fn ContentBlock.estimated_tokens(b: ContentBlock) -> u64 {
             std.u64.saturating_add(estimate_tokens(call.name), estimate_json_bytes(call.arguments) / 4),
             16,
         ),
-        .ToolResult { result } => std.u64.saturating_add(estimate_tokens(result.output), 12),
-        .Media { .. } => 1000,
+        .ToolResult { result } => {
+            let total = std.u64.saturating_add(estimate_tokens(result.output), 12)
+            for media in result.media { total = std.u64.saturating_add(total, media.estimated_tokens()) }
+            total
+        },
+        .Visual { media } => media.estimated_tokens(),
+        .Media { mime_type, data_base64 } => legacy_media_tokens(mime_type, data_base64),
         .Reasoning { reasoning } => {
             let summary_toks: u64 = 0
             for v in reasoning.summary {
@@ -267,6 +274,7 @@ priv fn write_tool_result_fields(mut w: std.json.Writer, r: ToolResult) {
     w.field_str("name", r.name)
     w.field_str("output", r.output)
     w.field_bool("is_error", r.is_error)
+    if !r.media.is_empty() { w.field("media", r.media) }
 }
 
 pub fn write_tool_result(mut w: std.json.Writer, r: ToolResult) {
@@ -277,11 +285,14 @@ pub fn write_tool_result(mut w: std.json.Writer, r: ToolResult) {
 
 pub fn tool_result_from_value(v: std.json.Value) -> ToolResult fails { JsonError } {
     expect_object(v)?
+    let media: Vec<MediaRef> = []
+    for item in items_field_or_empty(v, "media")? { media.push(media_from_value(item)?) }
     ToolResult {
         tool_call_id: str_field(v, "tool_call_id")?,
         name: str_field(v, "name")?,
         output: str_field(v, "output")?,
         is_error: bool_field(v, "is_error")?,
+        media,
     }
 }
 
@@ -313,6 +324,10 @@ pub fn write_content_block(mut w: std.json.Writer, b: ContentBlock) {
             w.field_str("mime_type", mime_type)
             w.field_str("data_base64", data_base64)
         },
+        .Visual { media } => {
+            w.field_str("type", "visual")
+            w.field("media", media)
+        },
         .Reasoning { reasoning } => {
             w.field_str("type", "reasoning")
             if reasoning.id is .Some(id) { w.field_str("id", id) }
@@ -336,6 +351,8 @@ pub fn content_block_from_value(v: std.json.Value) -> ContentBlock fails { JsonE
         ContentBlock.ToolResult(tool_result_from_value(v)?)
     } else if tag == "media" {
         ContentBlock.Media { mime_type: str_field(v, "mime_type")?, data_base64: str_field(v, "data_base64")? }
+    } else if tag == "visual" {
+        ContentBlock.Visual(media_from_value(member(v, "media")?)?)
     } else if tag == "reasoning" {
         ContentBlock.Reasoning(ReasoningBlock {
             id: opt_str_field(v, "id")?,

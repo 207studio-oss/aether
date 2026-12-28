@@ -24,7 +24,12 @@ pub enum LoopDecision {
 
 struct StepFingerprint {
     call_sig: str
+    visual_sig: str
     tool_names: Vec<str>
+}
+
+priv fn StepFingerprint.matches(a: StepFingerprint, b: StepFingerprint) -> bool {
+    a.call_sig == b.call_sig && a.visual_sig == b.visual_sig
 }
 
 struct ErrorStreak {
@@ -69,12 +74,16 @@ pub fn LoopGuard.record_step(mut g: LoopGuard, calls: Vec<aether_core.ToolCall>,
     }
     let tool_names: Vec<str> = []
     for call in calls { tool_names.push(call.name.clone()) }
-    g.history.push(StepFingerprint { call_sig: build_call_signature(calls), tool_names })
+    let visual_sig: str = ""
+    for result in results {
+        if !result.media.is_empty() { visual_sig.push(aether_core.visual_digest(result.media)) }
+    }
+    g.history.push(StepFingerprint { call_sig: build_call_signature(calls), visual_sig, tool_names })
 
     for r in results {
         let next: Vec<ErrorStreak> = []
         let count: u64 = 1
-        let key = if r.is_error { normalize_error(r.output) } else { "" }
+        let key = if r.is_error { "${normalize_error(r.output)}${aether_core.visual_digest(r.media)}" } else { "" }
         for s in g.streaks {
             if s.tool == r.name {
                 if s.key == key { count = s.count + 1 }
@@ -106,7 +115,7 @@ priv fn detect_loop(g: LoopGuard) -> Option<LoopHit> {
         let tail = len - g.repeat_threshold
         let all_same = true
         for i in tail..len {
-            if g.history[i].call_sig != g.history[tail].call_sig { all_same = false }
+            if !g.history[i].matches(g.history[tail]) { all_same = false }
         }
         if all_same {
             let tools = std.text.join(g.history[tail].tool_names, ", ")
@@ -119,7 +128,7 @@ priv fn detect_loop(g: LoopGuard) -> Option<LoopHit> {
         let b1 = len - 3
         let a2 = len - 2
         let b2 = len - 1
-        if g.history[a1].call_sig == g.history[a2].call_sig && g.history[b1].call_sig == g.history[b2].call_sig && g.history[a1].call_sig != g.history[b1].call_sig {
+        if g.history[a1].call_sig != g.history[b1].call_sig && g.history[a1].matches(g.history[a2]) && g.history[b1].matches(g.history[b2]) {
             let pair_a = std.text.join(g.history[a1].tool_names, "+")
             let pair_b = std.text.join(g.history[b1].tool_names, "+")
             return .Some(LoopHit { kind: .PingPong, summary: "alternating ping-pong loop between [$pair_a] and [$pair_b]" })

@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-export VEIN_BLOOD_BIN="$HOME/.blood/toolchains/v0.0.19/blood"
+export VEIN_BLOOD_BIN="$HOME/.blood/toolchains/v0.0.22/blood"
 export PATH="$HOME/.local/bin:$PATH"
 export BLOOD_NO_VERDICT_CACHE=1
 export VEIN_FORK=0

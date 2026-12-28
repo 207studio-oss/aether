@@ -239,6 +239,8 @@ test "auth add key parses" {
 
 test "wrap claude parses new options and passthrough" {
     let plain: WrapClaudeArgs = wrap_of(["wrap-claude", "hello"])
+    let pinned = wrap_of(["wrap-claude", "hello", "--attach", "a.png", "--attach", "b.jpg"])
+    assert pinned.attach.len() == 2 && pinned.attach[1] == "b.jpg"
     assert plain.sh_timeout == .None
     assert plain.events == .None
     assert plain.resume == .None

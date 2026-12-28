@@ -1,3 +1,4 @@
 Package {
     name: "aether_core"
+    deps: [Dep { name: "image", source: .Blood }]
 }

@@ -63,6 +63,7 @@ layer LibApproval.Scripted: aether_exec.services.Approver, LibApproval {
 }
 
 layer LibSession: aether_exec.services.SessionOps {
+    fn lens_epoch() -> str { "test:0" }
     fn checkpoint(label: str) -> str fails { aether_exec.services.SessionError } {
         "n1"
     }
@@ -1045,5 +1046,44 @@ test "parallel reads move large results in input order across a serial boundary"
                 assert batch.results[i].output.contains("payload 179 ")
             }
         }
+    }
+}
+
+test "lens exec exports an isolated sidecar and returns images even when receipt stdout was redirected" {
+    if std.os.windows() { return }
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let workspace = std.sys.Fs.resolve(t.path())?
+        let exec = make_executor(workspace, [])?
+        defer exec.close()
+        let store = std.path.join(workspace, "blobs/lens")
+        let hash = blake3_hex("pixels")
+        let frame = aether_core.MediaRef {
+            store, hash: hash.clone(), width: 3, height: 2, epoch: "test:0",
+            receipt: "vis:${hash[0..12]} slot=hero v1 3x2",
+        }
+        std.sys.write_text(std.path.join(workspace, "frame.json"), std.json.encode(frame))?
+        let cmd = r#"command -v lens && echo "$AETHER_LENS_OUT" > sidecar && cat frame.json > "$AETHER_LENS_OUT""#
+        let first = exec.execute_one(sh("c1", cmd)?).result
+        assert !first.is_error && first.media.len() == 1
+        assert first.output.contains(frame.receipt) && first.media[0] == frame
+        let path = slurp(std.path.join(workspace, "sidecar"))?.trim()
+        assert path.starts_with(frame.store) && !exists(path)?
+        let second = exec.execute_one(sh("c2", r#"echo "$AETHER_LENS_OUT""#)?).result
+        assert second.media.is_empty() && !second.output.contains(path)
+    }
+}
+
+test "lens keeps render chains in the foreground and respects explicit detach" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let exec = job_executor(t.path(), [])?
+        defer exec.close()
+        assert exec.detach_after_for(sh("c1", "python render.py && lens compare a.png b.png --slot hero")?).is_none()
+        assert exec.detach_after_for(sh("c2", "aether lens sheet a.png b.png")?).is_none()
+        assert exec.detach_after_for(sh("c3", "echo lens view image")?) == .Some(9)
+        assert exec.detach_after_for(call("c4", "exec", r#"{"cmd":"lens view frame.png","detach_after_s":3}"#)?) == .Some(3)
     }
 }

@@ -104,6 +104,20 @@ pub fn is_mutating_shell_cmd(cmd: str) -> bool {
     first_shell_mutation_token(cmd).is_some()
 }
 
+pub fn invokes_lens(cmd: str) -> bool {
+    let windows = std.os.windows()
+    if !windows && !cmd.contains("lens") { return false }
+    for script in shell_readings(cmd, windows) {
+        for command in script.commands {
+            for at in invocation_starts(command.argv, windows) {
+                let name = command_basename(command.argv[at], windows)
+                if name == "lens" || (name == "aether" && at + 1 < command.argv.len() && command.argv[at + 1] == "lens") { return true }
+            }
+        }
+    }
+    false
+}
+
 pub fn first_shell_mutation_token(cmd: str) -> Option<str> {
     first_shell_mutation_token_for(cmd, std.os.target() == std.os.Os.Windows)
 }

@@ -60,6 +60,7 @@ pub struct SessionError {
 }
 
 pub shareable service SessionOps {
+    fn lens_epoch() -> str;
     fn checkpoint(label: str) -> str fails { SessionError };
     fn rewind(target: str, note: str) -> str fails { SessionError };
     fn mask(node_id: str) -> u64 fails { SessionError };
@@ -81,6 +82,9 @@ pub shareable service ReceiptLedger {
 }
 
 pub layer SessionOps.Tree(move tree: std.sync.Shared<std.sync.Mutex<aether_core.SessionTree>>): SessionOps needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn lens_epoch() -> str {
+        std.sync.Shared.with_mutex(tree, { mut t => "${t.id()}:${t.compact_epoch()}" })
+    }
     fn checkpoint(label: str) -> str fails { SessionError } {
         try {
             std.sync.Shared.with_mutex(tree, { mut t => t.checkpoint(label)? })

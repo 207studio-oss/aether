@@ -482,7 +482,7 @@ priv fn parse_turn_media(params: std.json.Value, raw_prompt: str, provider: str)
                     std.Malformed { .. } => fail Fault { code: -32602i32, message: "invalid base64 in media attachment" },
                 }
                 if decoded.len() > MAX_MEDIA_BYTES { bad_params("media attachment exceeded 4MB limit")? }
-                blocks.push(aether_agent.MediaBlock { mime_type: mime, data_base64: data })
+                blocks.push(aether_agent.MediaBlock { mime_type: mime, bytes: decoded })
             }
         }
     }

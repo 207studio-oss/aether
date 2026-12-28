@@ -20,9 +20,9 @@ priv struct Turn {
     content: Vec<std.json.Value>,
 }
 
-priv fn block_value(b: aether_core.ContentBlock) -> Option<std.json.Value> {
+priv fn block_value(b: aether_core.ContentBlock) -> Option<std.json.Value> needs { std.sys.Fs } {
     match b {
-        .Text { text } => .Some(aether_wire.jv.object([("type", aether_wire.jv.string("text")), ("text", aether_wire.jv.string(text))])),
+        .Text { text } => .Some(aether_wire.parts.text_part(.AnthropicMessages, text)),
         .ToolUse { call } => .Some(aether_wire.jv.object([
             ("type", aether_wire.jv.string("tool_use")),
             ("id", aether_wire.jv.string(call.id)),
@@ -32,17 +32,11 @@ priv fn block_value(b: aether_core.ContentBlock) -> Option<std.json.Value> {
         .ToolResult { result } => .Some(aether_wire.jv.object([
             ("type", aether_wire.jv.string("tool_result")),
             ("tool_use_id", aether_wire.jv.string(result.tool_call_id)),
-            ("content", aether_wire.jv.string(result.output)),
+            ("content", aether_wire.parts.tool_content(.AnthropicMessages, result)),
             ("is_error", aether_wire.jv.boolean(result.is_error)),
         ])),
-        .Media { mime_type, data_base64 } => .Some(aether_wire.jv.object([
-            ("type", aether_wire.jv.string("image")),
-            ("source", aether_wire.jv.object([
-                ("type", aether_wire.jv.string("base64")),
-                ("media_type", aether_wire.jv.string(mime_type)),
-                ("data", aether_wire.jv.string(data_base64)),
-            ])),
-        ])),
+        .Media { mime_type, data_base64 } => .Some(aether_wire.parts.media_part(.AnthropicMessages, mime_type, data_base64)),
+        .Visual { media } => .Some(aether_wire.parts.visual(.AnthropicMessages, media)),
         .Reasoning { .. } => .None,
     }
 }
@@ -51,7 +45,7 @@ priv fn is_index(marker: Option<u64>, idx: u64) -> bool {
     marker is .Some(at) && at == idx
 }
 
-pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value {
+pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value needs { std.sys.Fs } {
     let prefix_index: Option<u64> = if req.cache_anchor_index.is_none() && req.messages.len() >= 3 {
         .Some(req.messages.len() - 3)
     } else {

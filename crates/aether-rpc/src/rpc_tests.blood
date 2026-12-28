@@ -286,7 +286,7 @@ priv layer FakeEngine(): Engine, TurnHost, FakeProbe needs { std.sys.Fs } {
         let billing: str = billing_name(request.billing_policy)
         fake_note(state, "turn prompt=${request.prompt} model=${request.model} effort=$effort system=$system max_turns=$turns max_tokens=$tokens shell=$shell billing=$billing threshold=${request.compaction_threshold_tokens}")
         for block in request.media {
-            fake_note(state, "media ${block.mime_type} ${block.data_base64}")
+            fake_note(state, "media ${block.mime_type} ${std.enc.base64_str(block.bytes, .Standard)}")
         }
         scripted_turn(state, request, events, steer, decisions, cancel)
     }

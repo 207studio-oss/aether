@@ -129,6 +129,7 @@ pub struct McpToolsArgs {
 @derive(std.Eq, std.Show)
 pub struct WrapClaudeArgs {
     pub prompt: Option<str>,
+    pub attach: Vec<str>,
     pub model: str,
     pub effort: str,
     pub workspace: str,
@@ -204,6 +205,7 @@ pub enum Command {
     Run { args: RunArgs },
     ApplyPatch { workspace: str, sandbox_policy: aether_policy.SandboxPolicy },
     Note { args: Vec<str> },
+    Lens { args: Vec<str> },
     Bg { args: Vec<str> },
     ReceiptService { socket: Option<str>, cache_dir: Option<str>, idle_timeout: std.time.Duration },
     Auth { sub: AuthCmd },
@@ -321,6 +323,7 @@ priv fn wrap_claude_opts() -> Vec<Opt> {
         value("sh-timeout", "0", "Default shell timeout in seconds forwarded to mcp-tools (0 = unlimited)"),
         value("events", "", "Append raw stream-json lines from claude to this JSONL file (high-volume content_block_delta partial-message lines are skipped)"),
         value("resume", "", "Resume an existing claude session id instead of starting a non-persistent one"),
+        many("attach", "Pin a reference image or video grid through baton handoffs"),
         many("read-root", READ_ROOT_HELP), value("write-scratch", "", SCRATCH_HELP),
         value("baton-threshold", "0", "Optional token threshold to force a baton handoff at a clean tool boundary (default 0 = disabled; handoffs only trigger on actual runtime/provider limit signals)"),
         value("baton-max", "0", "Maximum automatic baton handoffs per wrap-claude run (0 = unlimited; disable batons with --baton-threshold 0)"),
@@ -356,7 +359,7 @@ priv fn command_opts(path: str) -> Vec<Opt> {
         "update" => update_opts(),
         "apply-patch" => [value("workspace", ".", ""), value("sandbox-policy", "workspace-write", "")],
         "receipt-service" => [value("socket", "", ""), value("cache-dir", "", ""), value("idle-timeout", "", "")],
-        "note" => [Opt { name: "args", kind: .Trailing }],
+        "note" | "lens" => [Opt { name: "args", kind: .Trailing }],
         "bg" => [Opt { name: "args", kind: .Trailing }],
         "mcp" => [Opt { name: "args", kind: .Trailing }],
         "bench" => [switch("json", "Print the benchmark report as JSON")],
@@ -381,7 +384,7 @@ priv fn command_opts(path: str) -> Vec<Opt> {
 priv fn subcommands(path: str) -> Vec<str> {
     match path {
         "" => [
-            "run", "apply-patch", "note", "bg", "receipt-service", "auth", "session", "driver", "serve", "bench",
+            "run", "apply-patch", "note", "bg", "lens", "receipt-service", "auth", "session", "driver", "serve", "bench",
             "inspect-prompt", "doctor", "setup", "update", "mcp", "mcp-tools", "wrap-claude",
         ],
         "auth" => ["login", "device", "add-key", "add-cmd", "status", "logout"],
@@ -396,6 +399,7 @@ priv fn about(path: str) -> str {
         "" => "OAuth-subscription universal Blood agent harness",
         "note" => "Record or inspect persistent working ledger entries (fact|dead-end|hyp|block|resolve|target|show|merge)",
         "bg" => "Manage detached async jobs (start|status|wait|tail|kill|list)",
+        "lens" => "Return inline images (view PATH|vis:HASH, compare REF CUR, sheet PATH...)",
         "receipt-service" => "Run on-demand auto-idle local receipt deduplication service (0 processes when idle)",
         "update" => "Check or atomically update aether from GitHub release artifacts",
         "mcp" => "Call tools on an external HTTP MCP server on demand (list|help|call)",
@@ -762,6 +766,7 @@ priv fn mcp_tools_args(p: Parsed) -> McpToolsArgs fails { CliStop } {
 priv fn wrap_claude_args(p: Parsed) -> WrapClaudeArgs fails { CliStop } {
     WrapClaudeArgs {
         prompt: p.opt("prompt"),
+        attach: p.many("attach"),
         model: p.text("model"),
         effort: p.text("effort"),
         workspace: p.text("workspace"),
@@ -840,6 +845,7 @@ pub fn parse_cli(argv: Vec<str>) -> Command fails { CliStop } {
         "run" => .Run { args: run_args(p)? },
         "apply-patch" => .ApplyPatch { workspace: p.text("workspace"), sandbox_policy: policy_of(p)? },
         "note" => .Note { args: p.many("args") },
+        "lens" => .Lens { args: p.many("args") },
         "bg" => .Bg { args: p.many("args") },
         "receipt-service" => .ReceiptService {
             socket: p.opt("socket"),

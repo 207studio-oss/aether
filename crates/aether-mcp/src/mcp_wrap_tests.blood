@@ -505,6 +505,27 @@ test "stream_progress_counts_messages_without_ids_as_separate_messages" {
     }
 }
 
+test "lens_mcp_event_tee_keeps_receipts_and_redacts_raw_and_nested_image_bytes" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, WrapOutput.Capture } {
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(MCP_PIXEL), .Standard)?
+        let media = lens_fixture("lens", bytes, 1)?
+        let raw = tool_payload(media.receipt, false, [media.clone()])
+        let nested = "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"$MCP_PIXEL\"}}"
+        let line = "{\"type\":\"user\",\"tool_use_result\":$raw,\"message\":{\"content\":[{\"type\":\"tool_result\",\"content\":[$nested]}]}}"
+        let pump = Pump {
+            progress: progress_new(.None), events_path: .Some("events.jsonl"),
+            buffer: std.bytes.Bytes.new(), started_ns: std.sys.Clock.now(), last_emit_ns: 0,
+        }
+        assert consume_line(mut pump, line).is_none()
+        let log = std.sys.Fs.read_text("events.jsonl")?
+        assert !log.contains(MCP_PIXEL)
+        let event = std.json.Value.parse(log.trim())?
+        assert tool_result_text(field(event, "tool_use_result")) == media.receipt
+        assert tool_result_text(at_path(event, "message.content.0")) == "vis:${media.hash[0..12]}"
+        assert !std.text.join(WrapCapture.errs(), "\n").contains(MCP_PIXEL)
+    }
+}
+
 test "events_tee_skips_only_content_block_deltas" {
     assert !should_tee_event(ev_block_delta())
     assert should_tee_event(ev_message_start("m1", usage_json(1, 0, 0, 1)))
@@ -1641,6 +1662,46 @@ priv layer WrapOutput.InterruptingSecond: WrapOutput, WrapCapture needs { std.sy
         std.sync.Shared.with_mutex<Captured, Vec<str>>(state, |mut s: Captured| {
             s.err.clone()
         })
+    }
+}
+
+test "lens_mcp_baton_reanchors_pins_and_latest_two_versions_via_stdin" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Signals.Test, WrapOutput.Capture, aether_mcp.Substrate.Null, aether_mcp.DoneCheck.Disabled, aether_mcp.ClaudeAccounts.None, aether_mcp.TaskLedger.Untouched } {
+        let dir = temp_root("lens-baton")
+        defer drop_root(dir)
+        let path = std.path.join(dir, "ledger.json")
+        let store = aether_core.lens_store(path)
+        let log = ""
+        for version in 1..5 {
+            let item = lens_fixture(store, std.bytes.of_str("frame$version"), version)?
+            item.pinned = version == 1
+            log.push("${std.json.encode(item)}\n")
+        }
+        std.sys.write_text(aether_core.media_log(store), log)?
+        let bin = fake_claude(dir, "if [ $$n = 1 ]; then\n${printf_script("", boundary_events(), "exec sleep 60\n")}fi\n$OK_TAIL")
+        let opts = wrap_options(dir)
+        opts.ledger_path = .Some(path.clone())
+        opts.baton_threshold = 180000
+        assert run_to_message(bin, opts) == ""
+        assert read_lines(dir, "prompt_1")[0] == "ORIGINAL_PROMPT"
+        let args = read_lines(dir, "args_2")
+        assert value_is(args, "--input-format", "stream-json")
+        let prompt = std.json.Value.parse(read_lines(dir, "prompt_2")[0])?
+        assert str_at(prompt, "type") == "user"
+        assert str_at(prompt, "message.role") == "user"
+        let parts = at_path(prompt, "message.content")
+        assert parts.len() == 8
+        assert str_at(parts, "0.text").contains("ORIGINAL_PROMPT")
+        assert str_at(parts, "1.text").contains("slot=hero v1")
+        assert str_at(parts, "2.source.type") == "base64"
+        assert str_at(parts, "2.source.media_type") == "image/png"
+        assert str_at(parts, "2.source.data") == std.enc.base64_str(std.bytes.of_str("frame1"), .Standard)
+        assert str_at(parts, "3.text").contains("slot=hero v2")
+        assert str_at(parts, "4.text").contains("slot=hero v3")
+        assert str_at(parts, "5.source.data") == std.enc.base64_str(std.bytes.of_str("frame3"), .Standard)
+        assert str_at(parts, "6.text").contains("slot=hero v4")
+        assert str_at(parts, "7.source.data") == std.enc.base64_str(std.bytes.of_str("frame4"), .Standard)
+        assert !std.text.join(args, "\n").contains(str_at(parts, "7.source.data"))
     }
 }
 

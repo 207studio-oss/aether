@@ -5,6 +5,16 @@ pub fn str_member(v: std.json.Value, key: str) -> Option<str> {
     member.as_str()
 }
 
+pub fn image_receipt(part: std.json.Value) -> str {
+    if str_member(part, "receipt") is .Some(id) && id.starts_with("vis:") { return id.clone() }
+    let source = part.get_view("source") ?? part
+    let .Some(data) = str_member(source, "data") else { return "[image]" }
+    let decoded: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard)
+    let .Some(bytes) = move decoded else { return "[image]" }
+    let hash = aether_exec.blake3_hex(bytes.view_of())
+    "vis:${hash[0..12]}"
+}
+
 pub fn u64_member(v: std.json.Value, key: str) -> Option<u64> {
     let .Some(member) = v.get_view(key) else { return .None }
     member.as_u64()

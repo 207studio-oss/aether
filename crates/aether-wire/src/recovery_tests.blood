@@ -130,7 +130,7 @@ test "every_key_revoked_surfaces_the_401_instead_of_a_rate_limit" {
     }
 }
 
-priv fn test_cooling(move pool: TestPool, req: CompletionRequest, wire: aether_auth.WireKind, listener: std.os.Fd) -> (TestRun, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.HostLookup, std.sys.TlsRoots } fails { std.sys.IoError } {
+priv fn test_cooling(move pool: TestPool, req: CompletionRequest, wire: aether_auth.WireKind, listener: std.os.Fd) -> (TestRun, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks, http.HostLookup, std.sys.TlsRoots } fails { std.sys.IoError } {
     let base = test_base(listener)?
     let replies: Vec<TestReply> = [test_sse(TEST_CHAT_OK)]
     let state: std.sync.Mutex<TestPool> = std.sync.Mutex.new(move pool)

@@ -1,8 +1,8 @@
 namespace aether_wire.google
 
-priv fn part_value(b: aether_core.ContentBlock) -> Option<std.json.Value> {
+priv fn part_value(b: aether_core.ContentBlock) -> Option<std.json.Value> needs { std.sys.Fs } {
     match b {
-        .Text { text } => .Some(aether_wire.jv.object([("text", aether_wire.jv.string(text))])),
+        .Text { text } => .Some(aether_wire.parts.text_part(.GoogleGenAi, text)),
         .ToolUse { call } => {
             let part = aether_wire.jv.object([("functionCall", aether_wire.jv.object([
                 ("name", aether_wire.jv.string(call.name)),
@@ -20,15 +20,13 @@ priv fn part_value(b: aether_core.ContentBlock) -> Option<std.json.Value> {
                 ("is_error", aether_wire.jv.boolean(result.is_error)),
             ])),
         ]))])),
-        .Media { mime_type, data_base64 } => .Some(aether_wire.jv.object([("inlineData", aether_wire.jv.object([
-            ("mimeType", aether_wire.jv.string(mime_type)),
-            ("data", aether_wire.jv.string(data_base64)),
-        ]))])),
+        .Media { mime_type, data_base64 } => .Some(aether_wire.parts.media_part(.GoogleGenAi, mime_type, data_base64)),
+        .Visual { media } => .Some(aether_wire.parts.visual(.GoogleGenAi, media)),
         .Reasoning { .. } => .None,
     }
 }
 
-pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value {
+pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value needs { std.sys.Fs } {
     let contents: Vec<std.json.Value> = []
     for m in req.messages {
         let role: str = match m.role {
@@ -39,6 +37,9 @@ pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value {
         let parts: Vec<std.json.Value> = []
         for b in m.blocks {
             if part_value(b) is .Some(part) { parts.push(part) }
+            if b is .ToolResult { result } {
+                for media in result.media { parts.push(aether_wire.parts.visual(.GoogleGenAi, media)) }
+            }
         }
         if !parts.is_empty() {
             contents.push(aether_wire.jv.object([("role", aether_wire.jv.string(role)), ("parts", aether_wire.jv.list(parts))]))

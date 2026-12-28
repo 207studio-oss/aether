@@ -140,6 +140,7 @@ priv fn build_session(spec: SessionSpec, supervisor: aether_exec.supervisor.Supe
     settings.with_supervisor(supervisor)
     let state: aether_core.TaskState = open_task_state(spec)?
     let state_path: str = task_state_path(spec.paths, spec.session_id)
+    settings.lens_root = .Some(aether_core.lens_store(state_path))
     let executor: aether_exec.executor.ToolExecutor = aether_exec.executor.ToolExecutor.new(move settings, attempt_id)
     executor.set_default_shell_timeout(spec.default_shell_timeout_s)
     let agent: aether_agent.AgentLoop = aether_agent.AgentLoop.new(move identity, .Some(state_path))

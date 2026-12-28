@@ -1,0 +1,101 @@
+namespace aether_wire
+
+priv const LENS_PIXEL: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+priv fn lens_request() -> CompletionRequest needs { std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(LENS_PIXEL), .Standard)?
+    let hash = std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+    let media = aether_core.MediaRef { hash, store: "lens", width: 1, height: 1, receipt: "vis:pixel" }
+    std.sys.Fs.make_dir_all(media.store)?
+    std.sys.Fs.write(media.path(), bytes)?
+    let calls: Vec<aether_core.ContentBlock> = [
+        .ToolUse { call: aether_core.ToolCall { id: "c1", name: "exec", arguments: test_json(r#"{"cmd":"lens view frame.png"}"#) } },
+        .ToolUse { call: aether_core.ToolCall { id: "c2", name: "exec", arguments: test_json(r#"{"cmd":"pwd"}"#) } },
+    ]
+    let results: Vec<aether_core.ToolResult> = [
+        aether_core.ToolResult { tool_call_id: "c1", name: "exec", output: "vis:pixel", is_error: false, media: [media.clone()] },
+        aether_core.ToolResult { tool_call_id: "c2", name: "exec", output: "here", is_error: false },
+    ]
+    let messages: Vec<aether_core.Message> = [
+        aether_core.Message { role: .User, blocks: [.Text { text: "summary" }, .Visual { media }] },
+        aether_core.Message.assistant_blocks(move calls),
+        aether_core.Message.tool_results(move results),
+    ]
+    CompletionRequest { model: "model", system_prompt: "sys", messages, cache_breakpoint_index: .Some(2) }
+}
+
+test "lens_anthropic_nests_text_and_images_inside_their_tool_result" {
+    provide { std.sys.MemFs } {
+        let body = aether_wire.anthropic.build_body(lens_request()?)
+        assert test_str(body, "messages.0.content.1.source.data") == LENS_PIXEL
+        let results = test_at(body, "messages.2.content")
+        assert results.len() == 2
+        assert test_str(results, "0.tool_use_id") == "c1"
+        assert test_str(results, "0.content.0.type") == "text"
+        assert test_str(results, "0.content.0.text") == "vis:pixel"
+        assert test_str(results, "0.content.1.type") == "image"
+        assert test_str(results, "0.content.1.source.type") == "base64"
+        assert test_str(results, "0.content.1.source.media_type") == "image/png"
+        assert test_str(results, "0.content.1.source.data") == LENS_PIXEL
+        assert test_str(results, "1.content") == "here"
+        assert test_str(results, "1.cache_control.type") == "ephemeral"
+    }
+}
+
+test "lens_responses_output_keeps_call_id_and_input_image" {
+    provide { std.sys.MemFs } {
+        let body = aether_wire.openai_responses.build_body(lens_request()?)
+        assert test_str(body, "input.0.content.1.image_url") == "data:image/png;base64,$LENS_PIXEL"
+        assert test_str(body, "input.3.type") == "function_call_output"
+        assert test_str(body, "input.3.call_id") == "c1"
+        assert test_str(body, "input.3.output.0.type") == "input_text"
+        assert test_str(body, "input.3.output.0.text") == "vis:pixel"
+        assert test_str(body, "input.3.output.1.type") == "input_image"
+        assert test_str(body, "input.3.output.1.image_url") == "data:image/png;base64,$LENS_PIXEL"
+        assert test_str(body, "input.4.output") == "here"
+    }
+}
+
+test "lens_chat_images_follow_all_parallel_tool_outputs" {
+    provide { std.sys.MemFs } {
+        let body = aether_wire.openai_chat.build_body(lens_request()?)
+        assert test_len(body, "messages") == 6
+        assert test_str(body, "messages.1.content.1.image_url.url") == "data:image/png;base64,$LENS_PIXEL"
+        assert test_str(body, "messages.3.tool_call_id") == "c1"
+        assert test_str(body, "messages.3.content") == "vis:pixel"
+        assert test_str(body, "messages.4.tool_call_id") == "c2"
+        assert test_str(body, "messages.4.content") == "here"
+        assert test_str(body, "messages.5.role") == "user"
+        assert test_str(body, "messages.5.content.0.type") == "image_url"
+        assert test_str(body, "messages.5.content.0.image_url.url") == "data:image/png;base64,$LENS_PIXEL"
+    }
+}
+
+test "lens_gemini_inline_data_is_a_sibling_of_its_function_response" {
+    provide { std.sys.MemFs } {
+        let body = aether_wire.google.build_body(lens_request()?)
+        assert test_str(body, "contents.0.parts.1.inlineData.data") == LENS_PIXEL
+        assert test_str(body, "contents.2.role") == "user"
+        let parts = test_at(body, "contents.2.parts")
+        assert parts.len() == 3
+        assert test_str(parts, "0.functionResponse.response.output") == "vis:pixel"
+        assert test_str(parts, "1.inlineData.mimeType") == "image/png"
+        assert test_str(parts, "1.inlineData.data") == LENS_PIXEL
+        assert test_str(parts, "2.functionResponse.response.output") == "here"
+    }
+}
+
+test "lens_wire_reads_blobs_lazily_and_retains_receipts_when_unavailable" {
+    provide { std.sys.MemFs } {
+        let req = lens_request()?
+        assert !req.messages[2].to_json().contains(LENS_PIXEL)
+        std.sys.Fs.remove_tree("lens")?
+        let kinds: Vec<aether_auth.WireKind> = [.OpenAiChat, .OpenAiResponses, .AnthropicMessages, .GoogleGenAi]
+        for kind in kinds {
+            let (_, body) = build_endpoint_and_body(test_wire_spec(kind)?, req)?
+            let encoded = body.encode()
+            assert encoded.contains("[media unavailable] vis:pixel")
+            assert !encoded.contains(LENS_PIXEL)
+        }
+    }
+}

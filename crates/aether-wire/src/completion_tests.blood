@@ -148,7 +148,7 @@ test "google_thought_signature_round_trips_on_the_function_call_part" {
 
         let blocks: Vec<aether_core.ContentBlock> = [aether_core.ContentBlock.ToolUse { call: calls[0].clone() }]
         let messages: Vec<aether_core.Message> = [aether_core.Message.assistant_blocks(move blocks)]
-        let body = aether_wire.google.build_body(CompletionRequest { model: "m", system_prompt: "s", messages })
+        let body = test_wire_body(.GoogleGenAi, CompletionRequest { model: "m", system_prompt: "s", messages })?
         assert test_str(body, "contents.0.parts.0.thoughtSignature") == "sig-1"
         assert test_str(body, "contents.0.parts.0.functionCall.name") == "sh"
     }
@@ -247,9 +247,9 @@ test "request_options_map_natively_or_are_refused" {
     let tier_only = CompletionRequest { model: "m", system_prompt: "s", messages, service_tier: .Some("flex") }
     let wires: Vec<aether_auth.WireKind> = [.AnthropicMessages, .GoogleGenAi]
     for wire in wires {
-        let effort: Result<(str, std.json.Value), WireError> = try build_endpoint_and_body(test_wire_spec(wire)?, effort_only)
+        let effort: Result<std.json.Value, WireError> = try test_wire_body(wire, effort_only)
         assert effort is .Err(WireError.UnsupportedOption { .. })
-        let tier: Result<(str, std.json.Value), WireError> = try build_endpoint_and_body(test_wire_spec(wire)?, tier_only)
+        let tier: Result<std.json.Value, WireError> = try test_wire_body(wire, tier_only)
         assert tier is .Err(WireError.UnsupportedOption { .. })
     }
 }

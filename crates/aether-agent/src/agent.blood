@@ -267,12 +267,6 @@ pub fn AgentLoop.run_turn_with_media(mut a: AgentLoop, cfg: AgentConfig, user_pr
     }
 }
 
-priv fn media_pairs(media: Vec<MediaBlock>) -> Vec<(str, str)> {
-    let pairs: Vec<(str, str)> = []
-    for m in media { pairs.push((m.mime_type.clone(), m.data_base64.clone())) }
-    pairs
-}
-
 priv fn fresh_identity(task_id: str, run_id: str, turn_id: str) -> aether_core.AttemptIdentity needs { std.sys.Random } fails { TurnError } {
     try {
         aether_core.AttemptIdentity.new(task_id, run_id, turn_id)?
@@ -281,7 +275,7 @@ priv fn fresh_identity(task_id: str, run_id: str, turn_id: str) -> aether_core.A
     }
 }
 
-priv fn begin_turn(mut a: AgentLoop, cfg: AgentConfig, user_prompt: str, media: Vec<MediaBlock>) -> TurnState needs { Session, Tools, Frontend, std.sys.Random, std.sys.Clock } fails { TurnError } {
+priv fn begin_turn(mut a: AgentLoop, cfg: AgentConfig, user_prompt: str, media: Vec<MediaBlock>) -> TurnState needs { Session, Tools, Frontend, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { TurnError } {
     if Frontend.is_cancelled() { fail TurnError { message: TURN_CANCELLED_ERR } }
 
     let requested = if cfg.turn_id is .Some(id) { id.trim() } else { "" }
@@ -301,7 +295,13 @@ priv fn begin_turn(mut a: AgentLoop, cfg: AgentConfig, user_prompt: str, media: 
     a.contract_intercepts = 0
     a.done_check_receipts = 0
 
-    let message = if media.is_empty() { aether_core.Message.user_text(user_prompt) } else { aether_core.Message.user_with_media(user_prompt, media_pairs(media)) }
+    let message = aether_core.Message.user_text(user_prompt)
+    for block in media {
+        let store = aether_core.lens_store(a.task_state_path ?? ".aether/${a.identity.task_id}")
+        let pinned = pin_attachment(store, block)?
+        message.blocks.push(aether_core.ContentBlock.Text(pinned.receipt.clone()))
+        message.blocks.push(aether_core.ContentBlock.Visual(move pinned))
+    }
     append_message(move message)?
     Session.set_latest_instruction(user_prompt)
 

@@ -488,6 +488,8 @@ priv fn call_text(result: std.json.Value) -> str {
                 let text = aether_mcp.str_member(item, "text")
                 if kind == "text" && text is .Some(body) {
                     parts.push(body.clone())
+                } else if kind == "image" {
+                    parts.push(aether_mcp.image_receipt(item))
                 } else {
                     parts.push(aether_agent.canonical_json(item))
                 }

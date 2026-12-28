@@ -1,0 +1,123 @@
+namespace aether_core
+
+@derive(Eq, std.Json)
+pub struct MediaRef {
+    pub hash: str,
+    pub store: str,
+    pub width: u64,
+    pub height: u64,
+    pub mime_type: str = "image/png",
+    pub pixel_hash: str = "",
+    pub reference: str = "",
+    pub slot: str = "default",
+    pub version: u64 = 0,
+    pub epoch: str = "",
+    pub pinned: bool = false,
+    pub receipt: str = "",
+}
+
+pub fn lens_store(ledger_path: str) -> str {
+    "$ledger_path.lens"
+}
+
+pub fn MediaRef.path(m: MediaRef) -> str {
+    let suffix = if m.mime_type == "image/png" { "png" } else { "bin" }
+    std.path.join_in(std.path.host_flavor(), m.store, "${m.hash}.$suffix")
+}
+
+pub fn MediaRef.valid(m: MediaRef) -> bool {
+    m.hash.len() == 64 && is_hex_prefix(m.hash) && m.width > 0 && m.height > 0 && m.width <= 64_000_000 / m.height
+}
+
+pub fn MediaRef.load_base64(m: MediaRef) -> Option<str> needs { std.sys.Fs } {
+    if !m.valid() { return .None }
+    let bytes = try { std.sys.Fs.read(m.path())? } catch { std.sys.IoError { .. } => return .None }
+    if hash_hex(bytes.view_of()) != m.hash { return .None }
+    .Some(std.enc.base64_str(bytes.view_of(), .Standard))
+}
+
+pub fn MediaRef.estimated_tokens(m: MediaRef) -> u64 {
+    image_tokens(m.width, m.height)
+}
+
+priv fn image_tokens(width: u64, height: u64) -> u64 {
+    std.u64.saturating_mul((width + 27) / 28, (height + 27) / 28)
+}
+
+fn legacy_media_tokens(mime: str, data: str) -> u64 {
+    if mime.starts_with("image/") {
+        let decoded: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard)
+        if decoded is .Some(bytes) && image.probe(bytes, image.Caps { max_pixels: 64_000_000 }) is .Some(header) {
+            return image_tokens(header.w.to_u64(), header.h.to_u64())
+        }
+    }
+    std.num.max(1u64, data.len() / 1024)
+}
+
+pub fn visual_digest(media: Vec<MediaRef>) -> str {
+    if media.is_empty() { return "" }
+    let hasher = std.hash.Blake3.new()
+    for item in media {
+        push_sized(mut hasher, item.mime_type)
+        push_sized(mut hasher, item.hash)
+        push_sized(mut hasher, item.pixel_hash)
+        push_sized(mut hasher, item.reference)
+    }
+    std.enc.hex_32(hasher.finish())
+}
+
+fn media_from_value(v: std.json.Value) -> MediaRef fails { JsonError } {
+    let media = MediaRef {
+        hash: str_field(v, "hash")?, store: str_field(v, "store")?,
+        width: u64_field(v, "width")?, height: u64_field(v, "height")?,
+        mime_type: str_field(v, "mime_type")?, pixel_hash: str_field(v, "pixel_hash")?,
+        reference: str_field(v, "reference")?, slot: str_field(v, "slot")?,
+        version: u64_field(v, "version")?, epoch: str_field(v, "epoch")?,
+        pinned: bool_field(v, "pinned")?, receipt: str_field(v, "receipt")?,
+    }
+    if !media.valid() { fail JsonError.of("invalid visual hash or dimensions") }
+    media
+}
+
+pub fn read_media_refs(path: str, store: str, limit: u64) -> Vec<MediaRef> needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return [] }
+    let out: Vec<MediaRef> = []
+    for line in data.split("\n") {
+        if out.len() >= limit { break }
+        if line.is_empty() { continue }
+        let item = try { std.json.decode<MediaRef>(line)? } catch { std.json.Bad { .. } => continue }
+        if item.valid() && item.store == store { out.push(move item) }
+    }
+    out
+}
+
+pub fn media_log(store: str) -> str {
+    std.path.join_in(std.path.host_flavor(), store, "renders.jsonl")
+}
+
+pub fn lens_history(ledger_path: str) -> Vec<MediaRef> needs { std.sys.Fs } {
+    let store = lens_store(ledger_path)
+    read_media_refs(media_log(store), store, std.u64.MAX)
+}
+
+pub fn retained_media(history: Vec<MediaRef>) -> Vec<MediaRef> {
+    let retained: Vec<MediaRef> = []
+    let versions: Map<str, u64> = []
+    let counts: Map<str, u64> = []
+    let at = history.len()
+    while at > 0 {
+        at -= 1
+        let item = history[at]
+        if !item.pinned {
+            if item.version == 0 || versions.lookup(item.slot) != .Some(item.version) {
+                versions.insert(item.slot.clone(), item.version)
+                let count = counts.lookup(item.slot) ?? 0
+                counts.insert(item.slot.clone(), count + 1)
+            }
+            if (counts.lookup(item.slot) ?? 0) > 2 { continue }
+        }
+        retained.push(item.clone())
+    }
+    retained.reverse()
+    retained
+}

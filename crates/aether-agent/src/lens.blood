@@ -1,0 +1,286 @@
+namespace aether_agent
+
+priv const LENS_USAGE: str = "lens view PATH|vis:HASH [--roi x,y,w,h] [--ruler] [--slot NAME] [--pin] [--force]\nlens compare REF CUR [--slot NAME] [--force]\nlens sheet PATH... [--cols N] [--slot NAME]"
+
+@derive(Copy, Eq)
+priv enum LensMode { View, Compare, Sheet }
+
+priv struct LensOptions {
+    mode: LensMode
+    paths: Vec<str> = []
+    slot: str = "default"
+    roi: Option<aether_agent.lens_image.Rect> = .None
+    cols: u64 = 3
+    ruler: bool = false
+    pinned: bool = false
+    force: bool = false
+}
+
+priv fn lens_number(value: str) -> u64 fails { MediaError } {
+    std.num.parse_u64(value) catch {
+        std.Malformed { .. } | std.Overflow => fail MediaError { message: "invalid number: $value" }
+    }
+}
+
+priv fn lens_roi(value: str) -> aether_agent.lens_image.Rect fails { MediaError } {
+    let parts = value.split(",")
+    if parts.len() != 4 { fail MediaError { message: "expected --roi x,y,w,h" } }
+    aether_agent.lens_image.Rect {
+        x: lens_number(parts[0])?, y: lens_number(parts[1])?, w: lens_number(parts[2])?, h: lens_number(parts[3])?,
+    }
+}
+
+priv fn lens_options(args: Vec<str>) -> LensOptions fails { MediaError } {
+    if args.is_empty() { fail MediaError { message: LENS_USAGE } }
+    let mode: LensMode = match args[0] {
+        "view" => .View, "compare" => .Compare, "sheet" => .Sheet,
+        _ => fail MediaError { message: LENS_USAGE }
+    }
+    let opts = LensOptions { mode }
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--pin" && mode == .View { opts.pinned = true }
+        else if arg == "--ruler" && mode == .View { opts.ruler = true }
+        else if arg == "--force" { opts.force = true }
+        else if arg == "--slot" || (arg == "--roi" && mode == .View) || (arg == "--cols" && mode == .Sheet) {
+            if i >= args.len() { fail MediaError { message: "missing value for $arg" } }
+            let value = args[i]
+            i += 1
+            if arg == "--slot" {
+                if value.trim().is_empty() || value.contains("\n") || value.contains("\r") { fail MediaError { message: "invalid slot" } }
+                opts.slot = value.clone()
+            } else if arg == "--roi" { opts.roi = .Some(lens_roi(value)?) }
+            else { opts.cols = lens_number(value)? }
+        } else if arg.starts_with("--") {
+            fail MediaError { message: "unknown option $arg\n$LENS_USAGE" }
+        } else {
+            opts.paths.push(arg.clone())
+        }
+    }
+    let count = opts.paths.len()
+    if (mode == .View && count != 1) || (mode == .Compare && count != 2) || count == 0 || count > 9 || opts.cols == 0 || opts.cols > 9 {
+        fail MediaError { message: LENS_USAGE }
+    }
+    opts
+}
+
+priv fn lens_decode(bytes: [u8], path: str) -> image.Image fails { MediaError } {
+    try {
+        image.decode(bytes, image.Caps { max_pixels: aether_agent.lens_image.MAX_PIXELS })?
+    } catch {
+        e => fail MediaError { message: "decode $path: $e" }
+    }
+}
+
+priv fn lens_path(store: str, path: str) -> str needs { std.sys.Fs } fails { MediaError } {
+    if !path.starts_with("vis:") { return path.clone() }
+    let prefix = path[4..path.len()].clone()
+    if prefix.is_empty() { fail MediaError { message: "missing visual hash" } }
+    let entries = try { std.sys.Fs.list(store)? } catch {
+        std.sys.IoError { .. } => fail MediaError { message: "unknown visual $path" }
+    }
+    let found: Option<str> = .None
+    for entry in entries {
+        if entry.name.starts_with(prefix) && entry.name.len() == 68 && (entry.name.ends_with(".png") || entry.name.ends_with(".bin")) {
+            if found.is_some() { fail MediaError { message: "ambiguous visual $path" } }
+            found = .Some(std.path.join_in(std.path.host_flavor(), store, entry.name))
+        }
+    }
+    let .Some(file) = found else { fail MediaError { message: "unknown visual $path" } }
+    file.clone()
+}
+
+priv fn lens_load(store: str, path: str) -> image.Image needs { std.sys.Fs } fails { MediaError } {
+    let file = lens_path(store, path)?
+    let bytes = try { std.sys.Fs.read(file)? } catch {
+        e => fail MediaError { message: aether_core.io_error_text(e) }
+    }
+    if path.starts_with("vis:") && !file_name_of(file).starts_with(std.enc.hex_32(std.hash.blake3(bytes))) {
+        fail MediaError { message: "corrupt visual $path" }
+    }
+    lens_decode(bytes, path)?
+}
+
+priv fn pixel_hash(src: image.Image) -> str {
+    let size = std.bytes.Bytes.new()
+    size.push_u32_le(src.w)
+    size.push_u32_le(src.h)
+    let hasher = std.hash.Blake3.new()
+    hasher.update(size.view_of())
+    hasher.update(src.pixels)
+    std.enc.hex_32(hasher.finish())
+}
+
+priv struct LensFrame {
+    pixels: image.Image
+    transform: str
+}
+
+priv struct LensRender {
+    frames: Vec<LensFrame>
+    pixel_hash: str
+    reference: str = ""
+    metrics: str = ""
+}
+
+priv fn coordinate(value: f64) -> str {
+    if value == value.to_i64().to_f64() { "${value.to_i64()}" } else { fixed_decimal(value, 6) }
+}
+
+priv fn render_view(src: image.Image, roi: Option<aether_agent.lens_image.Rect>, ruler: bool) -> LensFrame fails { image.Error } {
+    let bounds = roi ?? aether_agent.lens_image.Rect { x: 0, y: 0, w: src.w.to_u64(), h: src.h.to_u64() }
+    let placed = aether_agent.lens_image.geometry(src, roi, ruler)?
+    let sx = bounds.w.to_f64() / placed.w.to_f64()
+    let sy = bounds.h.to_f64() / placed.h.to_f64()
+    let x = coordinate(bounds.x.to_f64() - placed.x.to_f64() * sx)
+    let y = coordinate(bounds.y.to_f64() - placed.y.to_f64() * sy)
+    let scale = if sx == sy { coordinate(sx) } else { "(${coordinate(sx)},${coordinate(sy)})" }
+    let pixels = aether_agent.lens_image.r#view(src, roi, ruler)?
+    LensFrame { pixels, transform: "source=($x,$y)+px*$scale" }
+}
+
+priv fn render_comparison(reference: image.Image, current: image.Image) -> LensRender fails { image.Error } {
+    let diff = aether_agent.lens_image.compare(reference, current)?
+    let percent = fixed_decimal(100.0 * diff.changed.to_f64() / (current.w.to_f64() * current.h.to_f64()), 6)
+    let boxes: Vec<str> = []
+    let frames: Vec<LensFrame> = []
+    for rect in diff.boxes {
+        boxes.push("(${rect.x},${rect.y},${rect.w},${rect.h})")
+        frames.push(render_view(current, .Some(rect), false)?)
+    }
+    if frames.is_empty() { frames.push(render_view(current, .None, false)?) }
+    let list = std.text.join(boxes, ",")
+    LensRender {
+        frames, pixel_hash: pixel_hash(current), reference: pixel_hash(reference),
+        metrics: "changed=$percent% max_delta=${diff.max_delta} bbox=[$list]",
+    }
+}
+
+priv fn render_sheet(opts: LensOptions, store: str) -> LensRender
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock }
+    fails { MediaError, image.Error }
+{
+    let ext = extension_of(opts.paths[0])
+    let pixels = if opts.paths.len() == 1 && (ext == "mp4" || ext == "mov" || ext == "webm" || ext == "mkv") {
+        let grid = compress_video_skydive_grid(opts.paths[0])?
+        lens_decode(grid.bytes, opts.paths[0])?
+    } else {
+        let tiles: Vec<image.Image> = []
+        let labels: Vec<str> = []
+        for path in opts.paths {
+            let src = lens_load(store, path)?
+            tiles.push(aether_agent.lens_image.sheet_tile(src, opts.paths.len(), opts.cols)?)
+            labels.push(file_name_of(path))
+        }
+        aether_agent.lens_image.sheet(tiles, labels, opts.cols)?
+    }
+    let hash = pixel_hash(pixels)
+    LensRender { frames: [LensFrame { pixels, transform: "source=(0,0)+px*1" }], pixel_hash: hash }
+}
+
+priv fn render_lens(opts: LensOptions, store: str) -> LensRender
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock }
+    fails { MediaError, image.Error }
+{
+    if opts.mode == .Sheet { return render_sheet(opts, store)? }
+    let src = lens_load(store, opts.paths[0])?
+    if opts.mode == .Compare {
+        let current = lens_load(store, opts.paths[1])?
+        if src.w != current.w || src.h != current.h {
+            fail MediaError { message: "size mismatch: ${src.w}x${src.h} and ${current.w}x${current.h}" }
+        }
+        return render_comparison(src, current)?
+    }
+    let frame = render_view(src, opts.roi, opts.ruler)?
+    let hash = pixel_hash(frame.pixels)
+    LensRender { frames: [move frame], pixel_hash: hash }
+}
+
+priv struct LensTarget {
+    store: str
+    sidecar: Option<str>
+    epoch: str
+}
+
+priv fn save_lens(target: LensTarget, opts: LensOptions, render: LensRender) -> str
+    needs { std.sys.Fs }
+    fails { MediaError, image.Error, std.sys.IoError }
+{
+    let store = target.store
+    std.sys.Fs.make_dir_all(store)?
+    let log = aether_core.media_log(store)
+    let lock = std.sys.Fs.open("$log.lock", std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, std.os.FlockMode.Exclusive)?
+    let slot = opts.slot
+    let key = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(slot)))
+    let head = std.path.join_in(std.path.host_flavor(), store, "slot-$key.json")
+    let version: u64 = 1
+    for prev in aether_core.read_media_refs(head, store, 1) {
+        if prev.epoch == target.epoch && prev.pixel_hash == render.pixel_hash && prev.reference == render.reference
+            && (!opts.pinned || prev.pinned) && !opts.force && !(opts.mode == .View && opts.paths[0].starts_with("vis:")) && std.sys.Fs.exists(prev.path())? {
+            return "vis:${prev.hash[0..12]} slot=$slot v${prev.version} unchanged"
+        }
+        version = prev.version + 1
+    }
+    if target.sidecar is .Some(path) && aether_core.read_media_refs(path, store, 4).len() + render.frames.len() > 4 {
+        fail MediaError { message: "at most 4 images per exec call" }
+    }
+    let records: str = ""
+    let first: str = ""
+    let receipts: Vec<str> = []
+    if !render.metrics.is_empty() { receipts.push(render.metrics.clone()) }
+    let label = if opts.mode == .Sheet { std.text.join(opts.paths, " ") } else { opts.paths[opts.paths.len() - 1].clone() }
+    for frame in render.frames {
+        let bytes = image.png_encode(frame.pixels)?
+        let hash = std.enc.hex_32(std.hash.blake3(bytes))
+        let width = frame.pixels.w.to_u64()
+        let height = frame.pixels.h.to_u64()
+        let receipt = "vis:${hash[0..12]} slot=$slot v$version ${width}x$height ${frame.transform} $label"
+        let item = aether_core.MediaRef {
+            hash, store: store.clone(), width, height, slot: slot.clone(), version,
+            pixel_hash: render.pixel_hash.clone(), reference: render.reference.clone(),
+            epoch: target.epoch.clone(), pinned: opts.pinned, receipt: receipt.clone(),
+        }
+        aether_core.atomic_write(item.path(), bytes)?
+        let line = std.json.encode(item)
+        if first.is_empty() { first = line.clone() }
+        records.push("$line\n")
+        receipts.push(move receipt)
+    }
+    if target.sidecar is .Some(path) { aether_agent.substrate.append_text(path, records)? }
+    aether_agent.substrate.append_text(log, records)?
+    aether_core.atomic_write(head, std.bytes.of_str(first))?
+    std.text.join(receipts, "\n")
+}
+
+fn emit_lens(target: LensTarget, args: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock }
+    fails { MediaError }
+{
+    let opts = lens_options(args)?
+    try {
+        let render = render_lens(opts, target.store)?
+        save_lens(target, opts, render)?
+    } catch {
+        std.sys.IoError { kind, path } => fail MediaError { message: "store $path: $kind" },
+        image.Error.Malformed => fail MediaError { message: "invalid raster or ROI outside the image" },
+        image.Error.Unsupported => fail MediaError { message: "unsupported image transform" },
+        image.Error.PixelLimit { w, h } => fail MediaError { message: "image too large: ${w}x$h" },
+        _ => ?,
+    }
+}
+
+pub fn run_lens(args: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock }
+    fails { MediaError }
+{
+    if args.is_empty() || args[0] == "--help" { return LENS_USAGE }
+    let store = std.sys.Env.var("AETHER_LENS_STORE") ?? std.path.join_in(std.path.host_flavor(), ".aether", "lens")
+    let target = LensTarget {
+        store, sidecar: std.sys.Env.var("AETHER_LENS_OUT"), epoch: std.sys.Env.var("AETHER_LENS_EPOCH") ?? "cli",
+    }
+    emit_lens(target, args)?
+}

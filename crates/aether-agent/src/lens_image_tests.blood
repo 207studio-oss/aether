@@ -1,0 +1,141 @@
+namespace aether_agent.lens_image
+
+priv fn test_pixels(w: u64, h: u64) -> image.Image {
+    let pixels: Vec<u8> = Vec.with_capacity_u8(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            pixels.push((x % 256).to_u8())
+            pixels.push((y % 256).to_u8())
+            pixels.push((x % 3).to_u8())
+            pixels.push(if x % 2 == 0 { 0u8 } else { 255u8 })
+        }
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels }
+}
+
+priv fn pixel_at(src: image.Image, x: u64, y: u64) -> u32 {
+    std.bytes.load_u32_le(src.pixels, (y * src.w.to_u64() + x) * 4)
+}
+
+test "lens_image overview fits either long edge and keeps native small images" {
+    let wide = r#view(test_pixels(3136, 32), .None, false)?
+    let tall = r#view(test_pixels(32, 3136), .None, false)?
+    assert wide.w == 1568 && wide.h == 16
+    assert tall.w == 16 && tall.h == 1568
+    let small = test_pixels(8, 14)
+    let unchanged = r#view(small, .None, false)?
+    assert unchanged.pixels == small.pixels
+    let marked = r#view(test_pixels(3136, 32), .None, true)?
+    assert marked.w == 1568 && marked.h < 1568
+}
+
+test "lens_image native ROI and ruler preserve every source channel including hidden RGB" {
+    let src = test_pixels(1700, 98)
+    let crop = Rect { x: 120, y: 11, w: 1570, h: 84 }
+    let raw = r#view(src, .Some(crop), false)?
+    let marked = r#view(src, .Some(crop), true)?
+    let g = geometry(src, .Some(crop), true)?
+    assert raw.w == crop.w.to_u32() && raw.h == crop.h.to_u32()
+    assert g.w == crop.w && g.h == crop.h
+    assert g.x > 0 && g.y > 0
+    for y in 0..crop.h {
+        for x in 0..crop.w {
+            let expected = pixel_at(src, crop.x + x, crop.y + y)
+            assert pixel_at(raw, x, y) == expected
+            assert pixel_at(marked, x + g.x, y + g.y) == expected
+        }
+    }
+    assert pixel_at(marked, g.x, g.y - 1) == ACCENT
+    assert pixel_at(marked, g.x + g.w / 2, g.y - 1) == ACCENT
+    assert pixel_at(marked, g.x - 1, g.y + g.h) == ACCENT
+    let color_count: u64 = 0
+    for y in 0..g.y - 8 {
+        for x in g.x..g.x + g.w {
+            if pixel_at(marked, x, y) == ACCENT { color_count += 1 }
+        }
+    }
+    assert color_count > 10
+    let tiny = r#view(test_pixels(1, 1), .None, true)?
+    assert pixel_at(tiny, g.x, g.y) == 0
+}
+
+test "lens_image invalid ROI fails before indexing or overflowing" {
+    let src = test_pixels(10, 10)
+    assert (try r#view(src, .Some(Rect { x: 10, y: 0, w: 1, h: 1 }), false)) is .Err(.Malformed)
+    assert (try r#view(src, .Some(Rect { x: 1, y: 0, w: 18446744073709551615, h: 1 }), false)) is .Err(.Malformed)
+    assert (try r#view(src, .Some(Rect { x: 0, y: 1, w: 10, h: 10 }), true)) is .Err(.Malformed)
+    assert (try r#view(src, .Some(Rect { x: 0, y: 1, w: 0, h: 1 }), false)) is .Err(.Malformed)
+    let large = image.Image { w: 8000, h: 8001, pixels: [] }
+    assert (try r#view(large, .None, false)) is .Err(.PixelLimit { .. })
+    assert (try compare(large, large)) is .Err(.PixelLimit { .. })
+}
+
+priv fn defect(mut frame: image.Image, box: Rect) {
+    for y in box.y..box.y + box.h {
+        for x in box.x..box.x + box.w { dot(mut frame, x, y, 0xffff_ffff) }
+    }
+}
+
+test "lens_image finds a native 8x8 defect and exact delta including alpha-only edits" {
+    let a = test_pixels(80, 66)
+    let b = a.clone()
+    let identical = compare(a, b)?
+    assert identical.boxes.is_empty() && identical.changed == 0 && identical.max_delta == 0
+    let target = Rect { x: 11, y: 13, w: 8, h: 8 }
+    defect(mut b, target)
+    let d = compare(a, b)?
+    assert d.changed == 64 && d.max_delta == 255
+    assert d.boxes.len() == 1 && d.boxes[0] == target
+    let native = r#view(b, .Some(d.boxes[0]), false)?
+    assert native.w == 8 && native.h == 8
+    for c in native.pixels { assert c == 255 }
+    let alpha = a.clone()
+    alpha.pixels[3] = 1
+    let delta = compare(a, alpha)?
+    assert delta.max_delta == 1 && delta.changed == 1
+    assert (try compare(a, test_pixels(80, 65))) is .Err(.Unsupported)
+}
+
+test "lens_image ranks three independent tight regions by changed pixels" {
+    let src = test_pixels(144, 120)
+    let dst = src.clone()
+    let a = Rect { x: 41, y: 17, w: 20, h: 20 }
+    let b = Rect { x: 111, y: 81, w: 8, h: 8 }
+    let c = Rect { x: 1, y: 3, w: 3, h: 1 }
+    defect(mut dst, a)
+    defect(mut dst, b)
+    defect(mut dst, c)
+    dot(mut dst, 143, 0, 0)
+    let d = compare(src, dst)?
+    assert d.changed == 468 && d.boxes.len() == 3
+    assert d.boxes[0] == a && d.boxes[1] == b && d.boxes[2] == c
+}
+
+test "lens_image sheet draws ordered labeled tiles in the requested grid" {
+    let a = test_pixels(160, 32)
+    let b = a.clone()
+    dot(mut b, 0, 0, 0xff112233)
+    let tiles: Vec<image.Image> = [a.clone(), b.clone(), b.clone()]
+    let grid = sheet(tiles, ["first", "second", "third"], 2)?
+    let relabeled = sheet(tiles, ["other", "second", "third"], 2)?
+    let w = grid.w.to_u64() / 2
+    let h = grid.h.to_u64() / 2
+    assert grid.pixels != relabeled.pixels
+    assert pixel_at(grid, 6, 28) == pixel_at(a, 0, 0)
+    assert pixel_at(grid, 6 + w, 28) == pixel_at(b, 0, 0)
+    assert pixel_at(grid, 6, 28 + h) == pixel_at(b, 0, 0)
+    assert pixel_at(grid, 6 + w, 28 + h) == BACKGROUND
+    assert (try sheet(tiles, ["x", "y", "z"], 0)) is .Err(.Malformed)
+    assert (try sheet(Vec.filled(10, a.clone()), Vec.filled(10, "x"), 3)) is .Err(.Malformed)
+}
+
+test "lens_image pre-sized tiles give the same labeled sheet at the final grid resolution" {
+    let wide = test_pixels(2400, 20)
+    let small = test_pixels(30, 30)
+    let first = sheet_tile(wide, 2, 2)?
+    let second = sheet_tile(small, 2, 2)?
+    assert first.w < wide.w && second.pixels == small.pixels
+    let prepared = sheet([first, second], ["wide", "small"], 2)?
+    let direct = sheet([wide, small], ["wide", "small"], 2)?
+    assert prepared.w == 1568 && prepared.pixels == direct.pixels
+}

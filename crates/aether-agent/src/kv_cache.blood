@@ -67,7 +67,7 @@ priv fn digest(text: str) -> str {
 
 pub fn PromptShape.from_request(provider: str, model: str, cache_key: Option<str>, system_prompt: str, tools: Vec<aether_core.ToolSpec>, messages: Vec<aether_core.Message>) -> PromptShape {
     let message_hashes: Vec<str> = []
-    for m in messages { message_hashes.push(digest(m.to_json())) }
+    for m in messages { message_hashes.push(m.prompt_hash()) }
     PromptShape {
         provider: provider.clone(),
         model: model.clone(),

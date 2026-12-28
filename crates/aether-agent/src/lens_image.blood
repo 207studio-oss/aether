@@ -1,0 +1,328 @@
+namespace aether_agent.lens_image
+
+pub const RULER_LEFT: u64 = 64
+pub const RULER_TOP: u64 = 40
+pub const MAX_PIXELS: u64 = 64_000_000
+priv const EDGE: u64 = 1568
+priv const RIGHT: u64 = 48
+priv const BOTTOM: u64 = 40
+priv const TILE: u64 = 8
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: u64,
+    pub y: u64,
+    pub w: u64,
+    pub h: u64,
+}
+
+pub struct Diff {
+    pub boxes: Vec<Rect>,
+    pub changed: u64,
+    pub max_delta: u64,
+}
+
+priv fn fit(w: u64, h: u64, max_w: u64, max_h: u64) -> (u64, u64) {
+    if w <= max_w && h <= max_h { return (w, h) }
+    if w * max_h > h * max_w {
+        (max_w, std.num.max(1u64, (h * max_w + w / 2) / w))
+    } else {
+        (std.num.max(1u64, (w * max_h + h / 2) / h), max_h)
+    }
+}
+
+pub fn geometry(src: image.Image, roi: Option<Rect>, ruler: bool) -> Rect fails { image.Error } {
+    let _ = image.source_bytes(src, MAX_PIXELS)?
+    let w = src.w.to_u64()
+    let h = src.h.to_u64()
+    let x = if ruler { RULER_LEFT } else { 0u64 }
+    let y = if ruler { RULER_TOP } else { 0u64 }
+    if roi is .Some(crop) {
+        if crop.w == 0 || crop.h == 0 || crop.x >= w || crop.y >= h || crop.w > w - crop.x || crop.h > h - crop.y {
+            fail image.Error.Malformed
+        }
+        return Rect { x, y, w: crop.w, h: crop.h }
+    }
+    let (width, height) = if ruler { fit(w, h, EDGE - x - RIGHT, EDGE - y - BOTTOM) } else { fit(w, h, EDGE, EDGE) }
+    Rect { x, y, w: width, h: height }
+}
+
+priv fn crop_image(src: image.Image, crop: Rect) -> image.Image {
+    let row = crop.w * 4
+    let pixels: Vec<u8> = Vec.with_capacity_u8(row * crop.h)
+    for y in crop.y..crop.y + crop.h {
+        let at = (y * src.w.to_u64() + crop.x) * 4
+        pixels.push_bytes(src.pixels.view_of()[at..at + row])
+    }
+    image.Image { w: crop.w.to_u32(), h: crop.h.to_u32(), pixels }
+}
+
+pub fn r#view(src: image.Image, roi: Option<Rect>, ruler: bool) -> image.Image fails { image.Error } {
+    let g = geometry(src, roi, ruler)?
+    let pixels = if roi is .Some(crop) { crop_image(src, crop) } else {
+        image.resize_with_cap(src, g.w.to_u32(), g.h.to_u32(), MAX_PIXELS)?
+    }
+    if !ruler { return pixels }
+    let out = canvas(g.x + g.w + RIGHT, g.y + g.h + BOTTOM)?
+    let bounds = roi ?? Rect { x: 0, y: 0, w: src.w.to_u64(), h: src.h.to_u64() }
+    draw_axis(mut out, true, g.w, bounds.x, bounds.w)
+    draw_axis(mut out, false, g.h, bounds.y, bounds.h)
+    blit(mut out, pixels, g.x, g.y)
+    out
+}
+
+@derive(Copy)
+priv struct Region {
+    count: u64 = 0,
+    x0: u64,
+    y0: u64,
+    x1: u64 = 0,
+    y1: u64 = 0,
+}
+
+priv fn scan_tile(a: image.Image, b: image.Image, area: Rect, mut cluster: Region) {
+    for y in area.y..area.y + area.h {
+        let base = y * a.w.to_u64()
+        for x in area.x..area.x + area.w {
+            let at = (base + x) * 4
+            if std.bytes.load_u32_le(a.pixels, at) == std.bytes.load_u32_le(b.pixels, at) { continue }
+            cluster.count += 1
+            cluster.x0 = std.num.min(cluster.x0, x)
+            cluster.y0 = std.num.min(cluster.y0, y)
+            cluster.x1 = std.num.max(cluster.x1, x + 1)
+            cluster.y1 = std.num.max(cluster.y1, y + 1)
+        }
+    }
+}
+
+priv fn regions(a: image.Image, b: image.Image, dirty: image.Rect) -> Vec<Rect> {
+    let left = dirty.x.to_u64()
+    let top = dirty.y.to_u64()
+    let right = left + dirty.w.to_u64()
+    let bottom = top + dirty.h.to_u64()
+    let cols = (dirty.w.to_u64() + TILE - 1) / TILE
+    let rows = (dirty.h.to_u64() + TILE - 1) / TILE
+    let visited: Vec<bool> = Vec.filled(cols * rows, false)
+    let queue: Vec<u64> = []
+    let empty = Region { x0: right, y0: bottom }
+    let best = [empty; 3]
+    for start in 0..cols * rows {
+        if visited[start] { continue }
+        let cluster = empty
+        queue.push(start)
+        visited[start] = true
+        loop {
+            let at = queue.pop() catch { std.NotFound => break }
+            let col = at % cols
+            let row = at / cols
+            let x = left + col * TILE
+            let y = top + row * TILE
+            let area = Rect { x, y, w: std.num.min(TILE, right - x), h: std.num.min(TILE, bottom - y) }
+            let before = cluster.count
+            scan_tile(a, b, area, mut cluster)
+            if before == cluster.count { continue }
+            for r in std.u64.saturating_sub(row, 1)..std.num.min(row + 2, rows) {
+                for c in std.u64.saturating_sub(col, 1)..std.num.min(col + 2, cols) {
+                    let next = r * cols + c
+                    if visited[next] { continue }
+                    visited[next] = true
+                    queue.push(next)
+                }
+            }
+        }
+        for i in 0..3u64 {
+            if cluster.count > best[i].count {
+                let lower = best[i]
+                best[i] = cluster
+                cluster = lower
+            }
+        }
+    }
+    let boxes: Vec<Rect> = []
+    for r in best {
+        if r.count > 0 { boxes.push(Rect { x: r.x0, y: r.y0, w: r.x1 - r.x0, h: r.y1 - r.y0 }) }
+    }
+    boxes
+}
+
+pub fn compare(a: image.Image, b: image.Image) -> Diff fails { image.Error } {
+    let _ = image.source_bytes(a, MAX_PIXELS)?
+    let _ = image.source_bytes(b, MAX_PIXELS)?
+    let report = image.diff(a, b, image.DiffOptions.exact())?
+    let boxes: Vec<Rect> = []
+    if report.dirty is .Some(dirty) {
+        let w = dirty.w.to_u64()
+        let h = dirty.h.to_u64()
+        if report.mismatched == w * h || (w <= TILE && h <= TILE) {
+            boxes.push(Rect { x: dirty.x.to_u64(), y: dirty.y.to_u64(), w, h })
+        } else {
+            boxes = regions(a, b, dirty)
+        }
+    }
+    Diff { boxes, changed: report.mismatched, max_delta: report.max_delta.to_u64() }
+}
+
+priv const BACKGROUND: u32 = 0xff281b12
+priv const INK: u32 = 0xfffffaf6
+priv const ACCENT: u32 = 0xffe5d45e
+
+priv fn canvas(w: u64, h: u64) -> image.Image fails { image.Error } {
+    let n = image.pixel_bytes(w.to_u32(), h.to_u32(), MAX_PIXELS)?
+    let pixels: Vec<u8> = Vec.filled(n, 0)
+    for i in 0..w * h { std.bytes.store_u32_le(mut pixels.items, i * 4, BACKGROUND) }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels }
+}
+
+priv fn blit(mut dst: image.Image, src: image.Image, x: u64, y: u64) {
+    let row = src.w.to_u64() * 4
+    for i in 0..src.h.to_u64() {
+        let at = ((i + y) * dst.w.to_u64() + x) * 4
+        dst.pixels.items.copy_from_slice(at, src.pixels, i * row, row)
+    }
+}
+
+priv fn glyph(c: u8) -> u64 {
+    match c {
+        '0' => 0x0e_11_13_15_19_11_0e,
+        '1' => 0x04_0c_04_04_04_04_0e,
+        '2' => 0x0e_11_01_02_04_08_1f,
+        '3' => 0x1e_01_01_0e_01_01_1e,
+        '4' => 0x02_06_0a_12_1f_02_02,
+        '5' => 0x1f_10_10_1e_01_01_1e,
+        '6' => 0x06_08_10_1e_11_11_0e,
+        '7' => 0x1f_01_02_04_08_08_08,
+        '8' => 0x0e_11_11_0e_11_11_0e,
+        '9' => 0x0e_11_11_0f_01_02_0c,
+        'A' => 0x0e_11_11_1f_11_11_11,
+        'B' => 0x1e_11_11_1e_11_11_1e,
+        'C' => 0x0e_11_10_10_10_11_0e,
+        'D' => 0x1e_11_11_11_11_11_1e,
+        'E' => 0x1f_10_10_1e_10_10_1f,
+        'F' => 0x1f_10_10_1e_10_10_10,
+        'G' => 0x0e_11_10_17_11_11_0e,
+        'H' => 0x11_11_11_1f_11_11_11,
+        'I' => 0x0e_04_04_04_04_04_0e,
+        'J' => 0x07_02_02_02_02_12_0c,
+        'K' => 0x11_12_14_18_14_12_11,
+        'L' => 0x10_10_10_10_10_10_1f,
+        'M' => 0x11_1b_15_15_11_11_11,
+        'N' => 0x11_11_19_15_13_11_11,
+        'O' => 0x0e_11_11_11_11_11_0e,
+        'P' => 0x1e_11_11_1e_10_10_10,
+        'Q' => 0x0e_11_11_11_15_12_0d,
+        'R' => 0x1e_11_11_1e_14_12_11,
+        'S' => 0x0f_10_10_0e_01_01_1e,
+        'T' => 0x1f_04_04_04_04_04_04,
+        'U' => 0x11_11_11_11_11_11_0e,
+        'V' => 0x11_11_11_11_11_0a_04,
+        'W' => 0x11_11_11_15_15_15_0a,
+        'X' => 0x11_11_0a_04_0a_11_11,
+        'Y' => 0x11_11_0a_04_04_04_04,
+        'Z' => 0x1f_01_02_04_08_10_1f,
+        '%' => 0x18_19_02_04_08_13_03,
+        '-' => 0x00_00_00_1f_00_00_00,
+        '_' => 0x00_00_00_00_00_00_1f,
+        '.' => 0x00_00_00_00_00_0c_0c,
+        ':' => 0x00_0c_0c_00_0c_0c_00,
+        '/' => 0x01_01_02_04_08_10_10,
+        ' ' => 0,
+        _ => 0x0e_11_01_02_04_00_04,
+    }
+}
+
+priv fn dot(mut dst: image.Image, x: u64, y: u64, color: u32) {
+    std.bytes.store_u32_le(mut dst.pixels.items, (y * dst.w.to_u64() + x) * 4, color)
+}
+
+priv fn label(mut dst: image.Image, name: str, left: u64, top: u64, right: u64, size: u64, color: u32) {
+    let text = std.text.ascii_upper_str(name)
+    let x = left
+    for i in 0..text.len() {
+        if x + 5 * size > right { break }
+        if (text.byte(i) & 192) == 128 { continue }
+        let bits = glyph(text.byte(i))
+        for y in 0..7u64 {
+            for k in 0..5u64 {
+                if ((bits >> ((6 - y) * 8 + 4 - k)) & 1) == 0 { continue }
+                for dy in 0..size {
+                    for dx in 0..size { dot(mut dst, x + k * size + dx, top + y * size + dy, color) }
+                }
+            }
+        }
+        x += 6 * size
+    }
+}
+
+priv fn draw_axis(mut dst: image.Image, horizontal: bool, length: u64, origin: u64, extent: u64) {
+    let divisions: u64 = if length >= 640 { 10 } else if length >= 256 { 4 } else if length >= 128 { 2 } else { 1 }
+    let size: u64 = if length < 64 || origin + extent >= 10000 { 1 } else { 2 }
+    let offset = if horizontal { RULER_LEFT } else { RULER_TOP }
+    for i in 0..=divisions {
+        let pos = offset + (length * i + divisions / 2) / divisions
+        let px = "${origin + (extent * i + divisions / 2) / divisions}"
+        let pct = "${100 * i / divisions}%"
+        let w = px.len() * 6 * size
+        let p = pct.len() * 6 * size
+        if horizontal {
+            let right = dst.w.to_u64()
+            let x = if length >= w + 6 { pos - w / 2 } else if i == 0 { pos - w } else { pos }
+            let xp = if length >= p + 6 { pos - p / 2 } else if i == 0 { pos - p } else { pos }
+            label(mut dst, px, x, 2, right, size, INK)
+            label(mut dst, pct, xp, 18, right, size, ACCENT)
+            for t in 1..7u64 { dot(mut dst, pos, RULER_TOP - t, ACCENT) }
+        } else {
+            let y = if i == 0 { pos } else if length < 64 { std.num.max(pos, RULER_TOP + 20) } else { pos - size * 8 }
+            label(mut dst, px, RULER_LEFT - 8 - w, y, RULER_LEFT, size, INK)
+            label(mut dst, pct, RULER_LEFT - 8 - p, y + 8 * size, RULER_LEFT, size, ACCENT)
+            for t in 1..7u64 { dot(mut dst, RULER_LEFT - t, pos, ACCENT) }
+        }
+    }
+}
+
+priv fn grid_size(count: u64, cols: u64) -> (u64, u64) fails { image.Error } {
+    if cols == 0 || cols > 9 || count == 0 || count > 9 { fail image.Error.Malformed }
+    let columns = std.num.min(cols, count)
+    (columns, (count + columns - 1) / columns)
+}
+
+priv fn tile_size(src: image.Image, columns: u64, rows: u64) -> (u64, u64) fails { image.Error } {
+    let _ = image.source_bytes(src, MAX_PIXELS)?
+    fit(src.w.to_u64(), src.h.to_u64(), EDGE / columns - 12, EDGE / rows - 34)
+}
+
+pub fn sheet_tile(src: image.Image, count: u64, cols: u64) -> image.Image fails { image.Error } {
+    let (columns, rows) = grid_size(count, cols)?
+    let (w, h) = tile_size(src, columns, rows)?
+    image.resize_with_cap(src, w.to_u32(), h.to_u32(), MAX_PIXELS)?
+}
+
+pub fn sheet(tiles: Vec<image.Image>, labels: Vec<str>, cols: u64) -> image.Image fails { image.Error } {
+    if labels.len() != tiles.len() { fail image.Error.Malformed }
+    let (columns, rows) = grid_size(tiles.len(), cols)?
+    let cell_w: u64 = 160
+    let cell_h: u64 = 32
+    let sizes: Vec<(u64, u64)> = []
+    for tile in tiles {
+        let (w, h) = tile_size(tile, columns, rows)?
+        cell_w = std.num.max(cell_w, w)
+        cell_h = std.num.max(cell_h, h)
+        sizes.push((w, h))
+    }
+    let out = canvas(columns * (cell_w + 12), rows * (cell_h + 34))?
+    for i in 0..tiles.len() {
+        let x = i % columns * (cell_w + 12) + 6
+        let y = i / columns * (cell_h + 34)
+        label(mut out, "${i + 1}", x, y + 7, x + 12, 2, ACCENT)
+        label(mut out, labels[i], x + 22, y + 7, x + cell_w, 2, INK)
+        let (w, h) = sizes[i]
+        let left = x + (cell_w - w) / 2
+        let top = y + 28 + (cell_h - h) / 2
+        if tiles[i].w.to_u64() == w && tiles[i].h.to_u64() == h {
+            blit(mut out, tiles[i], left, top)
+        } else {
+            let tile = image.resize_with_cap(tiles[i], w.to_u32(), h.to_u32(), MAX_PIXELS)?
+            blit(mut out, tile, left, top)
+        }
+    }
+    out
+}

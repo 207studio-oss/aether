@@ -30,10 +30,10 @@ pub fn load_media_attachments(paths: Vec<str>, provider: str) -> MediaAttachment
                 let bytes = try { std.sys.Fs.read(path)? } catch {
                     std.sys.IoError { kind, .. } => fail MediaError { message: "read video $path: $kind" },
                 }
-                blocks.push(MediaBlock { mime_type: mime, data_base64: base64(bytes.view_of()) })
+                blocks.push(MediaBlock { mime_type: mime, bytes })
             } else {
                 let grid = compress_video_skydive_grid(path)?
-                blocks.push(MediaBlock { mime_type: "image/jpeg", data_base64: grid.data_base64.clone() })
+                blocks.push(MediaBlock { mime_type: "image/jpeg", bytes: move grid.bytes })
                 let name = file_name_of(path)
                 let duration = fixed_decimal(grid.duration_s, 1)
                 let states = grid.delta_count
@@ -58,10 +58,6 @@ priv fn extension_of(path: str) -> str {
     let out = std.bytes.Bytes.new()
     for i in dot + 1..name.len() { out.push_byte(std.text.ascii_lower(name.byte(i))) }
     out.to_str() ?? ""
-}
-
-priv fn base64(bytes: [u8]) -> str {
-    std.enc.base64_str(bytes, .Standard)
 }
 
 priv fn run_tool(program: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
@@ -107,7 +103,7 @@ priv fn run_ffmpeg(args: Vec<str>, spawn_label: str, fail_label: str) needs { st
 }
 
 struct VideoGrid {
-    data_base64: str
+    bytes: Vec<u8>
     delta_count: u64
     duration_s: f64
 }
@@ -153,33 +149,42 @@ priv fn compress_video_skydive_grid(path: str) -> VideoGrid needs { std.sys.Fs, 
     let bytes = try { std.sys.Fs.read(grid_path)? } catch {
         std.sys.IoError { kind, .. } => fail MediaError { message: "read temporal delta grid: $kind" },
     }
-    VideoGrid { data_base64: base64(bytes.view_of()), delta_count: if delta_count < 1 { 1 } else { delta_count }, duration_s }
+    VideoGrid { bytes, delta_count: if delta_count < 1 { 1 } else { delta_count }, duration_s }
 }
 
-priv fn try_shrink(program: str, args: Vec<str>, dst: str, original_len: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process } {
-    let out = try { run_tool(program, args)? } catch { std.sys.IoError { .. } => return .None }
-    if !succeeded(out) { return .None }
-    let bytes = try { std.sys.Fs.read(dst)? } catch { std.sys.IoError { .. } => return .None }
-    if bytes.is_empty() || bytes.len() > HARD_LIMIT_BYTES || bytes.len() >= original_len { return .None }
-    .Some(bytes)
-}
-
-priv fn shrink_image(path: str, original_len: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } {
-    let tmp = try { make_scratch_dir()? } catch { MediaError { .. } => return .None }
-    defer remove_scratch_dir(tmp)
-    let dst = std.path.join_in(std.path.host_flavor(), tmp, "compressed.jpg")
-    if try_shrink("sips", ["-Z", "2048", "-s", "format", "jpeg", "-s", "formatOptions", "82", path.clone(), "--out", dst.clone()], dst, original_len) is .Some(bytes) {
-        return .Some(bytes.clone())
-    }
-    try_shrink("ffmpeg", ["-v", "error", "-y", "-i", path.clone(), "-vf", "scale='min(2048,iw)':-2", "-q:v", "4", dst.clone()], dst, original_len)
-}
-
-priv fn compress_image_if_needed(path: str, raw_mime: str) -> MediaBlock needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { MediaError } {
+priv fn compress_image_if_needed(path: str, raw_mime: str) -> MediaBlock needs { std.sys.Fs } fails { MediaError } {
     let bytes = try { std.sys.Fs.read(path)? } catch {
         std.sys.IoError { kind, .. } => fail MediaError { message: "read attachment $path: $kind" },
     }
-    if bytes.len() <= TARGET_BYTES { return MediaBlock { mime_type: raw_mime.clone(), data_base64: base64(bytes.view_of()) } }
-    if shrink_image(path, bytes.len()) is .Some(small) { return MediaBlock { mime_type: "image/jpeg", data_base64: base64(small.view_of()) } }
-    if bytes.len() <= HARD_LIMIT_BYTES { return MediaBlock { mime_type: raw_mime.clone(), data_base64: base64(bytes.view_of()) } }
+    if bytes.len() <= TARGET_BYTES { return MediaBlock { mime_type: raw_mime.clone(), bytes } }
+    let limits = image.Limits {
+        max_width: 2048, max_height: 2048, max_pixels: aether_agent.lens_image.MAX_PIXELS,
+        max_base64_bytes: (HARD_LIMIT_BYTES + 2) / 3 * 4,
+    }
+    if image.normalize(bytes, limits) is .Content { bytes: small, mime } {
+        return MediaBlock { mime_type: mime.clone(), bytes: small.clone() }
+    }
+    if bytes.len() <= HARD_LIMIT_BYTES { return MediaBlock { mime_type: raw_mime.clone(), bytes } }
     fail MediaError { message: "image attachment $path exceeds 4MB limit and could not be compressed" }
+}
+
+pub fn pin_attachment(store: str, block: MediaBlock) -> aether_core.MediaRef needs { std.sys.Fs } fails { TurnError } {
+    let hash = std.enc.hex_32(std.hash.blake3(block.bytes))
+    let item = aether_core.MediaRef {
+        hash: hash.clone(), store: store.clone(), mime_type: block.mime_type.clone(),
+        width: 1, height: 1, pinned: true, slot: "attach",
+        receipt: "vis:${hash[0..12]} pinned ${block.mime_type}",
+    }
+    if block.mime_type.starts_with("image/") {
+        let header = try { image.inspect(block.bytes, image.Caps { max_pixels: aether_agent.lens_image.MAX_PIXELS })? } catch {
+            e => fail TurnError { message: "inspect attachment: $e" }
+        }
+        item.width = header.w.to_u64()
+        item.height = header.h.to_u64()
+        item.receipt.push(" ${item.width}x${item.height}")
+    }
+    try { aether_core.atomic_write(item.path(), block.bytes)? } catch {
+        e => fail TurnError { message: aether_core.io_error_text(e) }
+    }
+    item
 }

@@ -12,6 +12,7 @@ pub fn command_name(command: Command) -> str {
         .Run { .. } => "run",
         .ApplyPatch { .. } => "apply-patch",
         .Note { .. } => "note",
+        .Lens { .. } => "lens",
         .Bg { .. } => "bg",
         .ReceiptService { .. } => "receipt-service",
         .Auth { .. } => "auth",
@@ -117,6 +118,7 @@ pub fn multicall_command(arg0: str, args: Vec<str>, env_workspace: str, env_poli
         return .Some(Command.BgRunner { job_dir, job_id })
     }
     let stem: str = program_stem(arg0)
+    if stem == "lens" { return .Some(Command.Lens { args: args.clone() }) }
     if stem == "apply_patch" {
         let sandbox_policy: aether_policy.SandboxPolicy = if env_policy.is_empty() { .WorkspaceWrite } else { env_sandbox_policy(env_policy)? }
         let workspace: str = if env_workspace.is_empty() { "." } else { env_workspace.clone() }
@@ -279,6 +281,12 @@ pub fn dispatch(command: Command) -> u8 needs { CliHost } fails { CliError } {
         .Driver { sub } => run_driver(sub)?,
         .ApplyPatch { workspace, sandbox_policy } => run_apply_patch(workspace, sandbox_policy)?,
         .Note { args } => print_nonempty(run_note(args)?)?,
+        .Lens { args } => {
+            let text = try { aether_agent.run_lens(args)? } catch {
+                aether_agent.MediaError { message } => fail CliError { message: "lens: $message" }
+            }
+            print_nonempty(text)?
+        },
         .Bg { args } => print_nonempty(run_bg(args)?)?,
         .ReceiptService { socket, cache_dir, idle_timeout } => run_receipt_service(app_paths()?, socket, cache_dir, idle_timeout)?,
         .Mcp { args } => return run_mcp(args),

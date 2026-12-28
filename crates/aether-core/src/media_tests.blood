@@ -1,0 +1,117 @@
+namespace aether_core
+
+priv fn render_ref(slot: str, version: u64, pinned: bool) -> MediaRef {
+    let hash = hash_hex(std.bytes.of_str("$slot/$version"))
+    MediaRef {
+        hash: hash.clone(), store: "lens", width: 1568, height: 784, version, pinned, slot: slot.clone(),
+        receipt: "vis:${hash[0..12]} slot=$slot v$version",
+    }
+}
+
+priv fn append_render(mut tree: SessionTree, item: MediaRef)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { SessionError }
+{
+    let id = "${item.slot}-${item.version}"
+    let call = ToolCall { name: "exec", id: id.clone(), arguments: .Null }
+    let _ = tree.append_message(Message.assistant_blocks([ContentBlock.ToolUse(move call)]))?
+    let result = ToolResult { tool_call_id: id, name: "exec", is_error: false, output: "rendered", media: [item.clone()] }
+    let _ = tree.append_message(Message.tool_results([move result]))?
+}
+
+priv fn active_visuals(messages: Vec<Message>) -> Vec<MediaRef> {
+    let out: Vec<MediaRef> = []
+    for m in messages {
+        for b in m.blocks {
+            if b is .Visual { media } { out.push(media.clone()) }
+            if b is .ToolResult { result } { for item in result.media { out.push(item.clone()) } }
+        }
+    }
+    out
+}
+
+test "lens epochs keep immutable prefixes then anchor pins and the latest two renders of each slot" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("lens-epoch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (tree, lock) = SessionTree.open_or_create(dir.path(), "visuals")?
+        defer SessionWriteLock.release(move lock)
+        let attach = render_ref("attach", 1, true)
+        let _ = tree.append_message(Message { role: .User, blocks: [.Text { text: "review" }, .Visual { media: attach.clone() }] })?
+        let reference = render_ref("hero", 1, true)
+        append_render(mut tree, reference)?
+        let previous = assembled(tree)
+        for i in 2..=9u64 {
+            append_render(mut tree, render_ref(if i % 2 == 0 { "hero" } else { "footer" }, i, false))?
+            let now = assembled(tree)
+            assert now.compact_epoch == 0
+            assert now.messages.slice(0, previous.messages.len()) == previous.messages
+            previous = move now
+        }
+        assert active_visuals(previous.messages).len() == 10
+        let .Some(report) = tree.commit_prepared_compaction(prepared_summary(tree, 6)?)? else { fail JsonError.of("no compaction") }
+        assert report.evicted_media == 4
+        let ctx = assembled(tree)
+        let expected: Vec<MediaRef> = [attach, reference, render_ref("hero", 6, false), render_ref("footer", 7, false), render_ref("hero", 8, false), render_ref("footer", 9, false)]
+        assert ctx.compact_epoch == 1 && ctx.cache_anchor_index == .Some(0)
+        assert ctx.messages[0].text_content().contains(render_ref("hero", 2, false).receipt)
+        assert active_visuals(ctx.messages) == expected
+        assert active_visuals([ctx.messages[0].clone()]) == expected
+        append_render(mut tree, render_ref("hero", 10, false))?
+        let next = assembled(tree)
+        assert next.messages.slice(0, ctx.messages.len()) == ctx.messages
+        let reopened = SessionTree.open_read_only(dir.path(), "visuals")?
+        assert assembled(reopened).wire_prefix_hash == next.wire_prefix_hash
+        let _ = tree.commit_prepared_compaction(prepared_summary(tree, 2)?)?
+        let last = assembled(tree)
+        let active = active_visuals(last.messages)
+        assert active.len() == 6 && active[0].pinned && active[1].pinned
+        assert active[2].version == 7 && active[5].version == 10
+        assert last.messages[0].text_content().contains(render_ref("hero", 6, false).receipt)
+        assert !std.sys.Fs.read_text(dir.join("visuals.jsonl")?)?.contains("base64")
+    }
+}
+
+test "lens receipt ledger round trips only references and estimates tokens from resolution" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("lens-ledger")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("receipts.jsonl")?
+        let media = render_ref("hero", 3, false)
+        let result = ToolResult { name: "exec", tool_call_id: "c", is_error: false, output: "rendered", media: [media.clone()] }
+        let receipt = ToolReceipt { key: "stable", attempt_id: "try", tool_name: "exec", result: result.clone() }
+        let ledger = ToolReceiptLedger.open_or_create(path)?
+        ledger.record(receipt.clone())?
+        assert ToolReceiptLedger.open_or_create(path)?.lookup("stable") == .Some(receipt)
+        let raw = std.sys.Fs.read_text(path)?
+        assert raw.contains(media.hash) && !raw.contains("base64")
+        let large = Message.tool_results([result.clone()])
+        let small = result.clone()
+        small.media[0].width = 8
+        small.media[0].height = 8
+        let patch = Message.tool_results([move small])
+        assert large.estimated_tokens() - patch.estimated_tokens() == 1567
+        let changed = result.clone()
+        changed.media[0].hash = render_ref("hero", 4, false).hash.clone()
+        let second = Message.tool_results([move changed])
+        assert hash_emitted_message([0u8; 32], large) != hash_emitted_message([0u8; 32], second)
+    }
+}
+
+test "lens retention keeps every crop in the latest two render versions" {
+    let first = render_ref("ui", 1, false)
+    let second = render_ref("ui", 2, false)
+    let third = render_ref("ui", 3, false)
+    let another = third.clone()
+    another.hash = hash_hex(std.bytes.of_str("next crop"))
+    let kept = retained_media([first, second.clone(), third.clone(), another.clone()])
+    assert kept == [second, third, another]
+}
+
+test "lens legacy inline journals use the same pixel estimate as stored PNG refs" {
+    let src = image.Image { w: 280, h: 56, pixels: Vec.filled(280 * 56 * 4, 255u8) }
+    let bytes = image.png_encode(src)?
+    let inline = ContentBlock.Media { mime_type: "image/png", data_base64: std.enc.base64_str(bytes, .Standard) }
+    let stored = MediaRef { hash: hash_hex(bytes), width: 280, height: 56, store: "lens" }
+    assert inline.estimated_tokens() == 20 && stored.estimated_tokens() == inline.estimated_tokens()
+}

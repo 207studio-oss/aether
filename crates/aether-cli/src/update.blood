@@ -340,7 +340,7 @@ priv fn select_manifest_target(manifest: ReleaseManifest, target: str) -> str fa
     }
     available.sort()
     let listed: str = std.text.join(available, ", ")
-    fail refuse("no release binary for target `$target` in tag `${manifest.tag}` (available: $listed; build from source with Blood 0.0.19: `git clone https://github.com/207studio-oss/aether && cd aether && blood pkg fetch && blood build aether_cli.main --release -o aether`)")
+    fail refuse("no release binary for target `$target` in tag `${manifest.tag}` (available: $listed; build from source with Blood 0.0.22: `git clone https://github.com/207studio-oss/aether && cd aether && blood pkg fetch && blood build aether_cli.main --release -o aether`)")
 }
 
 pub fn sha256_hex(bytes: [u8]) -> str {

@@ -1,33 +1,5 @@
 namespace aether_wire.openai_responses
 
-priv fn user_item(m: aether_core.Message) -> std.json.Value {
-    let has_media = false
-    for b in m.blocks {
-        if b is .Media { .. } { has_media = true }
-    }
-    if !has_media {
-        return aether_wire.jv.object([("role", aether_wire.jv.string("user")), ("content", aether_wire.jv.string(m.text_content()))])
-    }
-    let parts: Vec<std.json.Value> = []
-    for b in m.blocks {
-        match b {
-            .Text { text } => {
-                if !text.is_empty() {
-                    parts.push(aether_wire.jv.object([("type", aether_wire.jv.string("input_text")), ("text", aether_wire.jv.string(text))]))
-                }
-            },
-            .Media { mime_type, data_base64 } => {
-                parts.push(aether_wire.jv.object([
-                    ("type", aether_wire.jv.string("input_image")),
-                    ("image_url", aether_wire.jv.string("data:$mime_type;base64,$data_base64")),
-                ]))
-            },
-            .ToolUse { .. } | .ToolResult { .. } | .Reasoning { .. } => (),
-        }
-    }
-    aether_wire.jv.object([("role", aether_wire.jv.string("user")), ("content", aether_wire.jv.list(parts))])
-}
-
 priv fn has_following_output(blocks: [aether_core.ContentBlock], idx: u64) -> bool {
     for j in (idx + 1)..blocks.len() {
         match blocks[j] {
@@ -35,7 +7,7 @@ priv fn has_following_output(blocks: [aether_core.ContentBlock], idx: u64) -> bo
                 if !text.is_empty() { return true }
             },
             .ToolUse { .. } => return true,
-            .ToolResult { .. } | .Media { .. } | .Reasoning { .. } => (),
+            .ToolResult { .. } | .Media { .. } | .Visual { .. } | .Reasoning { .. } => (),
         }
     }
     false
@@ -77,17 +49,20 @@ priv fn push_assistant_items(mut input: Vec<std.json.Value>, m: aether_core.Mess
                     ("arguments", aether_wire.jv.string(call.arguments.encode())),
                 ]))
             },
-            .ToolResult { .. } | .Media { .. } => (),
+            .ToolResult { .. } | .Media { .. } | .Visual { .. } => (),
         }
     }
 }
 
-pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value {
+pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value needs { std.sys.Fs } {
     let input: Vec<std.json.Value> = []
     for m in req.messages {
         match m.role {
             .System => (),
-            .User => input.push(user_item(m)),
+            .User => input.push(aether_wire.jv.object([
+                ("role", aether_wire.jv.string("user")),
+                ("content", aether_wire.parts.openai_user_content(.OpenAiResponses, m)),
+            ])),
             .Assistant => push_assistant_items(mut input, m, req.model),
             .Tool => {
                 for b in m.blocks {
@@ -95,7 +70,7 @@ pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value {
                         input.push(aether_wire.jv.object([
                             ("type", aether_wire.jv.string("function_call_output")),
                             ("call_id", aether_wire.jv.string(result.tool_call_id)),
-                            ("output", aether_wire.jv.string(result.output)),
+                            ("output", aether_wire.parts.tool_content(.OpenAiResponses, result)),
                         ]))
                     }
                 }

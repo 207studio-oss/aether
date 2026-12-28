@@ -285,6 +285,10 @@ test "live wrap-claude fails over accounts, retries the done check and records a
         let root = live_root("wrap")?
         defer drop_live_root(root)
         let bin = write_claude(root)?
+        let reference = std.path.join(root, "pin.png")
+        std.sys.Fs.write(reference, std.enc.base64_decode_vec(std.bytes.of_str(MCP_PIXEL), .Standard)?)?
+        let config = wrap_config(root, bin)
+        config.attach = [reference]
         provide { std.sys.Env.Fixed(isolated_env(root)?), std.sys.Signals.Test, std.sys.Stdio.Capture } {
             let executor = aether_agent.live.share_executor(open_executor(root)?)
             defer aether_agent.live.release_executor(move executor)
@@ -294,7 +298,7 @@ test "live wrap-claude fails over accounts, retries the done check and records a
             provide { aether_exec.services.Seatbelt.Off, aether_exec.shell.Cancellation.Never } {
                 provide { aether_agent.live.Runner.Live(executor.share(), state.share(), .None) } {
                     try {
-                        aether_mcp.run_wrap_claude_command(wrap_config(root, bin))?
+                        aether_mcp.run_wrap_claude_command(config)?
                     } catch {
                         WrapError { message } => {
                             dbg(message)
@@ -306,6 +310,14 @@ test "live wrap-claude fails over accounts, retries the done check and records a
             let ws = std.path.join(root, "ws")
             let dirs = std.sys.Fs.read_text(std.path.join(ws, "dirs"))?.lines()
             assert dirs.len() == 3
+            for attempt in 1..=2u64 {
+                let prompt = std.json.Value.parse(std.sys.Fs.read_text(std.path.join(ws, "prompt_$attempt"))?)?
+                assert str_at(prompt, "message.content.2.source.data") == MCP_PIXEL
+                assert !std.sys.Fs.read_text(std.path.join(ws, "args_$attempt"))?.contains(MCP_PIXEL)
+            }
+            assert !std.sys.Fs.read_text(std.path.join(ws, "prompt_3"))?.contains(MCP_PIXEL)
+            let pins = aether_core.lens_history(std.path.join(root, "state/wrap.json"))
+            assert pins.len() == 1 && pins[0].pinned
             assert dirs[0] != dirs[1]
             assert dirs[1] == dirs[2]
             let cooldowns = std.sys.Fs.read_text(std.path.join(root, "state/pool-cooldowns.json"))?

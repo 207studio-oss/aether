@@ -24,7 +24,7 @@ pub fn fixed_decimal(value: f64, places: u64) -> str {
 @derive(std.Eq)
 pub struct MediaBlock {
     pub mime_type: str
-    pub data_base64: str
+    pub bytes: Vec<u8>
 }
 
 pub fn random_hex(bytes: u64) -> str needs { std.sys.Random, std.sys.Clock } {

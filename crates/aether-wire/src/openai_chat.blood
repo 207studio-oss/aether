@@ -1,18 +1,7 @@
 namespace aether_wire.openai_chat
 
-priv fn typed_text(kind: str, text: str) -> std.json.Value {
-    aether_wire.jv.object([("type", aether_wire.jv.string(kind)), ("text", aether_wire.jv.string(text))])
-}
-
 priv fn role_message(role: str, content: std.json.Value) -> std.json.Value {
     aether_wire.jv.object([("role", aether_wire.jv.string(role)), ("content", content.clone())])
-}
-
-priv fn has_media(m: aether_core.Message) -> bool {
-    for b in m.blocks {
-        if b is .Media { .. } { return true }
-    }
-    false
 }
 
 priv fn assistant_message(m: aether_core.Message) -> std.json.Value {
@@ -39,36 +28,17 @@ priv fn assistant_message(m: aether_core.Message) -> std.json.Value {
     }
 }
 
-pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value {
+pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value needs { std.sys.Fs } {
     let msgs: Vec<std.json.Value> = []
     if !req.system_prompt.is_empty() {
         msgs.push(role_message("system", aether_wire.jv.string(req.system_prompt)))
     }
-    for m in req.messages {
+    let images: Vec<std.json.Value> = []
+    for idx in 0..req.messages.len() {
+        let m = req.messages[idx]
         match m.role {
             .System => msgs.push(role_message("system", aether_wire.jv.string(m.text_content()))),
-            .User => {
-                if has_media(m) {
-                    let parts: Vec<std.json.Value> = []
-                    for b in m.blocks {
-                        match b {
-                            .Text { text } => {
-                                if !text.is_empty() { parts.push(typed_text("text", text)) }
-                            },
-                            .Media { mime_type, data_base64 } => {
-                                parts.push(aether_wire.jv.object([
-                                    ("type", aether_wire.jv.string("image_url")),
-                                    ("image_url", aether_wire.jv.object([("url", aether_wire.jv.string("data:$mime_type;base64,$data_base64"))])),
-                                ]))
-                            },
-                            .ToolUse { .. } | .ToolResult { .. } | .Reasoning { .. } => (),
-                        }
-                    }
-                    msgs.push(role_message("user", aether_wire.jv.list(parts)))
-                } else {
-                    msgs.push(role_message("user", aether_wire.jv.string(m.text_content())))
-                }
-            },
+            .User => msgs.push(role_message("user", aether_wire.parts.openai_user_content(.OpenAiChat, m))),
             .Assistant => msgs.push(assistant_message(m)),
             .Tool => {
                 for block in m.blocks {
@@ -78,7 +48,12 @@ pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value {
                             ("tool_call_id", aether_wire.jv.string(result.tool_call_id)),
                             ("content", aether_wire.jv.string(result.output)),
                         ]))
+                        for media in result.media { images.push(aether_wire.parts.visual(.OpenAiChat, media)) }
                     }
+                }
+                if !images.is_empty() && (idx + 1 == req.messages.len() || req.messages[idx + 1].role != .Tool) {
+                    msgs.push(role_message("user", aether_wire.jv.list(images)))
+                    images = []
                 }
             },
         }

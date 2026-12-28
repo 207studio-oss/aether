@@ -24,6 +24,7 @@ pub struct McpToolsConfig {
 
 pub struct WrapClaudeConfig {
     pub prompt: str,
+    pub attach: Vec<str> = [],
     pub model: str,
     pub effort: str,
     pub workspace: str,
@@ -260,10 +261,30 @@ pub fn run_wrap_claude_command(config: WrapClaudeConfig) needs {
         e => fail wrap_failure("open ledger $ledger_path: ${e.message()}"),
     }
     let hook = open_exit_hook(config)?
+    let canonical_ledger = aether_exec.services.canonical_or_same(ledger_path)
+    let store = aether_core.lens_store(canonical_ledger)
+    let attachments = try { aether_agent.load_media_attachments(config.attach, "anthropic")? } catch {
+        aether_agent.MediaError { message } => fail wrap_failure(message),
+    }
+    let pins: Vec<aether_core.MediaRef> = []
+    let records: str = ""
+    for block in attachments.blocks {
+        let pin = try { aether_agent.pin_attachment(store, block)? } catch {
+            aether_agent.TurnError { message } => fail wrap_failure(message),
+        }
+        records.push("${std.json.encode(pin)}\n")
+        pins.push(move pin)
+    }
+    if !records.is_empty() {
+        try { aether_agent.substrate.append_text(aether_core.media_log(store), records)? } catch {
+            e => fail wrap_failure(aether_core.io_error_text(e)),
+        }
+    }
     let sink = open_event_sink(config.substrate_events)?
     let pool = aether_agent.substrate.ClaudeAccountPool.from_cli_or_env(config.claude_account_dirs, std.path.join_in(std.path.host_flavor(), config.state_dir, COOLDOWN_FILE))
     let options = aether_mcp.mcp.WrapClaudeOptions {
         prompt: config.prompt.clone(),
+        initial_media: pins,
         model: config.model.clone(),
         effort: config.effort.clone(),
         workspace: config.workspace.clone(),
@@ -279,7 +300,7 @@ pub fn run_wrap_claude_command(config: WrapClaudeConfig) needs {
         operator_args: config.operator_args.clone(),
         baton_threshold: config.baton_threshold,
         baton_max: config.baton_max,
-        ledger_path: .Some(ledger_path),
+        ledger_path: .Some(canonical_ledger),
         job_dir: .Some(job_dir),
     }
     let shared_hook = std.sync.Shared.new_mutex<aether_agent.exit_hook.ExitHook>(move hook)
