@@ -158,11 +158,7 @@ pub fn spawn(req: SpawnRequest) -> i32 needs { std.os.Libc, std.sys.ProcSys } fa
         if rc != 0 { fail errno_io(rc, "dup2") }
     }
     if !req.cwd.is_empty() {
-        let rc = try {
-            std.sys.ProcSys.actions_dir(mut actions, req.cwd)?
-        } catch {
-            std.os.Errno { code } => fail errno_io(code, req.cwd),
-        }
+        let rc = std.sys.actions_dir(mut actions, req.cwd)
         if rc != 0 { fail errno_io(rc, req.cwd) }
     }
 
