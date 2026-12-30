@@ -83,7 +83,7 @@ priv fn lens_path(store: str, path: str) -> str needs { std.sys.Fs } fails { Med
     }
     let found: Option<str> = .None
     for entry in entries {
-        if entry.name.starts_with(prefix) && entry.name.len() == 68 && (entry.name.ends_with(".png") || entry.name.ends_with(".bin")) {
+        if entry.name.starts_with(prefix) && entry.name.len() >= 68 && entry.name.byte(64) == '.' {
             if found.is_some() { fail MediaError { message: "ambiguous visual $path" } }
             found = .Some(std.path.join_in(std.path.host_flavor(), store, entry.name))
         }
@@ -256,12 +256,57 @@ priv fn save_lens(target: LensTarget, opts: LensOptions, render: LensRender) -> 
     std.text.join(receipts, "\n")
 }
 
+priv fn save_lens_video(target: LensTarget, opts: LensOptions) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock }
+    fails { MediaError, std.sys.IoError }
+{
+    let store = target.store
+    std.sys.Fs.make_dir_all(store)?
+    let log = aether_core.media_log(store)
+    let lock = std.sys.Fs.open("$log.lock", std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, std.os.FlockMode.Exclusive)?
+    if target.sidecar is .Some(path) && aether_core.read_media_refs(path, store, 4).len() + 1 > 4 {
+        fail MediaError { message: "at most 4 images per exec call" }
+    }
+    let video_path = opts.paths[0]
+    let (block, note) = build_video_block(video_path, "", "")?
+    let item = try { pin_attachment(store, block)? } catch {
+        TurnError { message } => fail MediaError { message },
+    }
+    let slot = opts.slot
+    let key = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(slot)))
+    let head = std.path.join_in(std.path.host_flavor(), store, "slot-$key.json")
+    let version: u64 = 1
+    for prev in aether_core.read_media_refs(head, store, 1) {
+        if prev.epoch == target.epoch && prev.hash == item.hash && (!opts.pinned || prev.pinned) && !opts.force {
+            return "vis:${prev.hash[0..12]} slot=$slot v${prev.version} unchanged"
+        }
+        version = prev.version + 1
+    }
+    item.slot = slot.clone()
+    item.version = version
+    item.epoch = target.epoch.clone()
+    item.pinned = opts.pinned
+    let receipt = "vis:${item.hash[0..12]} slot=$slot v$version ${item.width}x${item.height} ${item.mime_type} $video_path"
+    item.receipt = receipt.clone()
+    let line = std.json.encode(item)
+    let records = "$line\n"
+    if target.sidecar is .Some(path) { aether_agent.substrate.append_text(path, records)? }
+    aether_agent.substrate.append_text(log, records)?
+    aether_core.atomic_write(head, std.bytes.of_str(line))?
+    if note.is_empty() { receipt } else { "$receipt\n$note" }
+}
+
 fn emit_lens(target: LensTarget, args: Vec<str>) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock }
     fails { MediaError }
 {
     let opts = lens_options(args)?
     try {
+        if opts.mode == .View && !opts.paths[0].starts_with("vis:") && is_video_ext(extension_of(opts.paths[0])) {
+            return save_lens_video(target, opts)?
+        }
         let render = render_lens(opts, target.store)?
         save_lens(target, opts, render)?
     } catch {

@@ -2,7 +2,7 @@ namespace aether_agent
 
 const TARGET_BYTES: u64 = 1048576
 const HARD_LIMIT_BYTES: u64 = 4194304
-const INLINE_VIDEO_LIMIT_BYTES: u64 = 18874368
+const MAX_PRESERVED_VIDEO_BYTES: u64 = 2_147_483_648
 
 pub struct MediaAttachments {
     pub blocks: Vec<MediaBlock>
@@ -13,7 +13,22 @@ pub struct MediaError {
     pub message: str
 }
 
+pub fn is_video_ext(ext: str) -> bool {
+    ext == "mp4" || ext == "mov" || ext == "webm" || ext == "mkv"
+}
+
+pub fn video_mime_for_ext(ext: str) -> str {
+    if ext == "mov" { "video/quicktime" }
+    else if ext == "webm" { "video/webm" }
+    else if ext == "mkv" { "video/x-matroska" }
+    else { "video/mp4" }
+}
+
 pub fn load_media_attachments(paths: Vec<str>, provider: str) -> MediaAttachments needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { MediaError } {
+    load_media_attachments_for_model(paths, provider, "")?
+}
+
+pub fn load_media_attachments_for_model(paths: Vec<str>, provider: str, model: str) -> MediaAttachments needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { MediaError } {
     let blocks: Vec<MediaBlock> = []
     let notes: Vec<str> = []
     for path in paths {
@@ -21,29 +36,156 @@ pub fn load_media_attachments(paths: Vec<str>, provider: str) -> MediaAttachment
         if ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp" || ext == "gif" {
             let raw_mime = if ext == "jpg" || ext == "jpeg" { "image/jpeg" } else if ext == "webp" { "image/webp" } else if ext == "gif" { "image/gif" } else { "image/png" }
             blocks.push(compress_image_if_needed(path, raw_mime)?)
-        } else if ext == "mp4" || ext == "mov" || ext == "webm" || ext == "mkv" {
-            let meta = try { std.sys.Fs.stat(path)? } catch {
-                std.sys.IoError { kind, .. } => fail MediaError { message: "stat attachment $path: $kind" },
-            }
-            if provider == "google" && meta.len <= INLINE_VIDEO_LIMIT_BYTES {
-                let mime = if ext == "mov" { "video/quicktime" } else if ext == "webm" { "video/webm" } else { "video/mp4" }
-                let bytes = try { std.sys.Fs.read(path)? } catch {
-                    std.sys.IoError { kind, .. } => fail MediaError { message: "read video $path: $kind" },
-                }
-                blocks.push(MediaBlock { mime_type: mime, bytes })
-            } else {
-                let grid = compress_video_skydive_grid(path)?
-                blocks.push(MediaBlock { mime_type: "image/jpeg", bytes: move grid.bytes })
-                let name = file_name_of(path)
-                let duration = fixed_decimal(grid.duration_s, 1)
-                let states = grid.delta_count
-                notes.push("[attached video $name: ${duration}s -> Skydive delta-dedup ($states unique visual states) packed into 1 single temporal delta grid (left-to-right, top-to-bottom); use ffmpeg -ss <t> via sh for full-res zoom if needed]")
-            }
+        } else if is_video_ext(ext) {
+            let (block, note) = build_video_block(path, provider, model)?
+            blocks.push(move block)
+            if !note.is_empty() { notes.push(move note) }
         } else {
             fail MediaError { message: "unsupported attachment extension: $path" }
         }
     }
     MediaAttachments { blocks, notes }
+}
+
+priv fn probe_video_dimensions(path: str) -> (u64, u64) needs { std.sys.Process } {
+    let out = try { run_tool("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", path.clone()])? } catch {
+        std.sys.IoError { .. } => return (1280, 720),
+    }
+    if !succeeded(out) { return (1280, 720) }
+    let parts = out.stdout.trim().split("x")
+    if parts.len() != 2 { return (1280, 720) }
+    let w = try { std.num.parse_u64(parts[0].trim())? } catch { std.Malformed { .. } | std.Overflow => return (1280, 720) }
+    let h = try { std.num.parse_u64(parts[1].trim())? } catch { std.Malformed { .. } | std.Overflow => return (1280, 720) }
+    if w > 0 && h > 0 { (w, h) } else { (1280, 720) }
+}
+
+priv fn parse_silence_value(line: str, key: str) -> Option<f64> {
+    let idx = try { std.text.find(line, key)? } catch { std.NotFound => return .None }
+    let rest = line[(idx + key.len())..line.len()].trim()
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        let ok = (b >= '0' && b <= '9') || b == '.' || b == '-'
+        if !ok {
+            end = i
+            break
+        }
+    }
+    if end == 0 { return .None }
+    let parsed = try { std.num.parse_f64(rest[0..end])? } catch { std.Malformed { .. } => return .None }
+    if parsed.is_finite() { .Some(parsed) } else { .None }
+}
+
+priv fn extract_active_audio_spans(stderr: str, duration_s: f64) -> str {
+    let spans: Vec<str> = []
+    let cursor: f64 = 0.0
+    for line in stderr.split("\n") {
+        if parse_silence_value(line, "silence_start:") is .Some(start) {
+            if start > cursor + 0.15 && spans.len() < 6 {
+                spans.push("${fixed_decimal(cursor, 1)}s-${fixed_decimal(start, 1)}s")
+            }
+            cursor = start
+        } else if parse_silence_value(line, "silence_end:") is .Some(end_ts) {
+            cursor = end_ts
+        }
+    }
+    if duration_s > cursor + 0.15 && spans.len() < 6 {
+        spans.push("${fixed_decimal(cursor, 1)}s-${fixed_decimal(duration_s, 1)}s")
+    }
+    if spans.is_empty() {
+        "mostly silent"
+    } else {
+        "active: ${std.text.join(spans, ", ")}"
+    }
+}
+
+priv fn maybe_transcribe_audio(path: str) -> str needs { std.sys.Process, std.sys.Env } {
+    let .Some(cmd_raw) = std.sys.Env.var("AETHER_AUDIO_TRANSCRIBE_CMD") else { return "" }
+    let cmd = cmd_raw.trim()
+    if cmd.is_empty() { return "" }
+    let out = try { run_tool(cmd, [path.clone()])? } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    if !succeeded(out) { return "" }
+    let text = out.stdout.trim()
+    if text.is_empty() { return "" }
+    take_chars(text, 2000)
+}
+
+pub fn probe_audio_summary(path: str, duration_s: f64) -> str needs { std.sys.Process, std.sys.Env } {
+    let out = try { run_tool("ffprobe", ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name,channels,sample_rate", "-of", "default=noprint_wrappers=1", path.clone()])? } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    if !succeeded(out) { return "" }
+    let raw = out.stdout.trim()
+    if raw.is_empty() { return "[video audio: none (silent track)]" }
+    let codec: str = "audio"
+    let channels: str = "?"
+    let rate: str = "?"
+    for line in raw.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.starts_with("codec_name=") { codec = trimmed[11..trimmed.len()].clone() }
+        else if trimmed.starts_with("channels=") { channels = trimmed[9..trimmed.len()].clone() }
+        else if trimmed.starts_with("sample_rate=") { rate = trimmed[12..trimmed.len()].clone() }
+    }
+    let activity: str = "audio track present"
+    let silence = try { run_tool("ffmpeg", ["-v", "info", "-i", path.clone(), "-vn", "-af", "silencedetect=noise=-35dB:d=0.6", "-f", "null", "-"])? } catch {
+        std.sys.IoError { .. } => std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "" },
+    }
+    if !silence.stderr.is_empty() {
+        activity = extract_active_audio_spans(silence.stderr, duration_s)
+    }
+    let dur = fixed_decimal(duration_s, 1)
+    let summary = "[video audio: $codec ${channels}ch ${rate}Hz ${dur}s | $activity]"
+    let transcript = maybe_transcribe_audio(path)
+    if !transcript.is_empty() {
+        summary.push("\n[audio transcript]: $transcript")
+    }
+    summary
+}
+
+pub fn build_video_block(path: str, provider: str, model: str) -> (MediaBlock, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { MediaError } {
+    let ext = extension_of(path)
+    let mime = video_mime_for_ext(ext)
+    let meta = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { kind, .. } => fail MediaError { message: "stat attachment $path: $kind" },
+    }
+    let grid = compress_video_skydive_grid(path)?
+    let audio_summary = probe_audio_summary(path, grid.duration_s)
+    let (width, height) = probe_video_dimensions(path)
+    let name = file_name_of(path)
+    let duration = fixed_decimal(grid.duration_s, 1)
+    let states = grid.delta_count
+    let native_container = ext == "mp4" || ext == "webm" || ext == "mov"
+    if native_container && meta.len <= MAX_PRESERVED_VIDEO_BYTES {
+        let block = MediaBlock {
+            mime_type: mime.clone(),
+            bytes: [],
+            source_path: path.clone(),
+            fallback_mime: "image/jpeg",
+            fallback_bytes: move grid.bytes,
+            audio_summary: audio_summary.clone(),
+            width,
+            height,
+        }
+        let mode_hint = if provider == "google" || (provider == "openai" && std.text.ascii_lower_str(model).contains("gpt-6.3-astra")) {
+            "native video+audio (Skydive delta grid fallback ready for cross-model routing)"
+        } else {
+            "Skydive delta-dedup ($states unique visual states) + audio analysis (original video preserved for native-video models)"
+        }
+        let note = "[attached video $name: ${duration}s ${width}x$height -> $mode_hint]"
+        return (block, note)
+    }
+    let block = MediaBlock {
+        mime_type: "image/jpeg",
+        bytes: move grid.bytes,
+        audio_summary: audio_summary.clone(),
+        width,
+        height,
+    }
+    let reason = if ext == "mkv" { "mkv container unsupported by native Files API" } else { "file exceeds native upload limit" }
+    let note = "[attached video $name: ${duration}s ($reason) -> Skydive delta-dedup ($states unique visual states) packed into 1 temporal delta grid; $audio_summary]"
+    (block, note)
 }
 
 priv fn file_name_of(path: str) -> str {
@@ -169,22 +311,52 @@ priv fn compress_image_if_needed(path: str, raw_mime: str) -> MediaBlock needs {
 }
 
 pub fn pin_attachment(store: str, block: MediaBlock) -> aether_core.MediaRef needs { std.sys.Fs } fails { TurnError } {
-    let hash = std.enc.hex_32(std.hash.blake3(block.bytes))
+    try { std.sys.Fs.make_dir_all(store)? } catch {
+        e => fail TurnError { message: aether_core.io_error_text(e) }
+    }
+    let payload: Vec<u8> = if !block.source_path.is_empty() && block.bytes.is_empty() {
+        try { std.sys.Fs.read(block.source_path)? } catch {
+            e => fail TurnError { message: aether_core.io_error_text(e) }
+        }
+    } else {
+        block.bytes.clone()
+    }
+    let hash = std.enc.hex_32(std.hash.blake3(payload))
     let item = aether_core.MediaRef {
         hash: hash.clone(), store: store.clone(), mime_type: block.mime_type.clone(),
-        width: 1, height: 1, pinned: true, slot: "attach",
+        width: if block.width > 0 { block.width } else { 1 },
+        height: if block.height > 0 { block.height } else { 1 },
+        pinned: true, slot: "attach",
         receipt: "vis:${hash[0..12]} pinned ${block.mime_type}",
+        audio_summary: block.audio_summary.clone(),
     }
     if block.mime_type.starts_with("image/") {
-        let header = try { image.inspect(block.bytes, image.Caps { max_pixels: aether_agent.lens_image.MAX_PIXELS })? } catch {
+        let header = try { image.inspect(payload, image.Caps { max_pixels: aether_agent.lens_image.MAX_PIXELS })? } catch {
             e => fail TurnError { message: "inspect attachment: $e" }
         }
         item.width = header.w.to_u64()
         item.height = header.h.to_u64()
         item.receipt.push(" ${item.width}x${item.height}")
+    } else if block.mime_type.starts_with("video/") {
+        item.receipt.push(" ${item.width}x${item.height}")
+        if !block.fallback_bytes.is_empty() {
+            let fb_hash = std.enc.hex_32(std.hash.blake3(block.fallback_bytes))
+            let fb_mime: str = if block.fallback_mime.is_empty() { "image/jpeg" } else { block.fallback_mime.clone() }
+            item.fallback_hash = fb_hash
+            item.fallback_mime = fb_mime
+            if item.fallback_path() is .Some(fb_path) {
+                try { aether_core.atomic_write(fb_path, block.fallback_bytes)? } catch {
+                    e => fail TurnError { message: aether_core.io_error_text(e) }
+                }
+            }
+        }
     }
-    try { aether_core.atomic_write(item.path(), block.bytes)? } catch {
-        e => fail TurnError { message: aether_core.io_error_text(e) }
+    let dest = item.path()
+    let already = try { std.sys.Fs.exists(dest)? } catch { std.sys.IoError { .. } => false }
+    if !already {
+        try { aether_core.atomic_write(dest, payload)? } catch {
+            e => fail TurnError { message: aether_core.io_error_text(e) }
+        }
     }
     item
 }

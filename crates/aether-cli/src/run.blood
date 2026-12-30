@@ -273,7 +273,13 @@ priv fn plan_run(paths: aether_rpc.AppPaths, pool: aether_auth.AccountPool, args
     let escalate: Option<aether_agent.ModelRoute> = parse_route(args.route_escalate)?
     let critic: Option<aether_agent.CriticRoute> = parse_critic(args.critic)?
     let prompt: str = resolve_stdin_prompt(args.prompt)?
-    let attachments: aether_agent.MediaAttachments = try { aether_agent.load_media_attachments(args.attach, args.provider)? } catch {
+    let model: str = "gpt-6.1-terra"
+    if args.model is .Some(chosen) {
+        model = chosen.clone()
+    } else if pool.spec(args.provider) is .Some(spec) {
+        model = spec.default_model.clone()
+    }
+    let attachments: aether_agent.MediaAttachments = try { aether_agent.load_media_attachments_for_model(args.attach, args.provider, model)? } catch {
         e => fail CliError { message: e.message.clone() },
     }
     if !attachments.notes.is_empty() {
@@ -283,12 +289,6 @@ priv fn plan_run(paths: aether_rpc.AppPaths, pool: aether_auth.AccountPool, args
     let sid: str = if args.session is .Some(given) { given.clone() } else { "s-${short_hex(8)?}" }
     try { aether_core.validate_session_id(sid)? } catch {
         e => fail session_failure(e),
-    }
-    let model: str = "gpt-6.1-terra"
-    if args.model is .Some(chosen) {
-        model = chosen.clone()
-    } else if pool.spec(args.provider) is .Some(spec) {
-        model = spec.default_model.clone()
     }
     RunPlan {
         ledger_path: args.ledger.clone() ?? aether_core.run_ledger_path(paths.state_dir, sid),

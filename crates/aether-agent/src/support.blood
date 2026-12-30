@@ -25,6 +25,12 @@ pub fn fixed_decimal(value: f64, places: u64) -> str {
 pub struct MediaBlock {
     pub mime_type: str
     pub bytes: Vec<u8>
+    pub source_path: str = ""
+    pub fallback_mime: str = ""
+    pub fallback_bytes: Vec<u8> = []
+    pub audio_summary: str = ""
+    pub width: u64 = 1
+    pub height: u64 = 1
 }
 
 pub fn random_hex(bytes: u64) -> str needs { std.sys.Random, std.sys.Clock } {

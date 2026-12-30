@@ -54,23 +54,30 @@ priv fn push_assistant_items(mut input: Vec<std.json.Value>, m: aether_core.Mess
     }
 }
 
-pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value needs { std.sys.Fs } {
+pub fn build_body_with_files(req: aether_wire.CompletionRequest, files: aether_wire.files.RemoteFileMap) -> std.json.Value needs { std.sys.Fs } {
     let input: Vec<std.json.Value> = []
+    let has_video_ref = false
     for m in req.messages {
         match m.role {
             .System => (),
-            .User => input.push(aether_wire.jv.object([
-                ("role", aether_wire.jv.string("user")),
-                ("content", aether_wire.parts.openai_user_content(.OpenAiResponses, m)),
-            ])),
+            .User => {
+                let (content, used_video) = aether_wire.parts.openai_user_content_with_files(.OpenAiResponses, req.model, m, files)
+                if used_video { has_video_ref = true }
+                input.push(aether_wire.jv.object([
+                    ("role", aether_wire.jv.string("user")),
+                    ("content", content),
+                ]))
+            },
             .Assistant => push_assistant_items(mut input, m, req.model),
             .Tool => {
                 for b in m.blocks {
                     if b is .ToolResult { result } {
+                        let (output, used_video) = aether_wire.parts.tool_content_with_files(.OpenAiResponses, req.model, result, files)
+                        if used_video { has_video_ref = true }
                         input.push(aether_wire.jv.object([
                             ("type", aether_wire.jv.string("function_call_output")),
                             ("call_id", aether_wire.jv.string(result.tool_call_id)),
-                            ("output", aether_wire.parts.tool_content(.OpenAiResponses, result)),
+                            ("output", output),
                         ]))
                     }
                 }
@@ -85,6 +92,12 @@ pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value needs { 
             ("name", aether_wire.jv.string(t.name)),
             ("description", aether_wire.jv.string(t.description)),
             ("parameters", t.parameters.clone()),
+        ]))
+    }
+    if has_video_ref {
+        tools.push(aether_wire.jv.object([
+            ("type", aether_wire.jv.string("video_read")),
+            ("execution", aether_wire.jv.string("server")),
         ]))
     }
 
@@ -108,6 +121,10 @@ pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value needs { 
         body = aether_wire.jv.with_member(body, "prompt_cache_key", aether_wire.jv.string(key))
     }
     body
+}
+
+pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value needs { std.sys.Fs } {
+    build_body_with_files(req, aether_wire.files.RemoteFileMap.empty())
 }
 
 priv struct PendingFn {
@@ -189,6 +206,9 @@ pub fn OpenAiResponsesStream.decode(mut s: OpenAiResponsesStream, frame: aether_
         }
     } else if kind == "response.output_item.added" {
         let item = aether_wire.jv.child(v, "item")
+        if is_type(item, "video_read_call") || is_type(item, "video_read_call_output") {
+            return events
+        }
         if is_type(item, "function_call") {
             s.turn.prove(mut events)?
             let item_id: str = aether_wire.jv.text_at(item, "id") ?? ""
@@ -210,6 +230,9 @@ pub fn OpenAiResponsesStream.decode(mut s: OpenAiResponsesStream, frame: aether_
         }
     } else if kind == "response.output_item.done" {
         let item = aether_wire.jv.child(v, "item")
+        if is_type(item, "video_read_call") || is_type(item, "video_read_call_output") {
+            return events
+        }
         if is_type(item, "function_call") {
             let item_id: str = aether_wire.jv.text_at(item, "id") ?? ""
             if s.items.remove(item_id) is .Some(entry) {

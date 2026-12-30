@@ -127,8 +127,14 @@ pub fn WireClient.open_stream(
         .None => c.timeouts.stream_idle_timeout,
     }
     let limits = WireTimeouts { stream_idle_timeout: idle, connect_timeout: c.timeouts.connect_timeout }
-    let (endpoint, body) = build_endpoint_and_body(spec, req)?
-    let encoded = body.encode()
+    let needs_remote = aether_wire.files.request_needs_remote_files(spec, req)
+    let static_endpoint: str = ""
+    let static_encoded: str = ""
+    if !needs_remote {
+        let (ep, body) = build_endpoint_and_body(spec, req)?
+        static_endpoint = ep
+        static_encoded = body.encode()
+    }
 
     let attempt: u64 = 0
     let replay: Option<aether_auth.AcquiredAuth> = .None
@@ -143,6 +149,32 @@ pub fn WireClient.open_stream(
         let has_retry = attempt < max_attempts
         let backoff = backoff_delay(attempt - 1)
         let account_id = auth.account_id.clone()
+        let endpoint: str = static_endpoint.clone()
+        let encoded: str = static_encoded.clone()
+        if needs_remote {
+            let resolved: Result<aether_wire.files.RemoteFileMap, WireError> = try {
+                Result.Ok(aether_wire.files.resolve_request_files(spec, req, auth, limits)?)
+            } catch {
+                error => Result.Err(error),
+            }
+            let files_map = match resolved {
+                .Ok(m) => m,
+                .Err(WireError.ApiStatus { status: 429, .. }) => {
+                    if acct_count > 1 {
+                        quarantine(account_id, std.time.seconds(60))?
+                        if has_retry { continue }
+                    } else if has_retry {
+                        sleep_or_cancel(std.time.seconds(2))?
+                        continue
+                    }
+                    fail WireError.RateLimited
+                },
+                .Err(error) => fail error,
+            }
+            let (ep, body) = build_endpoint_and_body_with_files(spec, req, files_map)?
+            endpoint = ep
+            encoded = body.encode()
+        }
         let request = build_request(endpoint, encoded, spec, req, auth, limits)?
         let sent: Result<http.OpenedResponse, http.ClientError> = try {
             Result.Ok(http.Client.open(request)?)
@@ -245,20 +277,28 @@ priv fn quarantine(account_id: str, wait: std.time.Duration) needs { AccountPool
     }
 }
 
-pub fn build_endpoint_and_body(spec: aether_auth.ProviderAuthSpec, req: CompletionRequest) -> (str, std.json.Value) needs { std.sys.Fs } fails { WireError } {
+pub fn build_endpoint_and_body_with_files(
+    spec: aether_auth.ProviderAuthSpec,
+    req: CompletionRequest,
+    files: aether_wire.files.RemoteFileMap,
+) -> (str, std.json.Value) needs { std.sys.Fs } fails { WireError } {
     let end = spec.base_url.len()
     while end > 0 && spec.base_url.byte(end - 1) == '/' { end -= 1 }
     let base = spec.base_url[0..end]
     let (endpoint, body) = match spec.wire {
         .OpenAiChat => ("$base/chat/completions", aether_wire.openai_chat.build_body(req)),
-        .OpenAiResponses => ("$base/responses", aether_wire.openai_responses.build_body(req)),
+        .OpenAiResponses => ("$base/responses", aether_wire.openai_responses.build_body_with_files(req, files)),
         .AnthropicMessages => ("$base/messages", aether_wire.anthropic.build_body(req)),
         .GoogleGenAi => {
             let model = percent_encode_model(req.model)
-            ("$base/models/$model:streamGenerateContent?alt=sse", aether_wire.google.build_body(req))
+            ("$base/models/$model:streamGenerateContent?alt=sse", aether_wire.google.build_body_with_files(req, files))
         },
     }
     (endpoint, apply_options(spec.wire, req, body)?)
+}
+
+pub fn build_endpoint_and_body(spec: aether_auth.ProviderAuthSpec, req: CompletionRequest) -> (str, std.json.Value) needs { std.sys.Fs } fails { WireError } {
+    build_endpoint_and_body_with_files(spec, req, aether_wire.files.RemoteFileMap.empty())?
 }
 
 priv fn apply_options(wire: aether_auth.WireKind, req: CompletionRequest, body: std.json.Value) -> std.json.Value fails { WireError } {

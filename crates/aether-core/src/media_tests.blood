@@ -115,3 +115,36 @@ test "lens legacy inline journals use the same pixel estimate as stored PNG refs
     let stored = MediaRef { hash: hash_hex(bytes), width: 280, height: 56, store: "lens" }
     assert inline.estimated_tokens() == 20 && stored.estimated_tokens() == inline.estimated_tokens()
 }
+
+test "video MediaRef loads raw bytes, fallback base64, and optional audio metadata" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("video-ref")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let store = dir.path()
+        let video_bytes = std.bytes.of_str("fake-mp4-payload")
+        let fb_bytes = std.bytes.of_str("fake-jpeg-grid")
+        let vh = hash_hex(video_bytes)
+        let fh = hash_hex(fb_bytes)
+        let m = MediaRef {
+            hash: vh.clone(),
+            store: store.clone(),
+            width: 1280,
+            height: 720,
+            mime_type: "video/mp4",
+            fallback_hash: fh.clone(),
+            fallback_mime: "image/jpeg",
+            audio_summary: "[video audio: aac 2ch 48000Hz 3.0s]",
+        }
+        assert m.is_video()
+        assert m.path().ends_with(".mp4")
+        atomic_write(m.path(), video_bytes)?
+        let .Some(fb_path) = m.fallback_path() else { fail JsonError.of("missing fallback path") }
+        assert fb_path.ends_with(".jpg")
+        atomic_write(fb_path, fb_bytes)?
+        assert m.file_size() == .Some(video_bytes.len())
+        assert m.load_bytes() == .Some(video_bytes)
+        assert m.load_fallback_base64() == .Some(("image/jpeg", std.enc.base64_str(fb_bytes, .Standard)))
+        let decoded = std.json.decode<MediaRef>(std.json.encode(m))?
+        assert decoded == m
+    }
+}

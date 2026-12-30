@@ -33,35 +33,117 @@ pub fn media_part(wire: aether_auth.WireKind, mime: str, data: str) -> std.json.
     }
 }
 
+pub fn visual_parts_with_files(
+    wire: aether_auth.WireKind,
+    model: str,
+    media: aether_core.MediaRef,
+    files: aether_wire.files.RemoteFileMap,
+) -> (Vec<std.json.Value>, bool) needs { std.sys.Fs } {
+    if !media.is_video() {
+        if media.load_base64() is .Some(data) {
+            return ([media_part(wire, media.mime_type, data)], false)
+        }
+        return ([text_part(wire, "[media unavailable] ${media.receipt}")], false)
+    }
+
+    if wire == .OpenAiResponses && aether_wire.files.supports_openai_video_read(model) {
+        if files.get(media.hash) is .Some(rf) && !rf.file_id.is_empty() {
+            let video_ref = aether_wire.jv.object([
+                ("type", aether_wire.jv.string("input_video_reference")),
+                ("execution", aether_wire.jv.string("server")),
+                ("file_id", aether_wire.jv.string(rf.file_id)),
+            ])
+            return ([video_ref], true)
+        }
+    }
+
+    if wire == .GoogleGenAi && aether_wire.files.supports_google_video_mime(media.mime_type) {
+        if files.get(media.hash) is .Some(rf) && !rf.file_uri.is_empty() {
+            let file_data = aether_wire.jv.object([("fileData", aether_wire.jv.object([
+                ("mimeType", aether_wire.jv.string(rf.mime_type)),
+                ("fileUri", aether_wire.jv.string(rf.file_uri)),
+            ]))])
+            return ([file_data], false)
+        }
+        if media.file_size() is .Some(size) && size <= aether_wire.files.GOOGLE_INLINE_VIDEO_MAX_BYTES {
+            if media.load_base64() is .Some(data) {
+                return ([media_part(wire, media.mime_type, data)], false)
+            }
+        }
+    }
+
+    let out: Vec<std.json.Value> = []
+    if media.load_fallback_base64() is .Some(fb) {
+        out.push(media_part(wire, fb.0, fb.1))
+    }
+    if !media.audio_summary.is_empty() {
+        out.push(text_part(wire, media.audio_summary))
+    }
+    if out.is_empty() {
+        out.push(text_part(wire, "[media unavailable] ${media.receipt}"))
+    }
+    (out, false)
+}
+
 pub fn visual(wire: aether_auth.WireKind, media: aether_core.MediaRef) -> std.json.Value needs { std.sys.Fs } {
-    if media.load_base64() is .Some(data) { return media_part(wire, media.mime_type, data) }
-    text_part(wire, "[media unavailable] ${media.receipt}")
+    let (parts, _) = visual_parts_with_files(wire, "", media, aether_wire.files.RemoteFileMap.empty())
+    parts[0].clone()
+}
+
+pub fn tool_content_with_files(
+    wire: aether_auth.WireKind,
+    model: str,
+    result: aether_core.ToolResult,
+    files: aether_wire.files.RemoteFileMap,
+) -> (std.json.Value, bool) needs { std.sys.Fs } {
+    if result.media.is_empty() { return (aether_wire.jv.string(result.output), false) }
+    let parts: Vec<std.json.Value> = []
+    let has_video_ref = false
+    if !result.output.is_empty() { parts.push(text_part(wire, result.output)) }
+    for media in result.media {
+        let (vparts, used_video) = visual_parts_with_files(wire, model, media, files)
+        if used_video { has_video_ref = true }
+        for p in vparts { parts.push(p.clone()) }
+    }
+    (aether_wire.jv.list(parts), has_video_ref)
 }
 
 pub fn tool_content(wire: aether_auth.WireKind, result: aether_core.ToolResult) -> std.json.Value needs { std.sys.Fs } {
-    if result.media.is_empty() { return aether_wire.jv.string(result.output) }
-    let parts: Vec<std.json.Value> = []
-    if !result.output.is_empty() { parts.push(text_part(wire, result.output)) }
-    for media in result.media { parts.push(visual(wire, media)) }
-    aether_wire.jv.list(parts)
+    let (val, _) = tool_content_with_files(wire, "", result, aether_wire.files.RemoteFileMap.empty())
+    val
 }
 
-pub fn openai_user_content(wire: aether_auth.WireKind, m: aether_core.Message) -> std.json.Value needs { std.sys.Fs } {
+pub fn openai_user_content_with_files(
+    wire: aether_auth.WireKind,
+    model: str,
+    m: aether_core.Message,
+    files: aether_wire.files.RemoteFileMap,
+) -> (std.json.Value, bool) needs { std.sys.Fs } {
     let has_media = false
     for b in m.blocks {
         if b is .Media { .. } || b is .Visual { .. } { has_media = true }
     }
-    if !has_media { return aether_wire.jv.string(m.text_content()) }
+    if !has_media { return (aether_wire.jv.string(m.text_content()), false) }
     let parts: Vec<std.json.Value> = []
+    let has_video_ref = false
     for b in m.blocks {
         match b {
             .Text { text } => {
                 if !text.is_empty() { parts.push(text_part(wire, text)) }
             },
             .Media { mime_type, data_base64 } => parts.push(media_part(wire, mime_type, data_base64)),
-            .Visual { media } => parts.push(visual(wire, media)),
+            .Visual { media } => {
+                let (vparts, used_video) = visual_parts_with_files(wire, model, media, files)
+                if used_video { has_video_ref = true }
+                for p in vparts { parts.push(p.clone()) }
+            },
             .ToolUse { .. } | .ToolResult { .. } | .Reasoning { .. } => (),
         }
     }
-    aether_wire.jv.list(parts)
+    (aether_wire.jv.list(parts), has_video_ref)
+}
+
+pub fn openai_user_content(wire: aether_auth.WireKind, m: aether_core.Message) -> std.json.Value needs { std.sys.Fs } {
+    let (val, _) = openai_user_content_with_files(wire, "", m, aether_wire.files.RemoteFileMap.empty())
+    val
 }

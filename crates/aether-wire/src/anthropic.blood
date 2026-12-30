@@ -20,24 +20,27 @@ priv struct Turn {
     content: Vec<std.json.Value>,
 }
 
-priv fn block_value(b: aether_core.ContentBlock) -> Option<std.json.Value> needs { std.sys.Fs } {
+priv fn push_block_values(mut content: Vec<std.json.Value>, b: aether_core.ContentBlock, model: str) needs { std.sys.Fs } {
     match b {
-        .Text { text } => .Some(aether_wire.parts.text_part(.AnthropicMessages, text)),
-        .ToolUse { call } => .Some(aether_wire.jv.object([
+        .Text { text } => content.push(aether_wire.parts.text_part(.AnthropicMessages, text)),
+        .ToolUse { call } => content.push(aether_wire.jv.object([
             ("type", aether_wire.jv.string("tool_use")),
             ("id", aether_wire.jv.string(call.id)),
             ("name", aether_wire.jv.string(call.name)),
             ("input", call.arguments.clone()),
         ])),
-        .ToolResult { result } => .Some(aether_wire.jv.object([
+        .ToolResult { result } => content.push(aether_wire.jv.object([
             ("type", aether_wire.jv.string("tool_result")),
             ("tool_use_id", aether_wire.jv.string(result.tool_call_id)),
             ("content", aether_wire.parts.tool_content(.AnthropicMessages, result)),
             ("is_error", aether_wire.jv.boolean(result.is_error)),
         ])),
-        .Media { mime_type, data_base64 } => .Some(aether_wire.parts.media_part(.AnthropicMessages, mime_type, data_base64)),
-        .Visual { media } => .Some(aether_wire.parts.visual(.AnthropicMessages, media)),
-        .Reasoning { .. } => .None,
+        .Media { mime_type, data_base64 } => content.push(aether_wire.parts.media_part(.AnthropicMessages, mime_type, data_base64)),
+        .Visual { media } => {
+            let (vparts, _) = aether_wire.parts.visual_parts_with_files(.AnthropicMessages, model, media, aether_wire.files.RemoteFileMap.empty())
+            for vp in vparts { content.push(vp.clone()) }
+        },
+        .Reasoning { .. } => (),
     }
 }
 
@@ -61,7 +64,7 @@ pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value needs { 
         }
         let content: Vec<std.json.Value> = []
         for b in m.blocks {
-            if block_value(b) is .Some(v) { content.push(v) }
+            push_block_values(mut content, b, req.model)
         }
         if content.is_empty() { continue }
         if is_index(prefix_index, idx) || is_index(req.cache_breakpoint_index, idx) {

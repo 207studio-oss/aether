@@ -14,29 +14,88 @@ pub struct MediaRef {
     pub epoch: str = "",
     pub pinned: bool = false,
     pub receipt: str = "",
+    pub fallback_hash: str = "",
+    pub fallback_mime: str = "",
+    pub audio_summary: str = "",
 }
 
 pub fn lens_store(ledger_path: str) -> str {
     "$ledger_path.lens"
 }
 
+pub fn media_extension(mime: str) -> str {
+    if mime == "image/png" { "png" }
+    else if mime == "image/jpeg" { "jpg" }
+    else if mime == "image/webp" { "webp" }
+    else if mime == "image/gif" { "gif" }
+    else if mime == "video/mp4" { "mp4" }
+    else if mime == "video/webm" { "webm" }
+    else if mime == "video/quicktime" { "mov" }
+    else if mime == "video/x-matroska" { "mkv" }
+    else { "bin" }
+}
+
+pub fn MediaRef.is_video(m: MediaRef) -> bool {
+    m.mime_type.starts_with("video/")
+}
+
 pub fn MediaRef.path(m: MediaRef) -> str {
-    let suffix = if m.mime_type == "image/png" { "png" } else { "bin" }
+    let suffix = media_extension(m.mime_type)
     std.path.join_in(std.path.host_flavor(), m.store, "${m.hash}.$suffix")
+}
+
+pub fn MediaRef.legacy_bin_path(m: MediaRef) -> str {
+    std.path.join_in(std.path.host_flavor(), m.store, "${m.hash}.bin")
+}
+
+pub fn MediaRef.resolved_path(m: MediaRef) -> str needs { std.sys.Fs } {
+    let primary = m.path()
+    let exists = try { std.sys.Fs.exists(primary)? } catch { std.sys.IoError { .. } => false }
+    if exists || m.mime_type == "image/png" { return primary }
+    let legacy = m.legacy_bin_path()
+    let legacy_exists = try { std.sys.Fs.exists(legacy)? } catch { std.sys.IoError { .. } => false }
+    if legacy_exists { legacy } else { primary }
 }
 
 pub fn MediaRef.valid(m: MediaRef) -> bool {
     m.hash.len() == 64 && is_hex_prefix(m.hash) && m.width > 0 && m.height > 0 && m.width <= 64_000_000 / m.height
 }
 
-pub fn MediaRef.load_base64(m: MediaRef) -> Option<str> needs { std.sys.Fs } {
+pub fn MediaRef.file_size(m: MediaRef) -> Option<u64> needs { std.sys.Fs } {
     if !m.valid() { return .None }
-    let bytes = try { std.sys.Fs.read(m.path())? } catch { std.sys.IoError { .. } => return .None }
+    let meta = try { std.sys.Fs.stat(m.resolved_path())? } catch { std.sys.IoError { .. } => return .None }
+    .Some(meta.len)
+}
+
+pub fn MediaRef.load_bytes(m: MediaRef) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if !m.valid() { return .None }
+    let bytes = try { std.sys.Fs.read(m.resolved_path())? } catch { std.sys.IoError { .. } => return .None }
     if hash_hex(bytes.view_of()) != m.hash { return .None }
+    .Some(move bytes)
+}
+
+pub fn MediaRef.load_base64(m: MediaRef) -> Option<str> needs { std.sys.Fs } {
+    let .Some(bytes) = m.load_bytes() else { return .None }
     .Some(std.enc.base64_str(bytes.view_of(), .Standard))
 }
 
+pub fn MediaRef.fallback_path(m: MediaRef) -> Option<str> {
+    if m.fallback_hash.len() != 64 || !is_hex_prefix(m.fallback_hash) { return .None }
+    let mime = if m.fallback_mime.is_empty() { "image/jpeg" } else { m.fallback_mime }
+    let suffix = media_extension(mime)
+    .Some(std.path.join_in(std.path.host_flavor(), m.store, "${m.fallback_hash}.$suffix"))
+}
+
+pub fn MediaRef.load_fallback_base64(m: MediaRef) -> Option<(str, str)> needs { std.sys.Fs } {
+    let .Some(path) = m.fallback_path() else { return .None }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    if hash_hex(bytes.view_of()) != m.fallback_hash { return .None }
+    let mime: str = if m.fallback_mime.is_empty() { "image/jpeg" } else { m.fallback_mime.clone() }
+    .Some((mime, std.enc.base64_str(bytes.view_of(), .Standard)))
+}
+
 pub fn MediaRef.estimated_tokens(m: MediaRef) -> u64 {
+    if m.is_video() { return std.num.max(1024u64, image_tokens(m.width, m.height)) }
     image_tokens(m.width, m.height)
 }
 
@@ -66,6 +125,13 @@ pub fn visual_digest(media: Vec<MediaRef>) -> str {
     std.enc.hex_32(hasher.finish())
 }
 
+priv fn media_opt_str_field(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(val) => val.as_str() ?? "",
+        .None => "",
+    }
+}
+
 fn media_from_value(v: std.json.Value) -> MediaRef fails { JsonError } {
     let media = MediaRef {
         hash: str_field(v, "hash")?, store: str_field(v, "store")?,
@@ -74,6 +140,9 @@ fn media_from_value(v: std.json.Value) -> MediaRef fails { JsonError } {
         reference: str_field(v, "reference")?, slot: str_field(v, "slot")?,
         version: u64_field(v, "version")?, epoch: str_field(v, "epoch")?,
         pinned: bool_field(v, "pinned")?, receipt: str_field(v, "receipt")?,
+        fallback_hash: media_opt_str_field(v, "fallback_hash"),
+        fallback_mime: media_opt_str_field(v, "fallback_mime"),
+        audio_summary: media_opt_str_field(v, "audio_summary"),
     }
     if !media.valid() { fail JsonError.of("invalid visual hash or dimensions") }
     media

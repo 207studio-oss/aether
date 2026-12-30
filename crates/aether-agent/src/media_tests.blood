@@ -22,3 +22,52 @@ test "small images preserve raw bytes with extension mime and unknown extensions
         assert message == "unsupported attachment extension: $other"
     }
 }
+
+test "video mime mapping fixes mkv and preserves native video with fallback and lens view" {
+    provide { std.sys.Host } {
+        assert video_mime_for_ext("mp4") == "video/mp4"
+        assert video_mime_for_ext("webm") == "video/webm"
+        assert video_mime_for_ext("mov") == "video/quicktime"
+        assert video_mime_for_ext("mkv") == "video/x-matroska"
+
+        let dir = std.r#test.TempDir.with_prefix("media-video")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        let mp4 = std.path.join(root, "clip.mp4")
+        let gen = try {
+            let cmd = std.sys.command("ffmpeg")
+            for a in ["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=160x90:d=1", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", mp4.clone()] {
+                cmd.args.push(a.clone())
+            }
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            std.sys.IoError { .. } => return,
+        }
+        let ok = if gen.status is .Code { code } { code == 0 } else { false }
+        if !ok { return }
+
+        let loaded = load_media_attachments_for_model([mp4.clone()], "openai", "gpt-6.3-astra")?
+        assert loaded.blocks.len() == 1
+        assert loaded.blocks[0].mime_type == "video/mp4"
+        assert loaded.blocks[0].bytes.is_empty()
+        assert loaded.blocks[0].source_path == mp4
+        assert !loaded.blocks[0].fallback_bytes.is_empty()
+        assert loaded.blocks[0].audio_summary.contains("aac")
+
+        let store = std.path.join(root, "lens")
+        let pinned = pin_attachment(store, loaded.blocks[0])?
+        assert pinned.is_video()
+        assert std.sys.Fs.exists(pinned.path())?
+        assert pinned.fallback_path().is_some()
+        if pinned.fallback_path() is .Some(fb) { assert std.sys.Fs.exists(fb)? }
+        assert pinned.audio_summary.contains("aac")
+
+        let target = LensTarget { store: store.clone(), sidecar: .None, epoch: "test" }
+        let receipt = emit_lens(target, ["view", mp4.clone(), "--slot", "demo"])?
+        assert receipt.contains("video/mp4")
+        let logged = aether_core.read_media_refs(aether_core.media_log(store), store, 10)
+        assert logged.len() == 1
+        assert logged[0].is_video()
+        assert !logged[0].fallback_hash.is_empty()
+    }
+}

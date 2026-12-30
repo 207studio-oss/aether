@@ -1,32 +1,46 @@
 namespace aether_wire.google
 
-priv fn part_value(b: aether_core.ContentBlock) -> Option<std.json.Value> needs { std.sys.Fs } {
+priv fn push_block_parts(
+    mut parts: Vec<std.json.Value>,
+    b: aether_core.ContentBlock,
+    model: str,
+    files: aether_wire.files.RemoteFileMap,
+) needs { std.sys.Fs } {
     match b {
-        .Text { text } => .Some(aether_wire.parts.text_part(.GoogleGenAi, text)),
+        .Text { text } => parts.push(aether_wire.parts.text_part(.GoogleGenAi, text)),
         .ToolUse { call } => {
             let part = aether_wire.jv.object([("functionCall", aether_wire.jv.object([
                 ("name", aether_wire.jv.string(call.name)),
                 ("args", call.arguments.clone()),
             ]))])
             match call.signature {
-                .Some(signature) => .Some(aether_wire.jv.with_member(part, "thoughtSignature", aether_wire.jv.string(signature))),
-                .None => .Some(part),
+                .Some(signature) => parts.push(aether_wire.jv.with_member(part, "thoughtSignature", aether_wire.jv.string(signature))),
+                .None => parts.push(part),
             }
         },
-        .ToolResult { result } => .Some(aether_wire.jv.object([("functionResponse", aether_wire.jv.object([
-            ("name", aether_wire.jv.string(result.name)),
-            ("response", aether_wire.jv.object([
-                ("output", aether_wire.jv.string(result.output)),
-                ("is_error", aether_wire.jv.boolean(result.is_error)),
-            ])),
-        ]))])),
-        .Media { mime_type, data_base64 } => .Some(aether_wire.parts.media_part(.GoogleGenAi, mime_type, data_base64)),
-        .Visual { media } => .Some(aether_wire.parts.visual(.GoogleGenAi, media)),
-        .Reasoning { .. } => .None,
+        .ToolResult { result } => {
+            parts.push(aether_wire.jv.object([("functionResponse", aether_wire.jv.object([
+                ("name", aether_wire.jv.string(result.name)),
+                ("response", aether_wire.jv.object([
+                    ("output", aether_wire.jv.string(result.output)),
+                    ("is_error", aether_wire.jv.boolean(result.is_error)),
+                ])),
+            ]))]))
+            for media in result.media {
+                let (vparts, _) = aether_wire.parts.visual_parts_with_files(.GoogleGenAi, model, media, files)
+                for vp in vparts { parts.push(vp.clone()) }
+            }
+        },
+        .Media { mime_type, data_base64 } => parts.push(aether_wire.parts.media_part(.GoogleGenAi, mime_type, data_base64)),
+        .Visual { media } => {
+            let (vparts, _) = aether_wire.parts.visual_parts_with_files(.GoogleGenAi, model, media, files)
+            for vp in vparts { parts.push(vp.clone()) }
+        },
+        .Reasoning { .. } => (),
     }
 }
 
-pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value needs { std.sys.Fs } {
+pub fn build_body_with_files(req: aether_wire.CompletionRequest, files: aether_wire.files.RemoteFileMap) -> std.json.Value needs { std.sys.Fs } {
     let contents: Vec<std.json.Value> = []
     for m in req.messages {
         let role: str = match m.role {
@@ -36,10 +50,7 @@ pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value needs { 
         }
         let parts: Vec<std.json.Value> = []
         for b in m.blocks {
-            if part_value(b) is .Some(part) { parts.push(part) }
-            if b is .ToolResult { result } {
-                for media in result.media { parts.push(aether_wire.parts.visual(.GoogleGenAi, media)) }
-            }
+            push_block_parts(mut parts, b, req.model, files)
         }
         if !parts.is_empty() {
             contents.push(aether_wire.jv.object([("role", aether_wire.jv.string(role)), ("parts", aether_wire.jv.list(parts))]))
@@ -70,6 +81,10 @@ pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value needs { 
         ]))
     }
     body
+}
+
+pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value needs { std.sys.Fs } {
+    build_body_with_files(req, aether_wire.files.RemoteFileMap.empty())
 }
 
 priv fn stop_reason(native: str, saw_call: bool) -> aether_wire.StopReason {

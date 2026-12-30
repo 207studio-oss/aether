@@ -1,0 +1,233 @@
+namespace aether_wire
+
+priv fn make_test_video_ref(store: str, mime: str, payload: [u8], fb_payload: [u8], audio: str) -> aether_core.MediaRef needs { std.sys.Fs } fails { std.sys.IoError } {
+    let vh = std.enc.hex_32(std.hash.blake3(payload))
+    let fh = std.enc.hex_32(std.hash.blake3(fb_payload))
+    let m = aether_core.MediaRef {
+        hash: vh,
+        store: store.clone(),
+        width: 1280,
+        height: 720,
+        mime_type: mime.clone(),
+        pinned: true,
+        slot: "attach",
+        receipt: "vis:video",
+        fallback_hash: fh,
+        fallback_mime: "image/jpeg",
+        audio_summary: audio.clone(),
+    }
+    aether_core.atomic_write(m.path(), payload)?
+    if m.fallback_path() is .Some(fb_path) {
+        aether_core.atomic_write(fb_path, fb_payload)?
+    }
+    m
+}
+
+priv fn video_req(model: str, media: aether_core.MediaRef) -> CompletionRequest {
+    CompletionRequest {
+        model: model.clone(),
+        system_prompt: "Watch and listen to the video.",
+        messages: [aether_core.Message {
+            role: .User,
+            blocks: [.Text { text: "What happens in this clip?" }, .Visual { media: media.clone() }],
+        }],
+    }
+}
+
+test "openai gpt-6.3-astra emits input_video_reference and video_read tool; non-astra falls back" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("wire-video-astra")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let media = make_test_video_ref(dir.path(), "video/mp4", std.bytes.of_str("mp4-bytes"), std.bytes.of_str("jpg-grid"), "[video audio: aac 2ch 48000Hz 2.0s | active: 0.0s-2.0s]")?
+
+        let files = aether_wire.files.RemoteFileMap.empty()
+        files.insert(media.hash.clone(), aether_wire.files.RemoteFileRef {
+            provider: "openai",
+            account_id: "acct-1",
+            hash: media.hash.clone(),
+            file_id: "file-astra-123",
+            mime_type: "video/mp4",
+        })
+        let astra_body = aether_wire.openai_responses.build_body_with_files(video_req("gpt-6.3-astra", media.clone()), files)
+        let astra_json = astra_body.encode()
+        assert astra_json.contains("\"type\":\"input_video_reference\"")
+        assert astra_json.contains("\"execution\":\"server\"")
+        assert astra_json.contains("\"file_id\":\"file-astra-123\"")
+        assert astra_json.contains("\"type\":\"video_read\"")
+
+        let terra_body = aether_wire.openai_responses.build_body_with_files(video_req("gpt-6.1-terra", media), aether_wire.files.RemoteFileMap.empty())
+        let terra_json = terra_body.encode()
+        assert !terra_json.contains("input_video_reference")
+        assert !terra_json.contains("\"type\":\"video_read\"")
+        assert terra_json.contains("\"type\":\"input_image\"")
+        assert terra_json.contains("data:image/jpeg;base64,")
+        assert terra_json.contains("[video audio: aac 2ch 48000Hz 2.0s | active: 0.0s-2.0s]")
+    }
+}
+
+test "openai responses stream ignores server-side video_read_call and video_read_call_output items" {
+    let stream = aether_wire.openai_responses.OpenAiResponsesStream.new()
+    let frames: Vec<SseFrame> = [
+        SseFrame { event: .Some("response.output_item.added"), data: "{\"type\":\"response.output_item.added\",\"item\":{\"id\":\"vr_1\",\"type\":\"video_read_call\",\"status\":\"in_progress\"}}" },
+        SseFrame { event: .Some("response.output_item.done"), data: "{\"type\":\"response.output_item.done\",\"item\":{\"id\":\"vr_1\",\"type\":\"video_read_call\",\"status\":\"completed\"}}" },
+        SseFrame { event: .Some("response.output_item.added"), data: "{\"type\":\"response.output_item.added\",\"item\":{\"id\":\"vro_1\",\"type\":\"video_read_call_output\"}}" },
+        SseFrame { event: .Some("response.output_item.done"), data: "{\"type\":\"response.output_item.done\",\"item\":{\"id\":\"vro_1\",\"type\":\"video_read_call_output\"}}" },
+        SseFrame { event: .Some("response.output_text.delta"), data: "{\"type\":\"response.output_text.delta\",\"delta\":\"Heard a beep and saw a red box.\"}" },
+        SseFrame { event: .Some("response.completed"), data: "{\"type\":\"response.completed\",\"response\":{\"output\":[],\"usage\":{\"input_tokens\":100,\"output_tokens\":12}}}" },
+    ]
+    let out_text: str = ""
+    let tool_calls: u64 = 0
+    let done_reason: Option<StopReason> = .None
+    for f in frames {
+        for ev in stream.decode(f)? {
+            match ev {
+                .TextDelta { text } => out_text.push(text),
+                .ToolCall { .. } => tool_calls += 1,
+                .Done { reason } => done_reason = .Some(reason),
+                .Reasoning { .. } | .Usage { .. } => (),
+            }
+        }
+    }
+    assert stream.is_complete()
+    assert tool_calls == 0
+    assert out_text == "Heard a beep and saw a red box."
+    assert done_reason == .Some(.EndTurn)
+}
+
+test "claude cross-model routing and google gemini inline vs fileData vs mkv fallback" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("wire-video-cross")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mp4 = make_test_video_ref(dir.path(), "video/mp4", std.bytes.of_str("small-mp4"), std.bytes.of_str("jpg-grid"), "[video audio: opus 1ch 48000Hz 1.5s | active: 0.0s-1.5s]")?
+        let mkv = make_test_video_ref(dir.path(), "video/x-matroska", std.bytes.of_str("mkv-data"), std.bytes.of_str("mkv-grid"), "[video audio: aac 2ch 44100Hz 4.0s | active: 0.5s-3.5s]")?
+
+        let claude_json = aether_wire.anthropic.build_body(video_req("claude-sonnet-4-6", mp4.clone())).encode()
+        assert claude_json.contains("\"media_type\":\"image/jpeg\"")
+        assert claude_json.contains("[video audio: opus 1ch 48000Hz 1.5s | active: 0.0s-1.5s]")
+
+        let gemini_inline = aether_wire.google.build_body(video_req("gemini-2.5-pro", mp4.clone())).encode()
+        assert gemini_inline.contains("\"inlineData\"")
+        assert gemini_inline.contains("\"mimeType\":\"video/mp4\"")
+
+        let gfiles = aether_wire.files.RemoteFileMap.empty()
+        gfiles.insert(mp4.hash.clone(), aether_wire.files.RemoteFileRef {
+            provider: "google",
+            account_id: "g-1",
+            hash: mp4.hash.clone(),
+            file_uri: "https://generativelanguage.googleapis.com/v1beta/files/abc123",
+            resource_name: "files/abc123",
+            mime_type: "video/mp4",
+        })
+        let gemini_file_data = aether_wire.google.build_body_with_files(video_req("gemini-2.5-pro", mp4), gfiles).encode()
+        assert gemini_file_data.contains("\"fileData\"")
+        assert gemini_file_data.contains("\"fileUri\":\"https://generativelanguage.googleapis.com/v1beta/files/abc123\"")
+
+        let gemini_mkv = aether_wire.google.build_body(video_req("gemini-2.5-pro", mkv)).encode()
+        assert !gemini_mkv.contains("video/x-matroska")
+        assert gemini_mkv.contains("\"mimeType\":\"image/jpeg\"")
+        assert gemini_mkv.contains("[video audio: aac 2ch 44100Hz 4.0s | active: 0.5s-3.5s]")
+    }
+}
+
+test "openai multi-account 429 failover re-uploads video under the new account_id" {
+    provide { std.sys.Host } {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup } {
+        let dir = std.test.TempDir.with_prefix("wire-video-failover")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let media = make_test_video_ref(dir.path(), "video/mp4", std.bytes.of_str("video-bytes-for-failover"), std.bytes.of_str("grid"), "[video audio: aac 2ch 48000Hz 1.0s]")?
+
+        let listener = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = test_base(listener)?
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let ok_sse = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"seen\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n"
+        let replies: Vec<TestReply> = [
+            test_http("200 OK", "Content-Type: application/json\r\n", "{\"id\":\"file-acct-1\"}"),
+            test_http("429 Too Many Requests", "Retry-After: 30\r\n", "{\"error\":{\"message\":\"rate limited\"}}"),
+            test_http("200 OK", "Content-Type: application/json\r\n", "{\"id\":\"file-acct-2\"}"),
+            test_sse(ok_sse),
+        ]
+        let pool: std.sync.Mutex<TestPool> = std.sync.Mutex.new(test_pool(["acct-1", "acct-2"]))
+        scope {
+            let srv = fork { test_serve(listener, replies, stop) }
+            let run = provide { TestAccounts(.OpenAiResponses, base, move pool), http.Client.Reactor(test_local_config()) } {
+                test_collect(WireClient.new(), video_req("gpt-6.3-astra", media))
+            }
+            stop.store(true, std.sync.Ordering.SeqCst)
+            let seen = std.tasks.Task.join_ok(move srv)
+            assert run.error.is_none()
+            assert test_joined_text(run.events) == "seen"
+            assert seen.len() == 4
+            assert seen[0].request.contains("POST /v1/files ")
+            assert seen[0].request.contains("Bearer tok-acct-1")
+            assert seen[1].request.contains("POST /v1/responses ")
+            assert seen[1].request.contains("file-acct-1")
+            assert seen[2].request.contains("POST /v1/files ")
+            assert seen[2].request.contains("Bearer tok-acct-2")
+            assert seen[3].request.contains("POST /v1/responses ")
+            assert seen[3].request.contains("file-acct-2")
+            assert !seen[3].request.contains("file-acct-1")
+        }
+        }
+    }
+}
+
+test "google resumable upload polls PROCESSING until ACTIVE and deletes cleanly" {
+    provide { std.sys.Host } {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup } {
+        let dir = std.test.TempDir.with_prefix("wire-video-google")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let media = make_test_video_ref(dir.path(), "video/mp4", std.bytes.of_str("google-resumable-mp4-bytes"), std.bytes.of_str("grid"), "[video audio: aac]")?
+
+        let listener = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:$port/v1beta"
+        let upload_target = "http://127.0.0.1:$port/upload/v1beta/files?upload_id=u1"
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let replies: Vec<TestReply> = [
+            test_http("200 OK", "X-Goog-Upload-URL: $upload_target\r\n", ""),
+            test_http("200 OK", "Content-Type: application/json\r\n", "{\"file\":{\"name\":\"files/gvid1\",\"uri\":\"https://generativelanguage.googleapis.com/v1beta/files/gvid1\",\"state\":\"PROCESSING\"}}"),
+            test_http("200 OK", "Content-Type: application/json\r\n", "{\"name\":\"files/gvid1\",\"uri\":\"https://generativelanguage.googleapis.com/v1beta/files/gvid1\",\"state\":\"ACTIVE\"}"),
+            test_http("200 OK", "Content-Type: application/json\r\n", "{}"),
+        ]
+        let registry = aether_auth.ProviderAuthSpec.builtin_registry()
+        let .Some(spec) = registry.lookup("google") else { fail WireError.StreamClosed }
+        spec.wire = .GoogleGenAi
+        spec.base_url = base.clone()
+        let auth = aether_auth.AcquiredAuth {
+            account_id: "g-acct",
+            provider: "google",
+            method: .ApiKey,
+            billing_class: .Metered,
+            header_name: "x-goog-api-key",
+            header_value: aether_auth.SecretText.new("g-key"),
+            token: aether_auth.SecretText.new("g-key"),
+        }
+        scope {
+            let srv = fork { test_serve(listener, replies, stop) }
+            let uploaded: Result<aether_wire.files.RemoteFileRef, WireError> = provide { http.Client.Reactor(test_local_config()) } {
+                let req = video_req("gemini-2.5-pro", media.clone())
+                assert !aether_wire.files.request_needs_remote_files(spec, req)
+                try {
+                    let rf = aether_wire.files.upload_google_file(spec, auth, media.clone(), WireTimeouts.default(), 1000)?
+                    assert aether_wire.files.delete_remote_file(spec, auth, dir.path(), rf.clone(), WireTimeouts.default())
+                    Result.Ok(rf)
+                } catch {
+                    err => Result.Err(err),
+                }
+            }
+            stop.store(true, std.sync.Ordering.SeqCst)
+            let seen = std.tasks.Task.join_ok(move srv)
+            let rf = uploaded?
+            assert rf.file_uri == "https://generativelanguage.googleapis.com/v1beta/files/gvid1"
+            assert rf.resource_name == "files/gvid1"
+            assert seen.len() == 4
+            assert seen[0].request.contains("POST /upload/v1beta/files ")
+            assert seen[1].request.contains("POST /upload/v1beta/files?upload_id=u1 ")
+            assert seen[2].request.contains("GET /v1beta/files/gvid1 ")
+            assert seen[3].request.contains("DELETE /v1beta/files/gvid1 ")
+        }
+        }
+    }
+}

@@ -48,7 +48,10 @@ pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value needs { 
                             ("tool_call_id", aether_wire.jv.string(result.tool_call_id)),
                             ("content", aether_wire.jv.string(result.output)),
                         ]))
-                        for media in result.media { images.push(aether_wire.parts.visual(.OpenAiChat, media)) }
+                        for media in result.media {
+                            let (vparts, _) = aether_wire.parts.visual_parts_with_files(.OpenAiChat, req.model, media, aether_wire.files.RemoteFileMap.empty())
+                            for vp in vparts { images.push(vp.clone()) }
+                        }
                     }
                 }
                 if !images.is_empty() && (idx + 1 == req.messages.len() || req.messages[idx + 1].role != .Tool) {
