@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Aether">
+  <title>Aether</title>
+  <defs>
+    <radialGradient id="aether-depth" cx="256" cy="232" r="330" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2A2724"/>
+      <stop offset="0.55" stop-color="#1B1A18"/>
+      <stop offset="1" stop-color="#141413"/>
+    </radialGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#aether-depth)"/>
+  <path fill="#FAF9F5" d="M256 84L428 381A332 332 0 0 0 347.7 345.9L256 187.6L164.3 345.9A332 332 0 0 0 84 381Z"/>
+  <path fill="#D97757" d="M110 387A314 314 0 0 1 402 387A893.6 893.6 0 0 0 110 387Z"/>
+  <path fill="#D97757" d="M256 217C263.6 262.6 266.8 266.8 301 277C266.8 287.2 263.6 291.4 256 337C248.3 291.4 245.2 287.2 211 277C245.2 266.8 248.3 262.6 256 217Z"/>
+</svg>

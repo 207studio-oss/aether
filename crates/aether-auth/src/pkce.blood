@@ -390,6 +390,14 @@ priv fn callback_params(query: str) -> Map<str, str> fails { std.Malformed } {
     params
 }
 
+priv const CALLBACK_ICON: str = "<svg class=\"icon\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 512 512\" width=\"72\" height=\"72\" role=\"img\" aria-label=\"Aether\"><rect width=\"512\" height=\"512\" rx=\"112\" fill=\"#141413\"/><path fill=\"#FAF9F5\" d=\"M256 84L428 381A332 332 0 0 0 347.7 345.9L256 187.6L164.3 345.9A332 332 0 0 0 84 381Z\"/><path fill=\"#D97757\" d=\"M110 387A314 314 0 0 1 402 387A893.6 893.6 0 0 0 110 387Z\"/><path fill=\"#D97757\" d=\"M256 217C263.6 262.6 266.8 266.8 301 277C266.8 287.2 263.6 291.4 256 337C248.3 291.4 245.2 287.2 211 277C245.2 266.8 248.3 262.6 256 217Z\"/></svg>"
+priv const CALLBACK_FAVICON: str = "%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='112' fill='%23141413'/%3E%3Cpath fill='%23FAF9F5' d='M256 62L446 402A400 400 0 0 0 342.5 363.4L256 208.7L169.5 363.4A400 400 0 0 0 66 402Z'/%3E%3Cpath fill='%23D97757' d='M256 246C271.6 308.3 270.4 306.7 316 328C270.4 349.3 271.6 347.7 256 410C240.4 347.7 241.6 349.3 196 328C241.6 306.7 240.4 308.3 256 246Z'/%3E%3C/svg%3E"
+priv const CALLBACK_STYLE: str = ":root{color-scheme:light dark;--page:#F3F1EA;--card:#FAF9F5;--ink:#191918;--soft:#5E5B53;--line:#DDD8CB}@media(prefers-color-scheme:dark){:root{--page:#141413;--card:#1E1D1B;--ink:#FAF9F5;--soft:#B0ABA0;--line:#35322D}}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:var(--page);color:var(--ink);font:16px/1.55 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif}main{width:100%;max-width:440px;padding:40px;background:var(--card);border:1px solid var(--line);border-radius:20px}.icon{display:block;margin-bottom:28px;border-radius:16px;box-shadow:0 0 0 1px var(--line)}h3{margin:0;font:500 25px/1.3 ui-serif,New York,Georgia,serif;letter-spacing:-.01em;text-wrap:balance;overflow-wrap:anywhere}p{margin:12px 0 0;color:var(--soft);overflow-wrap:anywhere}p:empty{display:none}"
+
+priv fn callback_page(title: str, content: str) -> str {
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>$title</title><link rel=\"icon\" type=\"image/svg+xml\" href=\"data:image/svg+xml,$CALLBACK_FAVICON\"><style>$CALLBACK_STYLE</style></head><body><main>$CALLBACK_ICON$content</main></body></html>"
+}
+
 priv fn handle_callback(stream: std.os.Fd, expected_path: str, expected_state: Option<str>, deadline: u64) -> Option<CallbackResult> needs { std.sys.Net, std.sys.Clock } fails { AuthError } {
     let .Some(request) = read_request_head(stream, deadline)? else { return .None }
     let lines = request.lines()
@@ -441,7 +449,7 @@ priv fn handle_callback(stream: std.os.Fd, expected_path: str, expected_state: O
     }
     if params.lookup("error") is .Some(error) {
         let description: str = params.lookup("error_description") ?? ""
-        let body = "<html><body><h3>Aether auth error: ${html_escape(error)}</h3><p>${html_escape(description)}</p></body></html>"
+        let body = callback_page("Aether authorization failed", "<h3>Aether auth error: ${html_escape(error)}</h3><p>${html_escape(description)}</p><p>Return to your terminal to try again.</p>")
         respond(stream, "400 Bad Request", "text/html", body)
         let message = if description.is_empty() { error.clone() } else { "$error: $description" }
         fail .OAuth { message }
@@ -450,7 +458,8 @@ priv fn handle_callback(stream: std.os.Fd, expected_path: str, expected_state: O
         respond_text(stream, "400 Bad Request", "Missing code")
         return .None
     }
-    respond(stream, "200 OK", "text/html", "<html><body><h3>Authorization received by Aether. Check your terminal for completion.</h3></body></html>")
+    let body = callback_page("Aether authorization received", "<h3>Authorization received by Aether. Check your terminal for completion.</h3><p>You can close this tab.</p>")
+    respond(stream, "200 OK", "text/html", body)
     .Some(CallbackResult { code: SecretText.new(code), issued_client_id: params.lookup("client_id") })
 }
 

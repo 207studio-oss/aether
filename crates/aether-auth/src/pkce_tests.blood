@@ -37,6 +37,36 @@ test "callback_error_is_reported_and_html_escaped" {
     }
 }
 
+test "callback_pages_embed_the_icon_and_favicon_and_escape_errors" {
+    provide { std.sys.Host } {
+        let accepting = LoopbackServer.bind("/callback")?
+        let accepting_uri = accepting.redirect_uri.clone()
+        let granted = send_get_ok(accepting_uri, "/callback?code=c&state=s")
+        let accepted = try LoopbackServer.wait_for_code_with_timeout(move accepting, .StandardPkce, test_pkce("v", "s"), std.time.seconds(3))
+        let success = read_reply(move granted)
+        assert accepted is .Ok(callback) && callback.code.expose() == "c"
+        assert success.starts_with("HTTP/1.1 200 OK")
+        assert success.contains("<svg")
+        assert success.contains("rel=\"icon\"")
+        assert success.contains("Authorization received by Aether. Check your terminal for completion.")
+        assert success.ends_with("</html>")
+
+        let refusing = LoopbackServer.bind("/callback")?
+        let refusing_uri = refusing.redirect_uri.clone()
+        let denied = send_get_ok(refusing_uri, "/callback?state=s&error=%3Ci%3E&error_description=%3Cscript%3E%22x%22%26%27y%27%3C%2Fscript%3E")
+        let refused = try LoopbackServer.wait_for_code_with_timeout(move refusing, .StandardPkce, test_pkce("v", "s"), std.time.seconds(3))
+        let failure = read_reply(move denied)
+        assert refused == .Err(.OAuth { message: "<i>: <script>\"x\"&'y'</script>" })
+        assert failure.starts_with("HTTP/1.1 400 Bad Request")
+        assert failure.contains("<svg")
+        assert failure.contains("rel=\"icon\"")
+        assert failure.contains("<h3>Aether auth error: &lt;i&gt;</h3><p>&lt;script&gt;&quot;x&quot;&amp;&#39;y&#39;&lt;/script&gt;</p>")
+        assert !failure.contains("<script")
+        assert !failure.contains("<i>")
+        assert failure.ends_with("</html>")
+    }
+}
+
 test "oversized_callback_request_is_refused" {
     provide { std.sys.Host } {
         let server = LoopbackServer.bind("/callback")?
