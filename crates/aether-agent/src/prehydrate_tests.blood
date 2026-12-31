@@ -9,6 +9,7 @@ test "turn0 prehydrate detects stack, root entries, and prompt-referenced file e
         std.sys.Fs.make_dir_all(std.path.join(root, "src"))?
         let py = std.path.join(root, "src/app.py")
         std.sys.Fs.write(py, std.bytes.of_str("def add(a, b):\n    return a - b\n"))?
+        std.sys.Fs.write(std.path.join(root, "app_test.py"), std.bytes.of_str("def test_add():\n    assert add(2, 3) == 5\n"))?
 
         let ctx = build_turn0_context(root, "Fix the bug in `src/app.py:2` where add subtracts instead of adding.")
         assert ctx.contains("[workspace context]")
@@ -16,6 +17,8 @@ test "turn0 prehydrate detects stack, root entries, and prompt-referenced file e
         assert ctx.contains("pyproject.toml")
         assert ctx.contains("--- src/app.py (lines 1-2 of 2) ---")
         assert ctx.contains("2:     return a - b")
+        assert ctx.contains("--- app_test.py (lines 1-2 of 2) ---")
+        assert ctx.contains("assert add(2, 3) == 5")
     }
 }
 
