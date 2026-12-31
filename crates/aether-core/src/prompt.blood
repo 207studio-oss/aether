@@ -21,7 +21,7 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
     let tools: Vec<ToolSpec> = []
     tools.push(ToolSpec {
         name: "exec",
-        description: "Run $host shell `cmd` and/or native `patch` (`note`, `bg` on PATH).",
+        description: "Execute $host shell command or native patch (`note`, `bg` on PATH).",
         parameters,
     })
     tools
