@@ -28,3 +28,22 @@ test "turn0 prehydrate ignores empty or missing workspace without failing" {
         assert build_turn0_context("/nonexistent/path/aether-prehydrate-test", "hello") == ""
     }
 }
+
+test "turn0 symbol search extracts identifiers and locates definitions via rg" {
+    provide { std.sys.Host } {
+        let syms = extract_symbol_candidates("Fix `bad-names-rgxs` in NameChecker and run_critic_check without breaking anything.")
+        assert syms.contains("bad-names-rgxs")
+        assert syms.contains("NameChecker")
+        assert syms.contains("run_critic_check")
+        assert !syms.contains("without")
+
+        let dir = std.r#test.TempDir.with_prefix("prehydrate-rg")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        std.sys.Fs.make_dir_all(std.path.join(root, "pkg"))?
+        std.sys.Fs.write(std.path.join(root, "pkg/checker.py"), std.bytes.of_str("class NameChecker:\n    opt = 'bad-names-rgxs'\n"))?
+        let ctx = build_turn0_context(root, "Investigate `bad-names-rgxs` in NameChecker.")
+        assert ctx.contains("[symbol hits]")
+        assert ctx.contains("pkg/checker.py:1:class NameChecker:")
+    }
+}

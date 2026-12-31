@@ -279,7 +279,7 @@ priv fn fresh_identity(task_id: str, run_id: str, turn_id: str) -> aether_core.A
     }
 }
 
-priv fn begin_turn(mut a: AgentLoop, cfg: AgentConfig, user_prompt: str, media: Vec<MediaBlock>) -> TurnState needs { Session, Tools, Frontend, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { TurnError } {
+priv fn begin_turn(mut a: AgentLoop, cfg: AgentConfig, user_prompt: str, media: Vec<MediaBlock>) -> TurnState needs { Session, Tools, Frontend, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { TurnError } {
     if Frontend.is_cancelled() { fail TurnError { message: TURN_CANCELLED_ERR } }
 
     let initial_nodes = Session.node_count()
