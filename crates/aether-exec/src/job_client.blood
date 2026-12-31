@@ -593,6 +593,14 @@ pub fn format_exec_ticket(rec: AsyncJobRecord, elapsed_s: u64) -> str {
     ticket(rec, elapsed_s, " log=${rec.log_path}")
 }
 
+pub fn format_yield_ticket(rec: AsyncJobRecord, elapsed_s: u64) -> str {
+    let lines = rec.cmd.lines()
+    let first = if lines.len() > 0 { lines[0].clone() } else { "" }
+    let preview = first[0..aether_exec.char_end(first, 100)].clone()
+    let bg_cmd = if std.os.windows() { "bg" } else { "env bg" }
+    "[async job=${rec.id} state=${rec.state.as_str()} elapsed=${elapsed_s}s cmd=`$preview` log=${rec.log_path}]\nRunning in background (completion auto-notifies on next turn; keep working without polling). Await if needed: $bg_cmd wait ${rec.id} | $bg_cmd kill ${rec.id}"
+}
+
 priv fn ticket(rec: AsyncJobRecord, elapsed_s: u64, log: str) -> str {
     let lines = rec.cmd.lines()
     let first = if lines.len() > 0 { lines[0].clone() } else { "" }

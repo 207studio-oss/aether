@@ -474,6 +474,7 @@ priv struct ShellArgs {
     timeout_s: Option<Seconds>
     cwd: Option<str>
     detach_after_s: Option<Seconds>
+    yield_s: Option<Seconds> = .None
 }
 
 priv fn shell_args(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall) -> ShellArgs needs { std.sys.Fs } fails { ArgError } {
@@ -485,6 +486,7 @@ priv fn shell_args(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex
     if cmd.trim().is_empty() && patch.is_none() { fail ArgError { message: "missing required string field: cmd or patch" } }
     let fallback_timeout = std.sync.Shared.with_mutex(state, { mut s => s.shell_timeout_s })
     let timeout_s = parse_duration_arg(call.arguments, "timeout_s", fallback_timeout)?
+    let yield_s = parse_duration_arg(call.arguments, "yield_s", .None)?
     let cwd: Option<str> = .None
     let raw_cwd = arg_str(call.arguments, "cwd") ?? ""
     if !raw_cwd.trim().is_empty() {
@@ -496,7 +498,7 @@ priv fn shell_args(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex
         if !is_dir(resolved) { fail ArgError { message: "invalid cwd: not a directory: $raw_cwd" } }
         cwd = .Some(resolved)
     }
-    ShellArgs { cmd, patch, timeout_s, cwd, detach_after_s: requested_detach(state, call.arguments)? }
+    ShellArgs { cmd, patch, timeout_s, cwd, detach_after_s: requested_detach(state, call.arguments)?, yield_s }
 }
 
 priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
@@ -519,20 +521,24 @@ priv fn reap_runners(state: std.sync.Shared<std.sync.Mutex<MutableState>>) needs
     })
 }
 
-priv fn detach(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall, args: ShellArgs, job_dir: str, secs: Seconds) -> Option<OneOutcome> needs { Services, aether_exec.win32.Kernel32 } {
+priv fn detach(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall, args: ShellArgs, job_dir: str, secs: Seconds, wall_yield: bool) -> Option<OneOutcome> needs { Services, aether_exec.win32.Kernel32 } {
     let exe = try {
         std.sys.Process.self_path()?
     } catch {
         std.sys.IoError { .. } => return .None,
     }
     let spec = job_spec(settings, args)
-    let hard_limit_s = std.num.max(secs.value, spec.timeout_s ?? 120)
+    let hard_limit_s = std.num.max(secs.value, spec.timeout_s ?? 180)
     spec.lens = .Some(lens_call(settings))
     try {
         let timer = std.time.Timer.start()
         let started = aether_exec.job_client.start_detached_job(job_dir, spec, exe)?
         let pending: Option<i32> = .None
-        let waited = aether_exec.job_client.wait_started_job_idle(job_dir, move started, secs.value * 1000, hard_limit_s * 1000, mut pending)
+        let waited = if wall_yield {
+            aether_exec.job_client.wait_started_job(job_dir, move started, secs.value * 1000, mut pending)
+        } else {
+            aether_exec.job_client.wait_started_job_idle(job_dir, move started, secs.value * 1000, hard_limit_s * 1000, mut pending)
+        }
         if pending is .Some(pid) { std.sync.Shared.with_mutex(state, { mut s => s.pending_runners.push(pid) }) }
         if waited.state.is_terminal() {
             let code = waited.exit_code ?? (0 - 1)
@@ -542,7 +548,12 @@ priv fn detach(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mut
             return .Some(move settled)
         }
         let elapsed_s = std.num.max(secs.value, timer.elapsed_ms() / 1000)
-        let ticket = finished(call, aether_exec.job_client.format_exec_ticket(waited, elapsed_s), false)
+        let msg = if wall_yield {
+            aether_exec.job_client.format_yield_ticket(waited, elapsed_s)
+        } else {
+            aether_exec.job_client.format_exec_ticket(waited, elapsed_s)
+        }
+        let ticket = finished(call, msg, false)
         ticket.detached_job = .Some(waited.id.clone())
         .Some(move ticket)
     } catch {
@@ -670,8 +681,13 @@ priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mu
     }
     let mutating = aether_policy.is_mutating_shell_cmd(args.cmd) || args.cmd.contains("apply_patch") || args.patch.is_some()
     let advisory = std.sync.Shared.with_mutex(state, { mut s => take_advisory(mut s, workspace, cmd_cwd, args.cmd, mutating, settings.job_dir) })
-    if detach_window(settings, args.cmd, args.detach_after_s) is .Some(secs) && settings.job_dir is .Some(job_dir) {
-        if detach(settings, state, call, args, job_dir, secs) is .Some(done) {
+    let (detach_secs, wall_yield) = if args.yield_s is .Some(ys) && ys.value > 0 {
+        (detach_window(settings, args.cmd, .Some(ys)), true)
+    } else {
+        (detach_window(settings, args.cmd, args.detach_after_s), false)
+    }
+    if detach_secs is .Some(secs) && settings.job_dir is .Some(job_dir) {
+        if detach(settings, state, call, args, job_dir, secs, wall_yield) is .Some(done) {
             if mutating && (done.settled_job.is_some() || done.detached_job.is_some()) {
                 let detached_id = done.detached_job.clone()
                 std.sync.Shared.with_mutex(state, { mut s =>

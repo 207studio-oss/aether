@@ -755,7 +755,7 @@ priv fn turn_failure(a: AgentLoop, message: str) -> TurnError needs { Session, F
 }
 
 priv fn record_usage(mut a: AgentLoop, step_number: u64, step: StepContext, streamed: StreamedStep) needs { Frontend, std.sys.Fs, std.sys.Clock } {
-    a.meter.record_turn(streamed.context_tokens, streamed.usage)
+    a.meter.record_turn_for_model(step.model, streamed.context_tokens, streamed.usage)
     a.last_turn_usage.add_assign(streamed.usage)
     if a.kv_cache_monitor.finish_request(step_number, streamed.usage) is .Some(miss) {
         Frontend.emit(AgentEvent.KvCacheMiss { step: miss.step, provider: miss.provider.clone(), model: miss.model.clone(), reason: miss.reason.as_str(), expected_cached: miss.expected_cached, actual_cached: miss.actual_cached, missed_tokens: miss.missed_tokens, prev_cached: miss.prev_cached, first_diverging_slot: miss.first_diverging_slot.clone() })
