@@ -234,6 +234,10 @@ struct TurnState {
     effective_system: str
     tools: Vec<aether_core.ToolSpec>
     max_turns: Option<u64>
+    last_verify_passed: bool = false
+    stale_verification: bool = false
+    stale_green_warned: bool = false
+    last_verify_summary: str = ""
 }
 
 struct StepContext {
@@ -430,14 +434,56 @@ priv fn emergency_compaction(mut a: AgentLoop, st: TurnState, keep_recent: u64, 
     .Some(next)
 }
 
-priv fn run_critic_check(route: CriticRoute, cfg: AgentConfig, user_prompt: str, final_answer: str) -> CriticVerdict needs { Wire, std.sys.Clock } {
+priv fn run_git_capture(workspace: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    if workspace.trim().is_empty() { return "" }
+    let cmd = std.sys.command("git")
+    cmd.args.push("-C")
+    cmd.args.push(workspace.clone())
+    for arg in args { cmd.args.push(arg.clone()) }
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    if out.status is .Code { code } && code == 0 { out.stdout.trim() } else { "" }
+}
+
+priv fn collect_critic_evidence(workspace: str, st: TurnState) -> str needs { std.sys.Process } {
+    let parts: Vec<str> = []
+    let status = if st.stale_verification {
+        "STALE_GREEN (files edited after last passing verification)"
+    } else if st.last_verify_passed {
+        "VERIFIED_PASS"
+    } else {
+        "UNVERIFIED"
+    }
+    parts.push("Verification status: $status")
+    if !st.last_verify_summary.is_empty() {
+        parts.push("Last verification: ${st.last_verify_summary}")
+    }
+    let stat = run_git_capture(workspace, ["diff", "--stat"])
+    if !stat.is_empty() {
+        parts.push("git diff --stat:\n${take_chars(stat, 800)}")
+    }
+    let diff = run_git_capture(workspace, ["diff", "--no-color"])
+    if !diff.is_empty() {
+        parts.push("git diff:\n${take_chars(diff, 3600)}")
+    }
+    std.text.join(parts, "\n\n")
+}
+
+priv fn run_critic_check(route: CriticRoute, cfg: AgentConfig, user_prompt: str, final_answer: str, evidence: str) -> CriticVerdict needs { Wire, std.sys.Clock } {
     let goal = take_chars(user_prompt, 4000)
     let answer = take_chars(final_answer, 4000)
+    let ev = take_chars(evidence, 4500)
     let tools: Vec<aether_core.ToolSpec> = []
+    let body = if ev.is_empty() {
+        "Goal:\n$goal\n\nAgent answer:\n$answer"
+    } else {
+        "Goal:\n$goal\n\nWorkspace evidence:\n$ev\n\nAgent answer:\n$answer"
+    }
     let request = aether_wire.CompletionRequest {
         model: route.model.clone(),
         system_prompt: CRITIC_SYSTEM_PROMPT.clone(),
-        messages: [aether_core.Message.user_text("Goal:\n$goal\n\nAgent answer:\n$answer")],
+        messages: [aether_core.Message.user_text(body)],
         tools,
         max_tokens: .Some(300),
         cache_ttl: cfg.cache_ttl.clone(),
@@ -815,10 +861,18 @@ priv fn finish_answer(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, use
                 .Exhausted { reason, .. } => fail done_check_failure(a, reason),
             }
         }
+        if below_limit && st.stale_verification && !st.stale_green_warned {
+            st.stale_green_warned = true
+            append_message(aether_core.Message.user_text("[stale green] Files were edited after the last passing verification. Re-run tests/checks to verify the final state before answering."))?
+            persist_task_state(a)?
+            st.last_feedback = .Some(StepFeedback { has_error: true })
+            return .None
+        }
         if below_limit && !st.critic_ran && st.any_mutation {
             if a.critic is .Some(route) {
                 st.critic_ran = true
-                let verdict = run_critic_check(route, cfg, user_prompt, streamed.text)
+                let evidence = collect_critic_evidence(Tools.workspace(), st)
+                let verdict = run_critic_check(route, cfg, user_prompt, streamed.text, evidence)
                 match verdict {
                     .Pass => {}
                     .Fail { reason } => {
@@ -886,6 +940,10 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, streamed: StreamedStep) n
     let mutated_step = batch_has_mutation(streamed.tool_calls)
     if mutated_step {
         st.any_mutation = true
+        if st.last_verify_passed {
+            st.stale_verification = true
+            st.last_verify_passed = false
+        }
         if st.snapshots_enabled && st.last_clean_checkpoint.is_none() {
             let label = "cp_pre_mut_$step_number"
             if Tools.capture_snapshot(a.identity.task_id, label) && Session.checkpoint(label) {
@@ -922,6 +980,16 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, streamed: StreamedStep) n
         }
     }
     feedback.is_read_only_step = !mutated_step && !feedback.has_error && !saw_verify
+    if saw_verify {
+        if !feedback.has_error {
+            st.last_verify_passed = true
+            st.stale_verification = false
+            st.last_verify_summary = "verification passed at step $step_number"
+        } else {
+            st.last_verify_passed = false
+            st.last_verify_summary = "verification FAILED at step $step_number"
+        }
+    }
     if saw_verify && !feedback.has_error && st.mutations_since_checkpoint && st.snapshots_enabled {
         let label = "cp_verified_$step_number"
         if Tools.capture_snapshot(a.identity.task_id, label) && Session.checkpoint(label) {
@@ -949,6 +1017,7 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, streamed: StreamedStep) n
         return
     }
 
+    st.loop_guard.record_progress(mutated_step, saw_verify && !feedback.has_error, saw_verify && feedback.has_error)
     let decision = st.loop_guard.record_step(streamed.tool_calls, results)
     match decision {
         .Continue => {}

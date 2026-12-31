@@ -159,3 +159,24 @@ test "lens changing visual outputs are progress even with identical folded text 
     assert guard.record_step(calls, [result.clone()]) == .Continue
     expect_nudge(guard.record_step(calls, [result]), .DirectRepeat)
 }
+
+test "loop guard detects no-progress drift across distinct mutating steps and resets on passing check" {
+    let guard = LoopGuard.standard()
+    for i in 1..=5u64 {
+        guard.record_progress(true, false, false)
+        let c: Vec<aether_core.ToolCall> = [tc("$i", "exec", "{\"cmd\":\"echo edit $i > a.py\"}")]
+        let r: Vec<aether_core.ToolResult> = [tr("$i", "exec", "ok", false)]
+        assert guard.record_step(c, r) == .Continue
+    }
+    guard.record_progress(false, true, false)
+    for i in 6..=10u64 {
+        guard.record_progress(true, false, false)
+        let c: Vec<aether_core.ToolCall> = [tc("$i", "exec", "{\"cmd\":\"echo edit $i > a.py\"}")]
+        let r: Vec<aether_core.ToolResult> = [tr("$i", "exec", "ok", false)]
+        assert guard.record_step(c, r) == .Continue
+    }
+    guard.record_progress(true, false, false)
+    let c11: Vec<aether_core.ToolCall> = [tc("11", "exec", "{\"cmd\":\"echo edit 11 > a.py\"}")]
+    let r11: Vec<aether_core.ToolResult> = [tr("11", "exec", "ok", false)]
+    expect_nudge(guard.record_step(c11, r11), .NoProgressDrift)
+}

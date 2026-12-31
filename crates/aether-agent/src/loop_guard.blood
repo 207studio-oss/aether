@@ -5,6 +5,7 @@ pub enum LoopKind {
     DirectRepeat
     PingPong
     RepeatedError
+    NoProgressDrift
 }
 
 pub fn LoopKind.as_str(k: LoopKind) -> str {
@@ -12,6 +13,7 @@ pub fn LoopKind.as_str(k: LoopKind) -> str {
         .DirectRepeat => "direct_repeat",
         .PingPong => "ping_pong",
         .RepeatedError => "repeated_error",
+        .NoProgressDrift => "no_progress_drift",
     }
 }
 
@@ -44,6 +46,8 @@ struct LoopHit {
 }
 
 const HISTORY_CAP: u64 = 12
+const DRIFT_MUTATION_THRESHOLD: u64 = 6
+const DRIFT_FAILED_VERIFY_THRESHOLD: u64 = 4
 
 pub struct LoopGuard {
     priv history: Vec<StepFingerprint>
@@ -51,6 +55,8 @@ pub struct LoopGuard {
     priv nudges_sent: u64
     priv max_nudges: u64
     priv repeat_threshold: u64
+    priv mutating_steps_without_pass: u64 = 0
+    priv failed_verify_streak: u64 = 0
 }
 
 pub fn LoopGuard.new(repeat_threshold: u64, max_nudges: u64) -> LoopGuard {
@@ -66,6 +72,18 @@ pub fn LoopGuard.reset(mut g: LoopGuard) {
     g.history = []
     g.streaks = []
     g.nudges_sent = 0
+    g.mutating_steps_without_pass = 0
+    g.failed_verify_streak = 0
+}
+
+pub fn LoopGuard.record_progress(mut g: LoopGuard, mutated: bool, verified_pass: bool, verified_fail: bool) {
+    if verified_pass {
+        g.mutating_steps_without_pass = 0
+        g.failed_verify_streak = 0
+        return
+    }
+    if mutated { g.mutating_steps_without_pass += 1 }
+    if verified_fail { g.failed_verify_streak += 1 }
 }
 
 pub fn LoopGuard.record_step(mut g: LoopGuard, calls: Vec<aether_core.ToolCall>, results: Vec<aether_core.ToolResult>) -> LoopDecision {
@@ -102,7 +120,9 @@ pub fn LoopGuard.record_step(mut g: LoopGuard, calls: Vec<aether_core.ToolCall>,
         g.nudges_sent += 1
         g.history = []
         g.streaks = []
-        let instruction = "[loop guard fallback] $summary. Do not repeat the same tool call or premise. Inspect the real cause, switch to a genuinely different approach, or stop and explain the exact blocker."
+        g.mutating_steps_without_pass = 0
+        g.failed_verify_streak = 0
+        let instruction = "[loop guard fallback] $summary. Do not repeat the same tool call or premise. Record this dead-end, inspect the real root cause from scratch, switch to a genuinely different approach, or stop and explain the exact blocker."
         .FallbackNudge { kind, summary, instruction }
     } else {
         .Abort { kind, summary }
@@ -144,6 +164,14 @@ priv fn detect_loop(g: LoopGuard) -> Option<LoopHit> {
     }
     if count > 0 {
         return .Some(LoopHit { kind: .RepeatedError, summary: "tool [$tool] failed with the same error $count times" })
+    }
+    if g.failed_verify_streak >= DRIFT_FAILED_VERIFY_THRESHOLD {
+        let fails = g.failed_verify_streak
+        return .Some(LoopHit { kind: .NoProgressDrift, summary: "verification failed $fails consecutive times without a passing check" })
+    }
+    if g.mutating_steps_without_pass >= DRIFT_MUTATION_THRESHOLD {
+        let edits = g.mutating_steps_without_pass
+        return .Some(LoopHit { kind: .NoProgressDrift, summary: "$edits mutating steps without a passing verification" })
     }
     .None
 }

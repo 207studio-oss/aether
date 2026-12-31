@@ -452,7 +452,11 @@ priv fn requested_detach(state: std.sync.Shared<std.sync.Mutex<MutableState>>, a
 priv fn detach_window(settings: ExecSettings, cmd: str, requested: Option<Seconds>) -> Option<Seconds> {
     if settings.job_dir is .None || cmd.trim().is_empty() { return .None }
     let trimmed = std.text.trim_start(cmd)
-    if trimmed.starts_with("bg ") || trimmed == "bg" { return .None }
+    if trimmed.starts_with("bg ") || trimmed == "bg"
+        || trimmed.starts_with("env bg ") || trimmed == "env bg"
+        || trimmed.starts_with("command bg ") || trimmed == "command bg" {
+        return .None
+    }
     requested
 }
 
