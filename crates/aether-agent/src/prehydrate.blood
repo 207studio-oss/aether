@@ -286,23 +286,43 @@ priv fn is_def_line(line: str) -> bool {
         || line.contains("type ") || line.contains("const ")
 }
 
+priv fn run_symbol_grep(workspace: str, sym: str) -> Option<str> needs { std.sys.Process } {
+    let rg = std.sys.command("rg")
+    rg.cwd = workspace.clone()
+    for arg in ["-n", "-H", "--no-heading", "--color", "never", "--fixed-strings", "--max-count", "3", "--max-filesize", "256K", "--glob", "!.git", "--glob", "!target", "--glob", "!node_modules", "--glob", "!vendor", "--glob", "!dist", "--glob", "!build", "--", sym.clone(), "."] {
+        rg.args.push(arg.clone())
+    }
+    let rg_out: Option<std.sys.Output> = try {
+        let out = std.sys.Process.run_status(rg)?
+        .Some(out)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if rg_out is .Some(out) {
+        let ok = if out.status is .Code { code } { code == 0 } else { false }
+        return if ok { .Some(out.stdout.trim()) } else { .None }
+    }
+    let gr = std.sys.command("grep")
+    gr.cwd = workspace.clone()
+    for arg in ["-rn", "-H", "-F", "-I", "-m", "3", "--exclude-dir=.git", "--exclude-dir=target", "--exclude-dir=node_modules", "--exclude-dir=vendor", "--exclude-dir=dist", "--exclude-dir=build", "--", sym.clone(), "."] {
+        gr.args.push(arg.clone())
+    }
+    let out = try { std.sys.Process.run_status(gr)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let ok = if out.status is .Code { code } { code == 0 } else { false }
+    if ok { .Some(out.stdout.trim()) } else { .None }
+}
+
 priv fn search_workspace_symbols(workspace: str, symbols: Vec<str>) -> str needs { std.sys.Process } {
     if symbols.is_empty() { return "" }
     let kept: Vec<str> = []
     let used: u64 = 0
     for sym in symbols {
         if used >= MAX_SYMBOL_HITS_CHARS { break }
-        let cmd = std.sys.command("rg")
-        cmd.cwd = workspace.clone()
-        for arg in ["-n", "-H", "--no-heading", "--color", "never", "--fixed-strings", "--max-count", "3", "--max-filesize", "256K", "--glob", "!.git", "--glob", "!target", "--glob", "!node_modules", "--glob", "!vendor", "--glob", "!dist", "--glob", "!build", "--", sym.clone(), "."] {
-            cmd.args.push(arg.clone())
-        }
-        let out = try { std.sys.Process.run_status(cmd)? } catch {
-            std.sys.IoError { .. } => return "",
-        }
-        let ok = if out.status is .Code { code } { code == 0 } else { false }
-        if !ok || out.stdout.trim().is_empty() { continue }
-        let raw_lines = out.stdout.trim().lines()
+        let .Some(raw_stdout) = run_symbol_grep(workspace, sym) else { continue }
+        if raw_stdout.is_empty() { continue }
+        let raw_lines = raw_stdout.lines()
         if raw_lines.is_empty() || raw_lines.len() > MAX_SYMBOL_NOISE_LINES { continue }
         let defs: Vec<str> = []
         let refs: Vec<str> = []
