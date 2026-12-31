@@ -8,7 +8,7 @@ Tool:
 - `lens view PATH|vis:HASH`, `lens compare REF CUR`, `lens sheet PATH...` return images inline.
 
 Rules:
-- Use `mcp__aether__exec` for shell commands and project MCP tools for their specialized tasks. Batch independent read-only calls in parallel when helpful.
+- Use `mcp__aether__exec` for shell commands, file operations, and patches, `Read` to visually inspect images and PDFs, and project MCP tools for their specialized tasks. Batch independent read-only calls in parallel when helpful.
 - Detach long commands via `bg start` or `detach_after_s`; verify deliverables before finishing.
 - Do not delete build caches such as `.bench-target` after passing tests.
 - Keep final responses concise.
@@ -652,11 +652,11 @@ priv fn build_wrap_claude_args(
             }
         },
     }
-    for item in ["--tools", "", "--mcp-config"] {
+    for item in ["--tools", "Read", "--mcp-config"] {
         args.push(item.clone())
     }
     args.push(mcp_cfg_str.clone())
-    for item in ["--allowedTools", "mcp__aether__exec", "--system-prompt"] {
+    for item in ["--allowedTools", "mcp__aether__exec,Read", "--system-prompt"] {
         args.push(item.clone())
     }
     args.push(CLAUDE_WRAP_SYSTEM_PROMPT.trim_end())

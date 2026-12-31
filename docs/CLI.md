@@ -76,7 +76,7 @@ Timeout flags take whole seconds up to `31536000` (one year). `0` or `unlimited`
 
 ## 2. Claude Code Slim Wrapper (`aether wrap-claude`)
 
-The wrapper launches `claude` with `--setting-sources project --strict-mcp-config --disable-slash-commands --no-chrome --tools ""`. It merges `mcpServers` from the workspace's `.mcp.json` with Aether's own server, reserves the name `aether`, and preapproves only `mcp__aether__exec`. If the file is unreadable, malformed, or larger than 1 MiB, the wrapper prints a warning and starts with Aether alone.
+The wrapper launches `claude` with `--setting-sources project --strict-mcp-config --disable-slash-commands --no-chrome --tools Read`. By default, `--allowedTools "mcp__aether__exec,Read"` preapproves Aether's sole MCP tool for shell commands, file operations, and patches and Claude's built-in `Read` for visual inspection of images and PDFs. The wrapper merges `mcpServers` from the workspace's `.mcp.json` with Aether's own server and reserves the name `aether`. If the file is unreadable, malformed, or larger than 1 MiB, the wrapper prints a warning and starts with Aether alone.
 
 Review project settings and MCP commands before running the wrapper in a new workspace. Project servers run separately from Aether's sandboxed shell.
 

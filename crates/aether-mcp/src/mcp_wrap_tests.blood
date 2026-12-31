@@ -108,29 +108,37 @@ priv fn default_args(mode: WrapClaudeSessionMode, passthrough: Vec<str>) -> Vec<
 
 test "wrap_claude_never_emits_permission_bypass_flags" {
     let args = default_args(.Ephemeral, none_strs())
-    assert has(args, "--allowedTools")
-    assert has(args, "mcp__aether__exec")
+    assert value_is(args, "--allowedTools", "mcp__aether__exec,Read")
     assert !has(args, "--dangerously-skip-permissions")
     assert !has(args, "--allow-dangerously-skip-permissions")
     assert !has(args, "bypassPermissions")
     assert !has(args, "--permission-mode")
 }
 
-test "wrap_claude_args_enable_project_settings_and_only_preapprove_exec" {
+test "wrap_claude_args_enable_project_settings_and_preapprove_only_exec_and_read" {
     let args = build_wrap_claude_args("opus", "high", "{\"mcpServers\":{}}", .Ephemeral, none_strs())
     assert args[0] == "-p"
     assert args[1] == "--model"
     assert count_of(args, "-p") == 1
-    assert value_is(args, "--tools", "")
+    assert value_is(args, "--tools", "Read")
     assert !has(args, "--disallowedTools")
     assert value_is(args, "--model", "opus")
     assert value_is(args, "--effort", "high")
     assert value_is(args, "--mcp-config", "{\"mcpServers\":{}}")
-    assert value_is(args, "--allowedTools", "mcp__aether__exec")
+    assert value_is(args, "--allowedTools", "mcp__aether__exec,Read")
     assert value_is(args, "--setting-sources", "project")
     assert has(args, "--strict-mcp-config")
     assert has(args, "--no-session-persistence")
     assert !has(args, "--resume")
+}
+
+test "wrap_claude_keeps_exec_and_read_with_project_tool_passthrough" {
+    let extra = filter_claude_passthrough(strs(["--allowedTools", "mcp__cards__list"]))
+    let args = default_args(.PersistNew, extra)
+    assert value_is(args, "--tools", "Read")
+    assert value_is(args, "--allowedTools", "mcp__aether__exec,Read")
+    assert args[args.len() - 2] == "--allowedTools"
+    assert args[args.len() - 1] == "mcp__cards__list"
 }
 
 test "wrap_claude_args_use_stream_json_verbose" {
@@ -168,6 +176,7 @@ test "wrap_system_prompt_points_at_fold_header_log_path" {
     assert CLAUDE_WRAP_SYSTEM_PROMPT.contains("the overflow log path in the fold header")
     assert !CLAUDE_WRAP_SYSTEM_PROMPT.contains("/tmp/aether-out/<hash>.log")
     assert CLAUDE_WRAP_SYSTEM_PROMPT.contains("mcp__aether__exec")
+    assert CLAUDE_WRAP_SYSTEM_PROMPT.contains("`Read` to visually inspect images and PDFs")
     assert CLAUDE_WRAP_SYSTEM_PROMPT.starts_with("You are Aether,")
     assert value_is(default_args(.Ephemeral, none_strs()), "--system-prompt", CLAUDE_WRAP_SYSTEM_PROMPT.trim_end())
 }
