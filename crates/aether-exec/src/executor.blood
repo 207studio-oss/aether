@@ -445,7 +445,15 @@ priv fn parse_duration_arg(args: std.json.Value, field: str, fallback: Option<Se
 
 priv fn requested_detach(state: std.sync.Shared<std.sync.Mutex<MutableState>>, args: std.json.Value) -> Option<Seconds> fails { ArgError } {
     let fallback = std.sync.Shared.with_mutex(state, { mut s => s.detach_after_s })
-    if fallback.is_some() && args.get_view("detach_after_s").is_none() && aether_policy.invokes_lens(arg_str(args, "cmd") ?? "") { return .None }
+    let cmd = arg_str(args, "cmd") ?? ""
+    if fallback.is_some() && args.get_view("detach_after_s").is_none() {
+        if aether_policy.invokes_lens(cmd) { return .None }
+        let fallback_timeout = std.sync.Shared.with_mutex(state, { mut s => s.shell_timeout_s })
+        let timeout_s = parse_duration_arg(args, "timeout_s", fallback_timeout)?
+        if raw_seconds(timeout_s) is .Some(t) && raw_seconds(fallback) is .Some(d) && t > 0 && t <= d {
+            return .None
+        }
+    }
     parse_duration_arg(args, "detach_after_s", fallback)?
 }
 

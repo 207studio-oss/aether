@@ -1,10 +1,10 @@
 namespace aether_agent
 
-priv const MAX_TOP_ENTRIES: u64 = 24
-priv const MAX_REF_FILES: u64 = 3
-priv const MAX_FILE_EXCERPT_CHARS: u64 = 900
-priv const MAX_TOTAL_EXCERPT_CHARS: u64 = 2200
-priv const MAX_PREHYDRATE_CHARS: u64 = 2800
+priv const MAX_TOP_ENTRIES: u64 = 16
+priv const MAX_REF_FILES: u64 = 2
+priv const MAX_FILE_EXCERPT_CHARS: u64 = 500
+priv const MAX_TOTAL_EXCERPT_CHARS: u64 = 1000
+priv const MAX_PREHYDRATE_CHARS: u64 = 1400
 priv const MAX_SMALL_FILE_BYTES: u64 = 65536
 
 priv fn is_ignored_top_entry(name: str) -> bool {
