@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/207studio-oss/aether/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/207studio-oss/aether/ci.yml?branch=main&style=flat-square&label=CI&labelColor=191918&color=4A7C59" alt="CI"/></a>
-  <img src="https://img.shields.io/badge/Blood-0.0.22-D97757?style=flat-square&labelColor=191918" alt="Blood 0.0.22"/>
+  <img src="https://img.shields.io/badge/Blood-0.0.28-D97757?style=flat-square&labelColor=191918" alt="Blood 0.0.28"/>
   <img src="https://img.shields.io/badge/Tests-736%20macOS%20%7C%20736%20Linux-4A7C59?style=flat-square&labelColor=191918" alt="736 macOS and 736 Linux Tests Pass"/>
   <img src="https://img.shields.io/badge/Turn--0-202%20tok-D97757?style=flat-square&labelColor=191918" alt="202 Turn-0 Tokens"/>
   <img src="https://img.shields.io/badge/Cold%20Start-0.79%20ms%20Linux-7A756B?style=flat-square&labelColor=191918" alt="0.79 ms Linux Cold Start"/>
@@ -176,7 +176,7 @@ aether update --nightly # pull the rolling CI prerelease
 Choose one of `--stable` (default), `--nightly`, or `--tag TAG`. Switching from a newer nightly to stable may require `--force`. All channels compare SemVer first. For equal versions, a newer local commit blocks installation. If the remote commit timestamp is missing or zero, Aether uses `published_at` when available. Equal or unknown timestamps allow a different build to install. A build from source carries no commit identity, so replacing it with a release of the same version requires `--force`.
 
 `--check --json` exits zero for `local_ahead`, `up_to_date`, `update_available`, or `no_stable_release` and never downloads the binary, even with `--force`. A downgrade attempt exits nonzero before downloading unless you pass `--force` to install.
-Or build from source with [Blood](https://github.com/anomalyco/blood) 0.0.22:
+Or build from source with [Blood](https://github.com/anomalyco/blood) 0.0.28:
 ```sh
 git clone https://github.com/207studio-oss/aether && cd aether
 blood pkg fetch

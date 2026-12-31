@@ -131,7 +131,7 @@ test "claude cross-model routing and google gemini inline vs fileData vs mkv fal
 
 test "openai multi-account 429 failover re-uploads video under the new account_id" {
     provide { std.sys.Host } {
-        provide { std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup } {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup, tls.Disabled } {
         let dir = std.test.TempDir.with_prefix("wire-video-failover")?
         defer std.test.TempDir.close_quiet(move dir)
         let media = make_test_video_ref(dir.path(), "video/mp4", std.bytes.of_str("video-bytes-for-failover"), std.bytes.of_str("grid"), "[video audio: aac 2ch 48000Hz 1.0s]")?
@@ -174,7 +174,7 @@ test "openai multi-account 429 failover re-uploads video under the new account_i
 
 test "google resumable upload polls PROCESSING until ACTIVE and deletes cleanly" {
     provide { std.sys.Host } {
-        provide { std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup } {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup, tls.Disabled } {
         let dir = std.test.TempDir.with_prefix("wire-video-google")?
         defer std.test.TempDir.close_quiet(move dir)
         let media = make_test_video_ref(dir.path(), "video/mp4", std.bytes.of_str("google-resumable-mp4-bytes"), std.bytes.of_str("grid"), "[video audio: aac]")?

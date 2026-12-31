@@ -20,6 +20,7 @@ priv fn os_error_text(code: i32) -> str {
 priv fn io_text(kind: std.sys.IoKind) -> str {
     let text: str = match kind {
         .NotFound => "No such file or directory (os error 2)",
+        .NotPermitted => "Operation not permitted (os error 1)",
         .Denied => "Permission denied (os error 13)",
         .Exists => "File exists (os error 17)",
         .NotDir => "Not a directory (os error 20)",

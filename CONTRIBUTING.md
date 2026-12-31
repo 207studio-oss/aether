@@ -4,7 +4,7 @@ Thank you for helping make **Aether** faster, safer, and easier to run everywher
 
 ## Development Prerequisites
 
-- [Blood](https://github.com/anomalyco/blood) **0.0.22** (pinned in `package.lock` and `.github/actions/setup-blood/action.yml`)
+- [Blood](https://github.com/anomalyco/blood) **0.0.28** (pinned in `package.lock` and `.github/actions/setup-blood/action.yml`)
 - Optional: [Vein](https://github.com/207studio-oss/vein) content-addressed build cache (`vein blood ...`)
 - Python 3 (for running the Polyglot benchmark harness in `bench/`)
 - Optional: Go / Node.js / Rust if running multi-language Polyglot exercises

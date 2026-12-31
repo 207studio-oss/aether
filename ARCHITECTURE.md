@@ -1,6 +1,6 @@
 # AETHER Harness Architecture (`aether`)
 
-**AETHER** is a native **Blood 0.0.22**, OAuth-subscription universal agent harness synthesized from Microsoft **Freehand**, Mario Zechner's **Pi**, OpenAI **Codex CLI**, Anthropic **Claude Code**, and real-world agentic production telemetry.
+**AETHER** is a native **Blood 0.0.28**, OAuth-subscription universal agent harness synthesized from Microsoft **Freehand**, Mario Zechner's **Pi**, OpenAI **Codex CLI**, Anthropic **Claude Code**, and real-world agentic production telemetry.
 
 ## 1. Extracted Philosophies & Destructive Re-Examination
 

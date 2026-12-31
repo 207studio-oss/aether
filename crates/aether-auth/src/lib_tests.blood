@@ -39,7 +39,7 @@ test "loopback_pkce_and_exchange_succeeds" {
 }
 
 test "device_flow_handles_pending_and_slow_down" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(loopback_client_config()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup, http.Client.Reactor(loopback_client_config()) } {
         let listener = fake_listener()?
         defer std.sys.Net.close_quiet(move listener)
         let base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
@@ -98,7 +98,7 @@ priv fn acquire_expecting(pool: AccountPool, expected: str, matched: std.sync.At
 }
 
 test "single_flight_refresh_deduplicates_concurrent_callers" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(loopback_client_config()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup, http.Client.Reactor(loopback_client_config()) } {
         let listener = fake_listener()?
         defer std.sys.Net.close_quiet(move listener)
         let base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
@@ -340,7 +340,7 @@ test "billing_isolation_blocks_mixed_pool_and_prevents_metered_fallback" {
 }
 
 test "openai_recovers_rotated_codex_refresh_and_persists" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(loopback_client_config()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup, http.Client.Reactor(loopback_client_config()) } {
         let listener = fake_listener()?
         defer std.sys.Net.close_quiet(move listener)
         let temp = std.r#test.TempDir.with_prefix("aether-rotation")?

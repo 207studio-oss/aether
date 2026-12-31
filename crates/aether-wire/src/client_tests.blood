@@ -313,7 +313,7 @@ priv fn test_unbounded() -> WireClient {
     WireClient.with_timeouts(WireTimeouts { stream_idle_timeout: .None, connect_timeout: .Some(std.time.seconds(5)) })
 }
 
-priv bundle TestNet = { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.LiteralLookup, std.sys.TlsRoots.Empty }
+priv bundle TestNet = { std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Disabled }
 
 priv const TEST_CHAT_OK: str = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
 

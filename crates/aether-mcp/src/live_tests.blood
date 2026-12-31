@@ -196,22 +196,6 @@ priv fn exercise_tool_host(root: str) needs { McpOutput, McpRecord, aether_mcp.T
     assert !reply_text(reply_for(written, 30)).contains("NEVER_PRINTED")
 }
 
-priv fn provide_tool_host(root: str, move executor: std.sync.Shared<std.sync.Mutex<aether_exec.executor.ToolExecutor>>, move tree: std.sync.Shared<std.sync.Mutex<aether_core.SessionTree>>, move state: std.sync.Shared<std.sync.Mutex<aether_core.TaskState>>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, std.tasks.Tasks } {
-    provide {
-        aether_exec.services.Seatbelt.Off,
-        aether_exec.services.Approver.AllowAll,
-        aether_exec.services.SessionOps.Tree(move tree),
-        aether_exec.services.TaskJournal.Ledger(move state),
-        aether_exec.services.ReceiptLedger.Memory,
-    } {
-        provide { McpOutput.Recorded } {
-        provide { aether_mcp.ToolHost.Live(move executor, .WorkspaceWrite, std.path.join(root, "jobs")) } {
-            exercise_tool_host(root)
-        }
-        }
-    }
-}
-
 test "live tool host cancels a running command and keeps a cancel until execute returns" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks } {
         let root = live_root("cancel")?
@@ -226,7 +210,17 @@ test "live tool host cancels a running command and keeps a cancel until execute 
             let journal = aether_core.TaskState.load_or_create(std.path.join(root, "state/ledger.json"), "live", "live")?
             let state = std.sync.Shared.new_mutex<aether_core.TaskState>(move journal)
             defer std.sync.Shared.release_mutex(move state)
-            provide_tool_host(root, executor.share(), tree.share(), state.share())
+            provide {
+                aether_exec.services.Seatbelt.Off,
+                aether_exec.services.Approver.AllowAll,
+                aether_exec.services.SessionOps.Tree(tree.share()),
+                aether_exec.services.TaskJournal.Ledger(state.share()),
+                aether_exec.services.ReceiptLedger.Memory,
+                McpOutput.Recorded,
+                aether_mcp.ToolHost.Live(executor.share(), .WorkspaceWrite, std.path.join(root, "jobs")),
+            } {
+                exercise_tool_host(root)
+            }
         }
     }
 }

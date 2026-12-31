@@ -71,7 +71,7 @@ test "json run executes the requested tool and reports the final answer" {
         let paths: aether_rpc.AppPaths = mock_paths(home, port)?
         let events: str = std.path.join(home, "events.jsonl")
         provide { E2eHost } {
-            provide { http.Client.Reactor(provider_client_config()) } {
+            provide { tls.Disabled, http.Client.Reactor(provider_client_config()) } {
                 run_auth(paths, .AddKey { provider: "mock", key: .Some("sk-mock-e2e-key"), key_stdin: false, label: "e2e" })?
                 std.sys.Stdio.Capture.clear_stdout()
                 let failure: str = ""
@@ -172,7 +172,7 @@ test "provider error fails the run with the provider message" {
         defer std.sys.Net.close_quiet(move listener)
         let paths: aether_rpc.AppPaths = mock_paths(home, std.sys.Net.local_port(listener)?)?
         provide { E2eHost } {
-            provide { http.Client.Reactor(provider_client_config()) } {
+            provide { tls.Disabled, http.Client.Reactor(provider_client_config()) } {
                 run_auth(paths, .AddKey { provider: "mock", key: .Some("sk-mock-e2e-key"), key_stdin: false, label: "e2e" })?
                 let body: str = "{\"error\":{\"message\":\"mock bad request\"}}"
                 let failure: str = ""
@@ -232,7 +232,7 @@ test "provider client reuses a connection idle past the library default until th
                 let url: str = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
                 scope {
                     let server = fork { keep_alive_server(listener, 2) }
-                    provide { http.Client.Reactor(provider_client_config()) } {
+                    provide { tls.Disabled, http.Client.Reactor(provider_client_config()) } {
                         assert get_ok(url)
                         std.sys.Clock.Test.advance(std.time.seconds(pause_s))
                         assert get_ok(url)
@@ -285,7 +285,7 @@ test "a held session refuses run and rewind while tree still reads it" {
         let home: str = std.sys.Fs.resolve(dir.path())?
         let paths: aether_rpc.AppPaths = mock_paths(home, 9u16)?
         provide { E2eHost } {
-            provide { http.Client.Reactor(provider_client_config()) } {
+            provide { tls.Disabled, http.Client.Reactor(provider_client_config()) } {
                 run_auth(paths, .AddKey { provider: "mock", key: .Some("sk-mock-e2e-key"), key_stdin: false, label: "e2e" })?
                 let (tree, lock) = aether_core.SessionTree.open_or_create(paths.sessions_dir, "s-held")?
                 defer aether_core.SessionWriteLock.release(move lock)

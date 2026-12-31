@@ -253,7 +253,7 @@ priv fn loopback_client() -> http.ClientReactorConfig {
 
 test "live turn runs a shell command and reports outcome, cache miss, metrics and session state" {
     provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
-    provide { http.Client.Reactor(loopback_client()) } {
+    provide { tls.Disabled, http.Client.Reactor(loopback_client()) } {
         let t = std.r#test.TempDir.with_prefix("rpc-live-turn")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root: str = t.path()
@@ -328,7 +328,7 @@ test "live turn runs a shell command and reports outcome, cache miss, metrics an
 
 test "live auth management, provider list and driver list use the real vault and specs" {
     provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
-    provide { http.Client.Reactor(loopback_client()) } {
+    provide { tls.Disabled, http.Client.Reactor(loopback_client()) } {
         let t = std.r#test.TempDir.with_prefix("rpc-live-auth")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root: str = t.path()
@@ -372,7 +372,7 @@ test "live auth management, provider list and driver list use the real vault and
 
 test "live turn/steer reaches the model during a running command" {
     provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
-    provide { http.Client.Reactor(loopback_client()) } {
+    provide { tls.Disabled, http.Client.Reactor(loopback_client()) } {
         let t = std.r#test.TempDir.with_prefix("rpc-live-steer")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root: str = t.path()
@@ -429,7 +429,7 @@ test "live turn/steer reaches the model during a running command" {
 
 test "live turn/cancel kills a running shell grandchild and the session recovers" {
     provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
-    provide { http.Client.Reactor(loopback_client()) } {
+    provide { tls.Disabled, http.Client.Reactor(loopback_client()) } {
         let t = std.r#test.TempDir.with_prefix("rpc-live-kill")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root: str = t.path()
@@ -486,7 +486,7 @@ test "live turn/cancel kills a running shell grandchild and the session recovers
 
 test "live turn/cancel interrupts a blocked provider stream" {
     provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
-    provide { http.Client.Reactor(loopback_client()) } {
+    provide { tls.Disabled, http.Client.Reactor(loopback_client()) } {
         let t = std.r#test.TempDir.with_prefix("rpc-live-stall")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root: str = t.path()
@@ -530,7 +530,7 @@ test "live turn/cancel interrupts a blocked provider stream" {
 
 test "live turns and restarts do not replay stale shell results" {
     provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
-    provide { http.Client.Reactor(loopback_client()) } {
+    provide { tls.Disabled, http.Client.Reactor(loopback_client()) } {
         let t = std.r#test.TempDir.with_prefix("rpc-live-stale")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root: str = t.path()
@@ -587,7 +587,7 @@ priv fn second_writer(sessions_dir: str, sid: str) -> str needs { std.sys.Fs } {
 
 test "live sessions hold the write lock, replace cleanly and stay fail-closed" {
     provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
-    provide { http.Client.Reactor(loopback_client()) } {
+    provide { tls.Disabled, http.Client.Reactor(loopback_client()) } {
         let t = std.r#test.TempDir.with_prefix("rpc-live-lock")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root: str = t.path()
@@ -644,7 +644,7 @@ test "live sessions hold the write lock, replace cleanly and stay fail-closed" {
 
 test "live interactive approval denies and allows real patches" {
     provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
-    provide { http.Client.Reactor(loopback_client()) } {
+    provide { tls.Disabled, http.Client.Reactor(loopback_client()) } {
         let t = std.r#test.TempDir.with_prefix("rpc-live-approve")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root: str = t.path()

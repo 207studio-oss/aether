@@ -65,7 +65,7 @@ priv fn test_vault_runs(records: [aether_auth.AccountRecord], listener: std.os.F
     let bearers: Vec<str> = []
     scope {
         let srv = fork { test_serve(listener, replies, stop) }
-        provide { http.Client.Reactor(test_local_config()), AccountPool.Vault(std.sync.Shared.share(pool)) } {
+        provide { tls.Disabled, http.Client.Reactor(test_local_config()), AccountPool.Vault(std.sync.Shared.share(pool)) } {
             for _ in 0..times { runs.push(test_collect(WireClient.new(), test_req(.None))) }
         }
         stop.store(true, std.sync.Ordering.SeqCst)
@@ -139,7 +139,7 @@ priv fn test_cooling(move pool: TestPool, req: CompletionRequest, wire: aether_a
     let requests: u64 = 0
     scope {
         let srv = fork { test_serve(listener, replies, stop) }
-        provide { TestAccounts(wire, base, move state), http.Client.Reactor(test_local_config()) } {
+        provide { tls.Disabled, TestAccounts(wire, base, move state), http.Client.Reactor(test_local_config()) } {
             run = test_collect(WireClient.new(), req)
         }
         stop.store(true, std.sync.Ordering.SeqCst)

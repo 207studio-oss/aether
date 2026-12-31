@@ -390,6 +390,7 @@ pub fn main() -> u8 {
             aether_exec.win32.Kernel32,
             aether_exec.supervisor.ProcInfo,
             aether_wire.TlsRootsFallback,
+            tls.Unaudited,
             http.DnsLookup,
         } {
             provide { http.Client.Reactor(provider_client_config()) } { run_process() }

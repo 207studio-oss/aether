@@ -3,6 +3,7 @@ namespace aether_core
 priv fn io_kind_text(kind: std.sys.IoKind) -> str {
     match kind {
         .NotFound => "entity not found",
+        .NotPermitted => "operation not permitted",
         .Denied => "permission denied",
         .Exists => "entity already exists",
         .NotDir => "not a directory",

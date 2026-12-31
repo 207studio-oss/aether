@@ -1,6 +1,5 @@
 Package {
     name: "aether_supervisor"
-    entry: "aether_supervisor.main"
     ffi: Ffi { symbols: [] }
     deps: [
         Dep { name: "aether_core", source: .Path { path: "../aether-core" } }

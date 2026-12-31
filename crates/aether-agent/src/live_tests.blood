@@ -305,7 +305,7 @@ priv fn run_plan(fx: Fixture, plan: Plan) -> Option<Seen> needs { http.HostLooku
     defer std.sync.Shared.release_mutex(move script)
     scope {
         let server = fork { serve(listener, script) }
-        let seen: Option<Seen> = provide { http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+        let seen: Option<Seen> = provide { tls.Disabled, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
             try drive_plan(fx, plan, script, "http://127.0.0.1:$port/v1")
         }
         std.sync.Shared.with_mutex(script, { mut s => s.stop = true })

@@ -792,7 +792,7 @@ pub fn run_update(args: UpdateArgs) needs { std.sys.Clock, std.sys.Dns, std.sys.
         github_api_base: GITHUB_API_BASE,
         smoke_verify: true,
     }
-    let result: UpdateReport = provide { http.DnsLookup } {
+    let result: UpdateReport = provide { tls.Unaudited, http.DnsLookup } {
         provide { http.ClientFetch(source.fetch_config()) } { run_update_impl(args, cx)? }
     }
     let shown: str = if args.json { result.to_json_pretty() } else { update_summary(result) }
