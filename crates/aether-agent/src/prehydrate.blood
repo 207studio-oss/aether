@@ -149,18 +149,20 @@ priv fn collect_small_workspace_test_paths(workspace: str, raw_names: Vec<str>) 
     found
 }
 
-priv fn append_file_excerpt(workspace: str, rel: str, focus_line: Option<u64>, max_chars: u64, mut seen: Vec<str>, mut blocks: Vec<str>, mut used: u64) needs { std.sys.Fs } {
+priv fn append_file_excerpt(workspace: str, rel: str, focus_line: Option<u64>, max_chars: u64, whole_only: bool, mut seen: Vec<str>, mut blocks: Vec<str>, mut used: u64) needs { std.sys.Fs } {
     if seen.contains(rel) || used >= MAX_TOTAL_EXCERPT_CHARS { return }
     let full = std.path.join_in(std.path.host_flavor(), workspace, rel)
     let meta = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => return }
     if meta.kind != .File || meta.len == 0 || meta.len > MAX_SMALL_FILE_BYTES { return }
-    let text = try { std.sys.Fs.read_text(full)? } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => return,
-    }
-    seen.push(rel.clone())
     let remaining = std.u64.saturating_sub(MAX_TOTAL_EXCERPT_CHARS, used)
     let budget = std.num.min(max_chars, remaining)
     if budget < 80 { return }
+    if whole_only && meta.len > budget { return }
+    let text = try { std.sys.Fs.read_text(full)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return,
+    }
+    if whole_only && text.lines().len() > 180 { return }
+    seen.push(rel.clone())
     let excerpt = format_file_excerpt(rel, text, focus_line, budget)
     if !excerpt.is_empty() {
         used += excerpt.len()
@@ -178,10 +180,10 @@ priv fn extract_prompt_and_sibling_excerpts(workspace: str, user_prompt: str, ra
         if cleaned.is_empty() { continue }
         let (rel, focus_line) = split_path_and_line(cleaned)
         if !is_safe_rel_path(rel) { continue }
-        append_file_excerpt(workspace, rel, focus_line, MAX_FILE_EXCERPT_CHARS, mut seen, mut blocks, mut used)
+        append_file_excerpt(workspace, rel, focus_line, MAX_FILE_EXCERPT_CHARS, false, mut seen, mut blocks, mut used)
     }
     for test_rel in collect_small_workspace_test_paths(workspace, raw_names) {
-        append_file_excerpt(workspace, test_rel, .None, MAX_TEST_FILE_CHARS, mut seen, mut blocks, mut used)
+        append_file_excerpt(workspace, test_rel, .None, MAX_TEST_FILE_CHARS, true, mut seen, mut blocks, mut used)
     }
     std.text.join(blocks, "\n")
 }
@@ -265,8 +267,11 @@ pub fn extract_symbol_candidates(user_prompt: str) -> Vec<str> {
 }
 
 priv fn strip_workspace_prefix(line: str, workspace: str) -> str {
-    let norm_ws = if std.os.windows() { workspace.replace("\\", "/") } else { workspace.clone() }
     let norm_line = if std.os.windows() { line.replace("\\", "/") } else { line.clone() }
+    if norm_line.starts_with("./") {
+        return norm_line[2..norm_line.len()].clone()
+    }
+    let norm_ws = if std.os.windows() { workspace.replace("\\", "/") } else { workspace.clone() }
     let prefix = if norm_ws.ends_with("/") { norm_ws } else { "$norm_ws/" }
     if norm_line.starts_with(prefix) {
         norm_line[prefix.len()..norm_line.len()].clone()
@@ -288,7 +293,8 @@ priv fn search_workspace_symbols(workspace: str, symbols: Vec<str>) -> str needs
     for sym in symbols {
         if used >= MAX_SYMBOL_HITS_CHARS { break }
         let cmd = std.sys.command("rg")
-        for arg in ["-n", "--no-heading", "--color", "never", "--fixed-strings", "--max-count", "3", "--max-filesize", "256K", "--glob", "!.git", "--glob", "!target", "--glob", "!node_modules", "--glob", "!vendor", "--glob", "!dist", "--glob", "!build", "--", sym.clone(), workspace.clone()] {
+        cmd.cwd = workspace.clone()
+        for arg in ["-n", "-H", "--no-heading", "--color", "never", "--fixed-strings", "--max-count", "3", "--max-filesize", "256K", "--glob", "!.git", "--glob", "!target", "--glob", "!node_modules", "--glob", "!vendor", "--glob", "!dist", "--glob", "!build", "--", sym.clone(), "."] {
             cmd.args.push(arg.clone())
         }
         let out = try { std.sys.Process.run_status(cmd)? } catch {
