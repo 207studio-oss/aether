@@ -1087,3 +1087,16 @@ test "lens keeps render chains in the foreground and respects explicit detach" {
         assert exec.detach_after_for(call("c4", "exec", r#"{"cmd":"lens view frame.png","detach_after_s":3}"#)?) == .Some(3)
     }
 }
+
+test "activity parsers handle proc stat, proc io, and ps cputime" {
+    let stat = "1234 (my (weird) proc) R 100 100 100 0 -1 4194304 10 0 0 0 42 8 15 5 20 0 1 0 1000"
+    assert aether_exec.job_client.parse_proc_stat_entry(stat) == .Some((100, 70))
+    assert aether_exec.job_client.parse_proc_stat_entry("bad") == .None
+
+    let io = "rchar: 1024\nwchar: 2048\nsyscr: 12\n"
+    assert aether_exec.job_client.parse_proc_io_bytes(io) == 3072
+
+    assert aether_exec.job_client.parse_ps_cputime_cs("0:01.25") == 125
+    assert aether_exec.job_client.parse_ps_cputime_cs("01:02:03") == 372300
+    assert aether_exec.job_client.parse_ps_cputime_cs("1-00:00:01.5") == 8640150
+}

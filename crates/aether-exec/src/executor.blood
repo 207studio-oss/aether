@@ -526,11 +526,13 @@ priv fn detach(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mut
         std.sys.IoError { .. } => return .None,
     }
     let spec = job_spec(settings, args)
+    let hard_limit_s = std.num.max(secs.value, spec.timeout_s ?? 120)
     spec.lens = .Some(lens_call(settings))
     try {
+        let timer = std.time.Timer.start()
         let started = aether_exec.job_client.start_detached_job(job_dir, spec, exe)?
         let pending: Option<i32> = .None
-        let waited = aether_exec.job_client.wait_started_job(job_dir, move started, secs.value * 1000, mut pending)
+        let waited = aether_exec.job_client.wait_started_job_idle(job_dir, move started, secs.value * 1000, hard_limit_s * 1000, mut pending)
         if pending is .Some(pid) { std.sync.Shared.with_mutex(state, { mut s => s.pending_runners.push(pid) }) }
         if waited.state.is_terminal() {
             let code = waited.exit_code ?? (0 - 1)
@@ -539,7 +541,8 @@ priv fn detach(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mut
             settled.settled_job = .Some(waited.id.clone())
             return .Some(move settled)
         }
-        let ticket = finished(call, aether_exec.job_client.format_exec_ticket(waited, secs.value), false)
+        let elapsed_s = std.num.max(secs.value, timer.elapsed_ms() / 1000)
+        let ticket = finished(call, aether_exec.job_client.format_exec_ticket(waited, elapsed_s), false)
         ticket.detached_job = .Some(waited.id.clone())
         .Some(move ticket)
     } catch {

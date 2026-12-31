@@ -313,23 +313,233 @@ priv fn runner_lost(job_dir: str, job_id: str, move rec: AsyncJobRecord) -> Asyn
     rec
 }
 
+struct ActivitySample {
+    log_bytes: u64
+    cpu_ticks: u64
+    io_bytes: u64
+}
+
+priv fn sample_log_bytes(path: str) -> u64 needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(path)?.len
+    } catch {
+        std.sys.IoError { .. } => 0,
+    }
+}
+
+pub fn parse_proc_stat_entry(raw: str) -> Option<(i32, u64)> {
+    let close = try { std.text.rfind(raw, ")")? } catch { std.NotFound => return .None }
+    if close + 2 >= raw.len() { return .None }
+    let rest = raw[close + 2..raw.len()]
+    let parts = std.text.split_whitespace(rest)
+    if parts.len() < 15 { return .None }
+    let ppid = try { std.num.parse_i64(parts[1])? } catch { std.Malformed { .. } | std.Overflow => return .None }
+    let utime = try { std.num.parse_u64(parts[11])? } catch { std.Malformed { .. } | std.Overflow => 0 }
+    let stime = try { std.num.parse_u64(parts[12])? } catch { std.Malformed { .. } | std.Overflow => 0 }
+    let cutime = try { std.num.parse_u64(parts[13])? } catch { std.Malformed { .. } | std.Overflow => 0 }
+    let cstime = try { std.num.parse_u64(parts[14])? } catch { std.Malformed { .. } | std.Overflow => 0 }
+    .Some((ppid.to_i32(), utime + stime + cutime + cstime))
+}
+
+pub fn parse_proc_io_bytes(raw: str) -> u64 {
+    let total: u64 = 0
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("rchar:") || trimmed.starts_with("wchar:") {
+            let val = trimmed[6..trimmed.len()].trim()
+            let n = try { std.num.parse_u64(val)? } catch { std.Malformed { .. } | std.Overflow => 0 }
+            total += n
+        }
+    }
+    total
+}
+
+priv fn collect_descendants(root_pid: i32, pids: Vec<i32>, ppids: Vec<i32>) -> Vec<i32> {
+    let found: Vec<i32> = []
+    let frontier: Vec<i32> = [root_pid]
+    let idx: u64 = 0
+    while idx < frontier.len() {
+        let parent = frontier[idx]
+        idx += 1
+        for i in 0..pids.len() {
+            if ppids[i] == parent {
+                let child = pids[i]
+                if child != root_pid && !found.contains(child) {
+                    found.push(child)
+                    frontier.push(child)
+                }
+            }
+        }
+    }
+    found
+}
+
+priv fn linux_descendant_activity(root_pid: i32) -> (u64, u64) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list("/proc")? } catch { std.sys.IoError { .. } => return (0, 0) }
+    let pids: Vec<i32> = []
+    let ppids: Vec<i32> = []
+    let cpus: Vec<u64> = []
+    for e in entries {
+        let parsed = try { std.num.parse_i64(e.name)? } catch { std.Malformed { .. } | std.Overflow => continue }
+        if parsed <= 0 || parsed > 2147483647 { continue }
+        let stat_raw = try { std.sys.Fs.read_text("/proc/${e.name}/stat")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+        if parse_proc_stat_entry(stat_raw) is .Some((ppid, cpu)) {
+            pids.push(parsed.to_i32())
+            ppids.push(ppid)
+            cpus.push(cpu)
+        }
+    }
+    let desc = collect_descendants(root_pid, pids.clone(), ppids)
+    let total_cpu: u64 = 0
+    let total_io: u64 = 0
+    for d in desc {
+        for i in 0..pids.len() {
+            if pids[i] == d {
+                total_cpu += cpus[i]
+                break
+            }
+        }
+        let io_raw = try { std.sys.Fs.read_text("/proc/$d/io")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        if !io_raw.is_empty() { total_io += parse_proc_io_bytes(io_raw) }
+    }
+    (total_cpu, total_io)
+}
+
+pub fn parse_ps_cputime_cs(raw: str) -> u64 {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return 0 }
+    let days: u64 = 0
+    let rest = trimmed.clone()
+    let dash = try { std.text.find(rest, "-")? } catch { std.NotFound => rest.len() }
+    if dash < rest.len() {
+        days = try { std.num.parse_u64(rest[0..dash])? } catch { std.Malformed { .. } | std.Overflow => 0 }
+        rest = rest[dash + 1..rest.len()].clone()
+    }
+    let parts = rest.split(":")
+    let hours: u64 = 0
+    let mins: u64 = 0
+    let sec_str = ""
+    if parts.len() == 3 {
+        hours = try { std.num.parse_u64(parts[0])? } catch { std.Malformed { .. } | std.Overflow => 0 }
+        mins = try { std.num.parse_u64(parts[1])? } catch { std.Malformed { .. } | std.Overflow => 0 }
+        sec_str = parts[2].clone()
+    } else if parts.len() == 2 {
+        mins = try { std.num.parse_u64(parts[0])? } catch { std.Malformed { .. } | std.Overflow => 0 }
+        sec_str = parts[1].clone()
+    } else {
+        return 0
+    }
+    let secs: u64 = 0
+    let cs: u64 = 0
+    let dot = try { std.text.find(sec_str, ".")? } catch { std.NotFound => sec_str.len() }
+    if dot < sec_str.len() {
+        secs = try { std.num.parse_u64(sec_str[0..dot])? } catch { std.Malformed { .. } | std.Overflow => 0 }
+        let frac = sec_str[dot + 1..sec_str.len()]
+        if frac.len() == 1 {
+            cs = (try { std.num.parse_u64(frac)? } catch { std.Malformed { .. } | std.Overflow => 0 }) * 10
+        } else if frac.len() >= 2 {
+            cs = try { std.num.parse_u64(frac[0..2])? } catch { std.Malformed { .. } | std.Overflow => 0 }
+        }
+    } else {
+        secs = try { std.num.parse_u64(sec_str)? } catch { std.Malformed { .. } | std.Overflow => 0 }
+    }
+    (((days * 24 + hours) * 60 + mins) * 60 + secs) * 100 + cs
+}
+
+priv fn macos_descendant_cpu_cs(root_pid: i32) -> u64 needs { std.sys.Process } {
+    let cmd = std.sys.command("ps")
+    cmd.args = ["-A", "-o", "pid=,ppid=,cputime="]
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return 0,
+    }
+    let text = std.text.from_utf8_lossy(out.stdout)
+    let pids: Vec<i32> = []
+    let ppids: Vec<i32> = []
+    let cpus: Vec<u64> = []
+    for line in text.lines() {
+        let cols = std.text.split_whitespace(line)
+        if cols.len() < 3 { continue }
+        let p = try { std.num.parse_i64(cols[0])? } catch { std.Malformed { .. } | std.Overflow => continue }
+        let pp = try { std.num.parse_i64(cols[1])? } catch { std.Malformed { .. } | std.Overflow => continue }
+        if p <= 0 || p > 2147483647 { continue }
+        pids.push(p.to_i32())
+        ppids.push(pp.to_i32())
+        cpus.push(parse_ps_cputime_cs(cols[2]))
+    }
+    let desc = collect_descendants(root_pid, pids.clone(), ppids)
+    let total: u64 = 0
+    for d in desc {
+        for i in 0..pids.len() {
+            if pids[i] == d {
+                total += cpus[i]
+                break
+            }
+        }
+    }
+    total
+}
+
+priv fn sample_job_activity(job_dir: str, job_id: str, root_pid: i32) -> ActivitySample needs { std.sys.Fs, std.sys.Process } {
+    let log_bytes = sample_log_bytes(log_path(job_dir, job_id))
+    if std.os.linux() {
+        let (cpu_ticks, io_bytes) = linux_descendant_activity(root_pid)
+        return ActivitySample { log_bytes, cpu_ticks, io_bytes }
+    }
+    if !std.os.windows() {
+        return ActivitySample { log_bytes, cpu_ticks: macos_descendant_cpu_cs(root_pid), io_bytes: 0 }
+    }
+    ActivitySample { log_bytes, cpu_ticks: 0, io_bytes: 0 }
+}
+
 pub fn wait_started_job(job_dir: str, move initial: AsyncJobRecord, timeout_ms: u64, mut pending: Option<i32>) -> AsyncJobRecord needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+    wait_started_job_idle(job_dir, move initial, timeout_ms, timeout_ms, mut pending)
+}
+
+pub fn wait_started_job_idle(job_dir: str, move initial: AsyncJobRecord, idle_timeout_ms: u64, hard_limit_ms: u64, mut pending: Option<i32>) -> AsyncJobRecord needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
     let job_id = initial.id.clone()
     let pid = (initial.pid ?? 0u32).to_i32()
-    if std.os.windows() || pid <= 1 { return wait_job(job_dir, job_id, .Some(timeout_ms)) ?? initial }
+    let hard_ms = std.num.max(idle_timeout_ms, hard_limit_ms)
+    if std.os.windows() || pid <= 1 { return wait_job(job_dir, job_id, .Some(idle_timeout_ms)) ?? initial }
     let timer = std.time.Timer.start()
     let backoff: u64 = 1
+    let sample_interval_ms: u64 = std.num.min(1000, std.num.max(250, idle_timeout_ms / 2))
+    let last_active_ms: u64 = 0
+    let last_sample_ms: u64 = 0
+    let prev = ActivitySample { log_bytes: sample_log_bytes(log_path(job_dir, job_id)), cpu_ticks: 0, io_bytes: 0 }
+    let sampled_once = false
     loop {
         if aether_exec.spawn.try_reap(pid).is_some() {
             if initial.state.is_terminal() { return initial }
             return runner_lost(job_dir, job_id, move initial)
         }
         let elapsed = timer.elapsed_ms()
-        if initial.state.is_terminal() || elapsed >= timeout_ms {
+        if initial.state.is_terminal() {
             pending = .Some(pid)
             return initial
         }
-        let remaining = timeout_ms - elapsed
+        if hard_ms > idle_timeout_ms && elapsed >= last_sample_ms + sample_interval_ms {
+            last_sample_ms = elapsed
+            let cur = sample_job_activity(job_dir, job_id, pid)
+            let log_grew = cur.log_bytes > prev.log_bytes
+            let active = if sampled_once {
+                log_grew || cur.cpu_ticks > prev.cpu_ticks || cur.io_bytes > prev.io_bytes
+            } else {
+                log_grew
+            }
+            if active { last_active_ms = elapsed }
+            prev = move cur
+            sampled_once = true
+        }
+        let idle_elapsed = if elapsed > last_active_ms { elapsed - last_active_ms } else { 0 }
+        if elapsed >= hard_ms || idle_elapsed >= idle_timeout_ms {
+            pending = .Some(pid)
+            return initial
+        }
+        let remaining = std.num.min(hard_ms - elapsed, idle_timeout_ms - idle_elapsed)
         if !aether_exec.spawn.wait_exit_event(pid, std.num.min(remaining, 50)) {
             std.time.sleep(std.time.millis(std.num.min(remaining, backoff).to_i64()))
             backoff = std.num.min(backoff * 2, 16)
