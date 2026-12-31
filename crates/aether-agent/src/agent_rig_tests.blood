@@ -261,6 +261,7 @@ pub layer Wire.Rig(move state: std.sync.Shared<std.sync.Mutex<RigState>>): Wire,
     fn mark_completed_jobs_seen() {}
     fn new_job_notices() -> Vec<str> { [] }
     fn is_mutating_shell_cmd(cmd: str) -> bool { cmd.contains(">") }
+    fn workspace_digest() -> Option<str> { .None }
     fn capture_snapshot(task_id: str, label: str) -> bool {
         let files = rig_workspace_files(rig_options(state).workspace)
         std.sync.Shared.with_mutex<RigState, ()>(state, { mut st => st.snapshots.insert(label.clone(), files.clone()) })

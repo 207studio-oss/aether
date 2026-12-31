@@ -387,7 +387,8 @@ priv fn ticket(rec: AsyncJobRecord, elapsed_s: u64, log: str) -> str {
     let lines = rec.cmd.lines()
     let first = if lines.len() > 0 { lines[0].clone() } else { "" }
     let preview = first[0..aether_exec.char_end(first, 100)].clone()
-    "[async job=${rec.id} state=${rec.state.as_str()} elapsed=${elapsed_s}s cmd=`$preview`$log]\nInspect/await with: bg status ${rec.id} | bg wait ${rec.id} | bg tail ${rec.id} | bg kill ${rec.id}"
+    let bg_cmd = if std.os.windows() { "bg" } else { "env bg" }
+    "[async job=${rec.id} state=${rec.state.as_str()} elapsed=${elapsed_s}s cmd=`$preview`$log]\nAwait completion with: $bg_cmd wait ${rec.id} (blocks until done; avoid polling tail) | $bg_cmd kill ${rec.id}"
 }
 
 pub fn format_job_completion(rec: AsyncJobRecord) -> str {

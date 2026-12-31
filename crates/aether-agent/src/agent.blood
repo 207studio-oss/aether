@@ -65,6 +65,7 @@ pub service Tools {
     fn mark_completed_jobs_seen();
     fn new_job_notices() -> Vec<str>;
     fn is_mutating_shell_cmd(cmd: str) -> bool;
+    fn workspace_digest() -> Option<str>;
     fn capture_snapshot(task_id: str, label: str) -> bool;
     fn restore_snapshot(label: str) fails { aether_exec.snapshot.SnapshotError };
     fn execute_batch(move calls: Vec<aether_core.ToolCall>) -> aether_exec.executor.BatchOutcome;
@@ -923,12 +924,24 @@ priv fn shell_cmd(call: aether_core.ToolCall) -> Option<str> {
     .Some("$cmd")
 }
 
+priv fn has_explicit_patch(call: aether_core.ToolCall) -> bool {
+    if call.name == "patch" || call.name == "edit" || call.name == "write" { return true }
+    if (call.name == "exec" || call.name == "sh") && call.arguments.get_view("patch") is .Some(pv) {
+        if pv.as_str() is .Some(raw) && !raw.trim().is_empty() { return true }
+    }
+    false
+}
+
+priv fn batch_has_explicit_patch(calls: Vec<aether_core.ToolCall>) -> bool {
+    for call in calls {
+        if has_explicit_patch(call) { return true }
+    }
+    false
+}
+
 priv fn batch_has_mutation(calls: Vec<aether_core.ToolCall>) -> bool needs { Tools } {
     for call in calls {
-        if call.name == "patch" || call.name == "edit" || call.name == "write" { return true }
-        if (call.name == "exec" || call.name == "sh") && call.arguments.get_view("patch") is .Some(pv) {
-            if pv.as_str() is .Some(raw) && !raw.trim().is_empty() { return true }
-        }
+        if has_explicit_patch(call) { return true }
         if shell_cmd(call) is .Some(cmd) && Tools.is_mutating_shell_cmd(cmd) { return true }
     }
     false
@@ -940,20 +953,15 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, streamed: StreamedStep) n
     }
 
     let step_number = st.step
-    let mutated_step = batch_has_mutation(streamed.tool_calls)
-    if mutated_step {
-        st.any_mutation = true
-        if st.last_verify_passed {
-            st.stale_verification = true
-            st.last_verify_passed = false
-        }
+    let before_digest = Tools.workspace_digest()
+    let mutated_hint = batch_has_mutation(streamed.tool_calls)
+    if mutated_hint {
         if st.snapshots_enabled && st.last_clean_checkpoint.is_none() {
             let label = "cp_pre_mut_$step_number"
             if Tools.capture_snapshot(a.identity.task_id, label) && Session.checkpoint(label) {
                 st.last_clean_checkpoint = .Some(label)
             }
         }
-        st.mutations_since_checkpoint = true
     }
 
     let batch = Tools.execute_batch(streamed.tool_calls.clone())
@@ -973,14 +981,30 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, streamed: StreamedStep) n
     append_message(aether_core.Message.assistant_blocks(streamed.blocks.clone()))?
     append_message(aether_core.Message.tool_results(results.clone()))?
 
+    let after_digest = Tools.workspace_digest()
+    let mutated_step = match (before_digest, after_digest) {
+        (.Some(b), .Some(a_dig)) => b != a_dig || batch_has_explicit_patch(streamed.tool_calls),
+        _ => mutated_hint,
+    }
+    if mutated_step {
+        st.any_mutation = true
+        st.mutations_since_checkpoint = true
+    }
+
     let feedback = StepFeedback { prev_output_tokens: streamed.usage.output_tokens }
     let saw_verify = false
     for i in 0..streamed.tool_calls.len() {
         if results[i].is_error { feedback.has_error = true }
-        if shell_cmd(streamed.tool_calls[i]) is .Some(cmd) && !Tools.is_mutating_shell_cmd(cmd) && st.any_mutation {
-            saw_verify = true
-            if results[i].is_error { feedback.is_test_failure = true }
+        if st.any_mutation && shell_cmd(streamed.tool_calls[i]) is .Some(cmd) {
+            if !mutated_step || has_explicit_patch(streamed.tool_calls[i]) {
+                saw_verify = true
+                if results[i].is_error { feedback.is_test_failure = true }
+            }
         }
+    }
+    if mutated_step && !saw_verify && st.last_verify_passed {
+        st.stale_verification = true
+        st.last_verify_passed = false
     }
     feedback.is_read_only_step = !mutated_step && !feedback.has_error && !saw_verify
     if saw_verify {

@@ -178,6 +178,9 @@ pub layer Tools.Exec(move executor: std.sync.Shared<std.sync.Mutex<aether_exec.e
     fn is_mutating_shell_cmd(cmd: str) -> bool {
         aether_policy.is_mutating_shell_cmd(cmd)
     }
+    fn workspace_digest() -> Option<str> {
+        aether_agent.workspace_state_digest(workspace_of(executor))
+    }
     fn capture_snapshot(task_id: str, label: str) -> bool {
         let workspace = workspace_of(executor)
         std.sync.Shared.with_mutex(snapshots, { mut s => capture(mut s, workspace, task_id, label) })

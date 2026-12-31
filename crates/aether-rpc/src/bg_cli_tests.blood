@@ -46,7 +46,8 @@ test "bg_cli_runs_a_job_through_the_real_runner_and_formats_it" {
             ["start", "--timeout", "9", "--cwd", t.path(), "--", "printf", "'BG_OK\\n'"], dir, "/usr/bin/true",
         )
         let id: str = ticket_id(started)
-        assert started == "[async job=$id state=running elapsed=0s cmd=`printf 'BG_OK\\n'`]\nInspect/await with: bg status $id | bg wait $id | bg tail $id | bg kill $id"
+        let bg_cmd = if std.os.windows() { "bg" } else { "env bg" }
+        assert started == "[async job=$id state=running elapsed=0s cmd=`printf 'BG_OK\\n'`]\nAwait completion with: $bg_cmd wait $id (blocks until done; avoid polling tail) | $bg_cmd kill $id"
         let spec: str = std.sys.Fs.read_text(aether_exec.job_client.spec_path(dir, id))?
         assert spec.contains("\"sandbox_policy\": \"workspace_write\"")
         assert spec.contains("\"sandbox\": \"none\"")
