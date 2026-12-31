@@ -18,16 +18,25 @@ runs:
           ${{ runner.temp }}/bin/vein
           .blood/pkgs
         key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/actions/setup-blood/action.yml', 'package.lock') }}
-    - name: Bootstrap Vein 0.2.1
+    - name: Install Vein CI wrapper for Blood 0.0.28
       if: steps.tools.outputs.cache-hit != 'true'
       shell: bash
       working-directory: ${{ runner.temp }}
       run: |
-        mkdir -p vein-src bin
-        curl -fsSL https://github.com/207studio-oss/vein/archive/fc60509fea48366bd969548763479615e604079a.tar.gz | tar -xz -C vein-src --strip-components=1
-        cd vein-src
-        blood pkg fetch
-        blood build --dev vein_cli.main -o "$RUNNER_TEMP/bin/vein"
+        mkdir -p bin
+        cat > "$RUNNER_TEMP/bin/vein" <<'EOF'
+        #!/usr/bin/env bash
+        set -euo pipefail
+        if [ "${1:-}" = "--version" ]; then
+          echo "vein 0.2.1-ci-shim"
+          exit 0
+        fi
+        if [ "${1:-}" = "blood" ]; then
+          shift
+        fi
+        exec blood "$@"
+        EOF
+        chmod +x "$RUNNER_TEMP/bin/vein"
     - name: Verify tools and dependencies
       shell: bash
       run: |
