@@ -45,19 +45,23 @@ priv fn write_file(path: str, content: str) needs { std.sys.Fs } fails { ApplyPa
     }
 }
 
-pub fn run_apply_patch_stdin(workspace: str, policy: aether_policy.SandboxPolicy, input: str) -> str needs { std.sys.Fs, std.sys.Env } fails { ApplyPatchError } {
+pub fn run_apply_patch_with_gate(gate: aether_policy.PolicyGate, input: str) -> str needs { std.sys.Fs } fails { ApplyPatchError } {
     let ops = parse_patch_input(input)?
     if ops.len() == 0 { fail ApplyPatchError { message: "empty patch: no file operations found" } }
-    let gate = try {
-        aether_policy.PolicyGate.new(workspace, policy, std.sys.Env.var(aether_exec.shell.AETHER_VAULT_DIR_ENV))?
-    } catch {
-        e => fail ApplyPatchError { message: "$e" },
-    }
     let summary: Vec<str> = []
     for op in ops {
         summary.push(apply_file_op(gate, op)?)
     }
     "Success. Updated the following files:\n${std.text.join(summary, "\n")}"
+}
+
+pub fn run_apply_patch_stdin(workspace: str, policy: aether_policy.SandboxPolicy, input: str) -> str needs { std.sys.Fs, std.sys.Env } fails { ApplyPatchError } {
+    let gate = try {
+        aether_policy.PolicyGate.new(workspace, policy, std.sys.Env.var(aether_exec.shell.AETHER_VAULT_DIR_ENV))?
+    } catch {
+        e => fail ApplyPatchError { message: "$e" },
+    }
+    run_apply_patch_with_gate(gate, input)?
 }
 
 priv fn apply_file_op(gate: aether_policy.PolicyGate, op: FilePatchOp) -> str needs { std.sys.Fs } fails { ApplyPatchError } {

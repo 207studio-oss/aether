@@ -462,6 +462,7 @@ priv fn detach_window(settings: ExecSettings, cmd: str, requested: Option<Second
 
 priv struct ShellArgs {
     cmd: str
+    patch: Option<str> = .None
     timeout_s: Option<Seconds>
     cwd: Option<str>
     detach_after_s: Option<Seconds>
@@ -469,7 +470,11 @@ priv struct ShellArgs {
 
 priv fn shell_args(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall) -> ShellArgs needs { std.sys.Fs } fails { ArgError } {
     let cmd = arg_str(call.arguments, "cmd") ?? ""
-    if cmd.trim().is_empty() { fail ArgError { message: "missing required string field: cmd" } }
+    let patch: Option<str> = match arg_str(call.arguments, "patch") {
+        .Some(raw) => if raw.trim().is_empty() { .None } else { .Some(raw) },
+        .None => .None,
+    }
+    if cmd.trim().is_empty() && patch.is_none() { fail ArgError { message: "missing required string field: cmd or patch" } }
     let fallback_timeout = std.sync.Shared.with_mutex(state, { mut s => s.shell_timeout_s })
     let timeout_s = parse_duration_arg(call.arguments, "timeout_s", fallback_timeout)?
     let cwd: Option<str> = .None
@@ -483,7 +488,7 @@ priv fn shell_args(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex
         if !is_dir(resolved) { fail ArgError { message: "invalid cwd: not a directory: $raw_cwd" } }
         cwd = .Some(resolved)
     }
-    ShellArgs { cmd, timeout_s, cwd, detach_after_s: requested_detach(state, call.arguments)? }
+    ShellArgs { cmd, patch, timeout_s, cwd, detach_after_s: requested_detach(state, call.arguments)? }
 }
 
 priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
@@ -639,7 +644,20 @@ priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mu
     }
     let workspace = settings.gate.workspace().clone()
     let cmd_cwd = args.cwd.clone() ?? workspace.clone()
-    let mutating = aether_policy.is_mutating_shell_cmd(args.cmd) || args.cmd.contains("apply_patch")
+    let patch_prefix: str = ""
+    if args.patch is .Some(patch_text) {
+        let applied = try {
+            aether_exec.apply_patch_cli.run_apply_patch_with_gate(settings.gate, patch_text)?
+        } catch {
+            aether_exec.apply_patch_cli.ApplyPatchError { message } => return failed(call, "patch error: $message"),
+        }
+        std.sync.Shared.with_mutex(state, { mut s => absorb_mutation(mut s, workspace, cmd_cwd, "apply_patch") })
+        if args.cmd.trim().is_empty() {
+            return finished(call, applied, false)
+        }
+        patch_prefix = "$applied\n"
+    }
+    let mutating = aether_policy.is_mutating_shell_cmd(args.cmd) || args.cmd.contains("apply_patch") || args.patch.is_some()
     let advisory = std.sync.Shared.with_mutex(state, { mut s => take_advisory(mut s, workspace, cmd_cwd, args.cmd, mutating, settings.job_dir) })
     if detach_window(settings, args.cmd, args.detach_after_s) is .Some(secs) && settings.job_dir is .Some(job_dir) {
         if detach(settings, state, call, args, job_dir, secs) is .Some(done) {
@@ -650,6 +668,7 @@ priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mu
                     if detached_id is .Some(id) { s.mutating_detached_jobs.push(id.clone()) }
                 })
             }
+            if !patch_prefix.is_empty() { done.result.output = "$patch_prefix${done.result.output}" }
             return with_advisory(move done, advisory)
         }
     }
@@ -673,6 +692,7 @@ priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mu
     }
     std.sync.Shared.with_mutex(state, { mut s => return_session(mut s, session) })
     result.result.media = lens.collect()
+    if !patch_prefix.is_empty() { result.result.output = "$patch_prefix${result.result.output}" }
     with_advisory(move result, advisory)
 }
 
@@ -919,6 +939,7 @@ priv fn is_receipt_eligible_call(call: aether_core.ToolCall) -> bool {
     if call.name == "ctx" { return false }
     if call.name == "patch" { return arg_str(call.arguments, "op") != .Some("read") }
     if call.name == "exec" || call.name == "sh" {
+        if arg_str(call.arguments, "patch") is .Some(p) && !p.trim().is_empty() { return true }
         return match arg_str(call.arguments, "cmd") {
             .Some(cmd) => aether_policy.is_mutating_shell_cmd(cmd),
             .None => true,

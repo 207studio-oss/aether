@@ -926,6 +926,9 @@ priv fn shell_cmd(call: aether_core.ToolCall) -> Option<str> {
 priv fn batch_has_mutation(calls: Vec<aether_core.ToolCall>) -> bool needs { Tools } {
     for call in calls {
         if call.name == "patch" || call.name == "edit" || call.name == "write" { return true }
+        if (call.name == "exec" || call.name == "sh") && call.arguments.get_view("patch") is .Some(pv) {
+            if pv.as_str() is .Some(raw) && !raw.trim().is_empty() { return true }
+        }
         if shell_cmd(call) is .Some(cmd) && Tools.is_mutating_shell_cmd(cmd) { return true }
     }
     false
