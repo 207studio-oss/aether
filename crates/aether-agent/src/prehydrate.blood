@@ -1,0 +1,201 @@
+namespace aether_agent
+
+priv const MAX_TOP_ENTRIES: u64 = 24
+priv const MAX_REF_FILES: u64 = 3
+priv const MAX_FILE_EXCERPT_CHARS: u64 = 900
+priv const MAX_TOTAL_EXCERPT_CHARS: u64 = 2200
+priv const MAX_PREHYDRATE_CHARS: u64 = 2800
+priv const MAX_SMALL_FILE_BYTES: u64 = 65536
+
+priv fn is_ignored_top_entry(name: str) -> bool {
+    for skip in [".git", ".aether", "node_modules", "target", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", "dist", "build", ".DS_Store"] {
+        if name == skip { return true }
+    }
+    false
+}
+
+priv fn detect_stack(names: Vec<str>) -> str {
+    let tags: Vec<str> = []
+    for n in names {
+        if n == "Blood.toml" { tags.push("blood (vein blood test)") }
+        else if n == "Cargo.toml" { tags.push("rust (cargo test)") }
+        else if n == "go.mod" { tags.push("go (go test ./...)") }
+        else if n == "pyproject.toml" || n == "setup.py" || n == "pytest.ini" || n == "setup.cfg" {
+            if !tags.contains("python (pytest)") { tags.push("python (pytest)") }
+        } else if n == "package.json" {
+            tags.push("js/ts")
+        }
+    }
+    std.text.join(tags, ", ")
+}
+
+priv fn read_git_branch(workspace: str) -> str needs { std.sys.Fs } {
+    let head_path = std.path.join_in(std.path.host_flavor(), std.path.join_in(std.path.host_flavor(), workspace, ".git"), "HEAD")
+    let raw = try { std.sys.Fs.read_text(head_path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return "",
+    }
+    let trimmed = raw.trim()
+    if trimmed.starts_with("ref: refs/heads/") {
+        trimmed[16..trimmed.len()].clone()
+    } else if trimmed.len() >= 7 {
+        trimmed[0..7].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn trim_path_token(raw: str) -> str {
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end {
+        let b = raw.byte(start)
+        if b == '`' || b == '\'' || b == '"' || b == '(' || b == '[' || b == '{' || b == '<' {
+            start += 1
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b = raw.byte(end - 1)
+        if b == '`' || b == '\'' || b == '"' || b == ')' || b == ']' || b == '}' || b == '>' || b == ',' || b == ';' || b == '.' || b == ':' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    raw[start..end].clone()
+}
+
+priv fn has_code_extension(path: str) -> bool {
+    for ext in [".py", ".rs", ".go", ".ts", ".tsx", ".js", ".jsx", ".blood", ".toml", ".json", ".yaml", ".yml", ".c", ".h", ".cpp", ".hpp", ".java", ".rb"] {
+        if path.ends_with(ext) { return true }
+    }
+    false
+}
+
+priv fn split_path_and_line(token: str) -> (str, Option<u64>) {
+    let colon = try { std.text.rfind(token, ":")? } catch { std.NotFound => return (token.clone(), .None) }
+    if colon == 0 || colon + 1 >= token.len() { return (token.clone(), .None) }
+    let tail = token[colon + 1..token.len()]
+    let line = try { std.num.parse_u64(tail)? } catch { std.Malformed { .. } | std.Overflow => return (token.clone(), .None) }
+    if line > 0 { (token[0..colon].clone(), .Some(line)) } else { (token.clone(), .None) }
+}
+
+priv fn is_safe_rel_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.starts_with("\\") || path.starts_with("http://") || path.starts_with("https://") {
+        return false
+    }
+    if path.contains("..") || path.contains("://") { return false }
+    path.contains("/") || has_code_extension(path)
+}
+
+priv fn format_file_excerpt(rel: str, text: str, focus_line: Option<u64>, budget: u64) -> str {
+    let lines = text.lines()
+    let total = lines.len()
+    if total == 0 { return "" }
+    let start: u64 = 0
+    let end: u64 = std.num.min(total, 40)
+    if focus_line is .Some(target) {
+        let idx = target.saturating_sub(1)
+        start = if idx > 15 { idx - 15 } else { 0 }
+        end = std.num.min(total, start + 35)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("--- $rel (lines ${start + 1}-$end of $total) ---\n")
+    for i in start..end {
+        let line_no = i + 1
+        let snippet = "$line_no: ${lines[i]}\n"
+        if out.len() + snippet.len() > budget { break }
+        out.push_str(snippet)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn extract_prompt_file_excerpts(workspace: str, user_prompt: str) -> str needs { std.sys.Fs } {
+    let seen: Vec<str> = []
+    let blocks: Vec<str> = []
+    let used: u64 = 0
+    for raw_tok in std.text.split_whitespace(user_prompt) {
+        if blocks.len() >= MAX_REF_FILES || used >= MAX_TOTAL_EXCERPT_CHARS { break }
+        let cleaned = trim_path_token(raw_tok)
+        if cleaned.is_empty() { continue }
+        let (rel, focus_line) = split_path_and_line(cleaned)
+        if !is_safe_rel_path(rel) || seen.contains(rel) { continue }
+        let full = std.path.join_in(std.path.host_flavor(), workspace, rel)
+        let meta = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => continue }
+        if meta.kind != .File || meta.len == 0 || meta.len > MAX_SMALL_FILE_BYTES { continue }
+        let text = try { std.sys.Fs.read_text(full)? } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => continue,
+        }
+        seen.push(rel.clone())
+        let remaining = std.u64.saturating_sub(MAX_TOTAL_EXCERPT_CHARS, used)
+        let budget = std.num.min(MAX_FILE_EXCERPT_CHARS, remaining)
+        if budget < 80 { break }
+        let excerpt = format_file_excerpt(rel, text, focus_line, budget)
+        if !excerpt.is_empty() {
+            used += excerpt.len()
+            blocks.push(excerpt)
+        }
+    }
+    std.text.join(blocks, "\n")
+}
+
+priv fn list_small_src_files(workspace: str, top_names: Vec<str>) -> str needs { std.sys.Fs } {
+    if top_names.len() > 12 { return "" }
+    let extras: Vec<str> = []
+    for sub in ["src", "lib", "tests"] {
+        if !top_names.contains(sub) { continue }
+        let sub_path = std.path.join_in(std.path.host_flavor(), workspace, sub)
+        let entries = try { std.sys.Fs.list(sub_path)? } catch { std.sys.IoError { .. } => continue }
+        let names: Vec<str> = []
+        for e in entries {
+            if !is_ignored_top_entry(e.name) && names.len() < 12 {
+                names.push(if e.kind == .Dir { "${e.name}/" } else { e.name.clone() })
+            }
+        }
+        names.sort()
+        if !names.is_empty() {
+            extras.push("$sub/: ${std.text.join(names, ", ")}")
+        }
+    }
+    std.text.join(extras, "\n")
+}
+
+pub fn build_turn0_context(workspace: str, user_prompt: str) -> str needs { std.sys.Fs } {
+    if workspace.trim().is_empty() { return "" }
+    let entries = try { std.sys.Fs.list(workspace)? } catch { std.sys.IoError { .. } => return "" }
+    if entries.is_empty() { return "" }
+
+    let raw_names: Vec<str> = []
+    let display: Vec<str> = []
+    for e in entries {
+        if is_ignored_top_entry(e.name) { continue }
+        raw_names.push(e.name.clone())
+        display.push(if e.kind == .Dir { "${e.name}/" } else { e.name.clone() })
+    }
+    if display.is_empty() { return "" }
+    display.sort()
+    let capped_display: Vec<str> = []
+    for i in 0..std.num.min(display.len(), MAX_TOP_ENTRIES) {
+        capped_display.push(display[i].clone())
+    }
+    let more_note = if display.len() > MAX_TOP_ENTRIES { " (+${display.len() - MAX_TOP_ENTRIES} more)" } else { "" }
+
+    let lines: Vec<str> = []
+    let stack = detect_stack(raw_names.clone())
+    let branch = read_git_branch(workspace)
+    let header = "[workspace context]"
+    if !stack.is_empty() { header.push(" stack=$stack") }
+    if !branch.is_empty() { header.push(" git=$branch") }
+    lines.push(header)
+    lines.push("root: ${std.text.join(capped_display, ", ")}$more_note")
+
+    let sub_listing = list_small_src_files(workspace, raw_names)
+    if !sub_listing.is_empty() { lines.push(sub_listing) }
+
+    let excerpts = extract_prompt_file_excerpts(workspace, user_prompt)
+    if !excerpts.is_empty() { lines.push(excerpts) }
+
+    let combined = std.text.join(lines, "\n")
+    take_chars(combined, MAX_PREHYDRATE_CHARS)
+}

@@ -278,11 +278,11 @@ priv fn fresh_identity(task_id: str, run_id: str, turn_id: str) -> aether_core.A
 priv fn begin_turn(mut a: AgentLoop, cfg: AgentConfig, user_prompt: str, media: Vec<MediaBlock>) -> TurnState needs { Session, Tools, Frontend, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { TurnError } {
     if Frontend.is_cancelled() { fail TurnError { message: TURN_CANCELLED_ERR } }
 
+    let initial_nodes = Session.node_count()
     let requested = if cfg.turn_id is .Some(id) { id.trim() } else { "" }
     let base_turn_id = if requested.is_empty() {
-        let nodes = Session.node_count()
         let short = random_hex(4)
-        "t$nodes-$short"
+        "t$initial_nodes-$short"
     } else {
         requested
     }
@@ -295,7 +295,14 @@ priv fn begin_turn(mut a: AgentLoop, cfg: AgentConfig, user_prompt: str, media: 
     a.contract_intercepts = 0
     a.done_check_receipts = 0
 
-    let message = aether_core.Message.user_text(user_prompt)
+    let prompt_text: str = user_prompt.clone()
+    if initial_nodes == 0 {
+        let pre = build_turn0_context(Tools.workspace(), user_prompt)
+        if !pre.is_empty() {
+            prompt_text = "$user_prompt\n\n$pre"
+        }
+    }
+    let message = aether_core.Message.user_text(prompt_text)
     for block in media {
         let store = aether_core.lens_store(a.task_state_path ?? ".aether/${a.identity.task_id}")
         let pinned = pin_attachment(store, block)?
@@ -876,7 +883,8 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, streamed: StreamedStep) n
     }
 
     let step_number = st.step
-    if batch_has_mutation(streamed.tool_calls) {
+    let mutated_step = batch_has_mutation(streamed.tool_calls)
+    if mutated_step {
         st.any_mutation = true
         if st.snapshots_enabled && st.last_clean_checkpoint.is_none() {
             let label = "cp_pre_mut_$step_number"
@@ -913,6 +921,7 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, streamed: StreamedStep) n
             if results[i].is_error { feedback.is_test_failure = true }
         }
     }
+    feedback.is_read_only_step = !mutated_step && !feedback.has_error && !saw_verify
     if saw_verify && !feedback.has_error && st.mutations_since_checkpoint && st.snapshots_enabled {
         let label = "cp_verified_$step_number"
         if Tools.capture_snapshot(a.identity.task_id, label) && Session.checkpoint(label) {

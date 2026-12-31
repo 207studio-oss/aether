@@ -16,10 +16,10 @@ test "fixed mode always holds ceiling" {
     check_effort(mut gs, 2, clean(), .XHigh, "fixed")
 }
 
-test "adaptive cruises high with synthesis and audit pulses" {
+test "adaptive cruises with low orient and synthesis/audit pulses" {
     let gs = GearshiftController.new(.Some(.XHigh), .Adaptive)
-    check_effort(mut gs, 1, .None, .Medium, "init_orient")
-    check_effort(mut gs, 2, clean(), .Medium, "early_orient")
+    check_effort(mut gs, 1, .None, .Low, "init_orient")
+    check_effort(mut gs, 2, clean(), .Low, "early_orient")
     check_effort(mut gs, 3, clean(), .XHigh, "synthesis_pivot")
     for step in 4..=7 { check_effort(mut gs, step, clean(), .High, "cruise") }
     check_effort(mut gs, 8, clean(), .XHigh, "periodic_audit")
@@ -28,10 +28,21 @@ test "adaptive cruises high with synthesis and audit pulses" {
     check_effort(mut gs, 11, clean(), .XHigh, "recovery_verify")
     check_effort(mut gs, 12, clean(), .High, "cruise")
     let counts = gs.counts_by_effort()
-    assert counts.lookup("medium") == .Some(2)
+    assert counts.lookup("low") == .Some(2)
     assert counts.lookup("high") == .Some(5)
     assert counts.lookup("xhigh") == .Some(5)
-    assert counts.lookup("low") == .None
+    assert counts.lookup("medium") == .None
+}
+
+test "adaptive holds low during pure read-only inspection then escalates on edit or error" {
+    let gs = GearshiftController.new(.Some(.High), .Adaptive)
+    check_effort(mut gs, 1, .None, .Low, "init_orient")
+    check_effort(mut gs, 2, .Some(StepFeedback { is_read_only_step: true }), .Low, "read_orient")
+    check_effort(mut gs, 3, .Some(StepFeedback { is_read_only_step: true }), .Low, "read_orient")
+    check_effort(mut gs, 4, .Some(StepFeedback { is_read_only_step: true }), .Low, "read_orient")
+    check_effort(mut gs, 5, .Some(StepFeedback { is_read_only_step: true }), .High, "synthesis_pivot")
+    check_effort(mut gs, 6, .Some(StepFeedback { has_error: true, is_test_failure: true }), .High, "escalate_failure")
+    check_effort(mut gs, 7, clean(), .High, "recovery_verify")
 }
 
 test "step level cross provider routing switches between orient and escalate" {

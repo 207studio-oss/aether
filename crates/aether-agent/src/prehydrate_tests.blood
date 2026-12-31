@@ -1,0 +1,27 @@
+namespace aether_agent
+
+test "turn0 prehydrate detects stack, root entries, and prompt-referenced file excerpts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("prehydrate")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        std.sys.Fs.write(std.path.join(root, "pyproject.toml"), std.bytes.of_str("[project]\nname = \"demo\"\n"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "src"))?
+        let py = std.path.join(root, "src/app.py")
+        std.sys.Fs.write(py, std.bytes.of_str("def add(a, b):\n    return a - b\n"))?
+
+        let ctx = build_turn0_context(root, "Fix the bug in `src/app.py:2` where add subtracts instead of adding.")
+        assert ctx.contains("[workspace context]")
+        assert ctx.contains("python (pytest)")
+        assert ctx.contains("pyproject.toml")
+        assert ctx.contains("--- src/app.py (lines 1-2 of 2) ---")
+        assert ctx.contains("2:     return a - b")
+    }
+}
+
+test "turn0 prehydrate ignores empty or missing workspace without failing" {
+    provide { std.sys.Host } {
+        assert build_turn0_context("", "hello") == ""
+        assert build_turn0_context("/nonexistent/path/aether-prehydrate-test", "hello") == ""
+    }
+}

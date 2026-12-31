@@ -10,6 +10,7 @@ pub enum EffortMode {
 pub struct StepFeedback {
     pub has_error: bool = false
     pub is_test_failure: bool = false
+    pub is_read_only_step: bool = false
     pub loop_or_rollback: bool = false
     pub contract_intercept: bool = false
     pub prev_output_tokens: u64 = 0
@@ -95,7 +96,7 @@ priv fn tier_down(ceiling: aether_wire.ReasoningEffort) -> aether_wire.Reasoning
 
 priv fn orient_tier(ceiling: aether_wire.ReasoningEffort) -> aether_wire.ReasoningEffort {
     match ceiling {
-        .Custom { .. } | .XHigh | .High => .Medium,
+        .Custom { .. } | .XHigh | .High | .Medium => .Low,
         _ => .Low,
     }
 }
@@ -127,7 +128,7 @@ pub fn GearshiftController.next_route(mut g: GearshiftController, step: u64, las
     let choice = g.next_effort(step, last)
     let reason = choice.reason.clone()
     let fallback = if g.base_route is .Some(base) { base.clone() } else { ModelRoute { provider: "", model: "", effort: choice.effort.clone() } }
-    let chosen = if reason == "init_orient" || reason == "early_orient" || reason == "cruise" {
+    let chosen = if reason == "init_orient" || reason == "early_orient" || reason == "read_orient" || reason == "cruise" {
         if g.orient_route is .Some(route) { route.clone() } else { fallback }
     } else if reason == "synthesis_pivot" || reason == "escalate_recovery" || reason == "escalate_failure" || reason == "recovery_verify" || reason == "post_impl_audit" || reason == "periodic_audit" {
         if g.escalate_route is .Some(route) { route.clone() } else { fallback }
@@ -183,6 +184,10 @@ pub fn GearshiftController.next_effort(mut g: GearshiftController, step: u64, la
             g.recovery_hold -= 1
             g.steps_since_ceiling = 0
             reason = "recovery_verify"
+        } else if fb.is_read_only_step && g.steps_since_ceiling < 4 {
+            g.steps_since_ceiling += 1
+            chosen = .Low
+            reason = "read_orient"
         } else if step == 2 {
             g.steps_since_ceiling += 1
             chosen = orient_tier(ceil)

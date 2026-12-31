@@ -375,3 +375,44 @@ test "folding forty thousand diagnostic lines stays linear" {
         assert folded.contains("more diagnostic lines exceed")
     }
 }
+
+test "pytest, go test, js/ts compactors and rg exit=2 vs exit=1 distinction" {
+    provide { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.sys.Host } {
+        let rg_err = compact_shell_output("rg [unclosed", std.bytes.of_str("regex parse error"), 2)
+        assert rg_err.contains("exit=2")
+        assert rg_err.contains("not zero matches")
+        assert compact_shell_output("rg nope", std.bytes.of_str(""), 1) == "[rg: 0 matches (exit=1)]"
+
+        let py_log = ""
+        for i in 0..300 { py_log.push("collecting item $i ...\n") }
+        py_log.push("___ test_bad_names ___\n")
+        py_log.push("File \"pylint/checkers/base/name_checker/checker.py\", line 412, in _check_name\n")
+        py_log.push("E   AssertionError: expected regex match\n")
+        py_log.push("FAILED tests/test_name.py::test_bad_names\n")
+        py_log.push("=== 1 failed, 20 passed in 1.2s ===\n")
+        let py_out = compact_shell_output("pytest tests/test_name.py", std.bytes.of_str(py_log), 1)
+        assert py_out.starts_with("[pytest compacted:")
+        assert py_out.contains("FAILED tests/test_name.py::test_bad_names")
+        assert py_out.contains("AssertionError: expected regex match")
+        assert py_out.len() < py_log.len()
+
+        let go_log = ""
+        for i in 0..300 { go_log.push("ok  example.com/pkg$i 0.01s\n") }
+        go_log.push("--- FAIL: TestForth (0.00s)\n")
+        go_log.push("    forth_test.go:42: expected 5, got 3\n")
+        go_log.push("FAIL\texample.com/forth\t0.02s\n")
+        let go_out = compact_shell_output("go test ./...", std.bytes.of_str(go_log), 1)
+        assert go_out.starts_with("[go test compacted:")
+        assert go_out.contains("--- FAIL: TestForth")
+        assert go_out.contains("forth_test.go:42")
+
+        let ts_log = ""
+        for i in 0..300 { ts_log.push("PASS src/unit_$i.test.ts\n") }
+        ts_log.push("FAIL src/app.test.ts\n")
+        ts_log.push("src/app.ts(10,5): error TS2322: Type 'string' is not assignable to type 'number'.\n")
+        let ts_out = compact_shell_output("vitest run", std.bytes.of_str(ts_log), 1)
+        assert ts_out.starts_with("[js/ts compacted:")
+        assert ts_out.contains("FAIL src/app.test.ts")
+        assert ts_out.contains("error TS2322")
+    }
+}
