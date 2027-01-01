@@ -527,6 +527,7 @@ priv fn execute_run(paths: aether_rpc.AppPaths, args: RunArgs, plan: RunPlan, st
         prompt: plan.prompt.clone(),
         media: plan.media.clone(),
         receipt_cache: receipt_client(paths, args.receipt_cache),
+        enable_delegate: args.enable_delegate,
     }
     let outcome: Result<str, aether_agent.TurnError> = drive_run(mut agent, turn, progress, stores, executor)
     let failure: Option<str> = match outcome {

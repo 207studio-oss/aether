@@ -224,24 +224,67 @@ priv fn extract_prompt_and_sibling_excerpts(workspace: str, user_prompt: str, ra
 }
 
 priv fn list_small_src_files(workspace: str, top_names: Vec<str>) -> str needs { std.sys.Fs } {
-    if top_names.len() > 12 { return "" }
     let extras: Vec<str> = []
     for sub in ["src", "lib", "tests"] {
         if !top_names.contains(sub) { continue }
         let sub_path = std.path.join_in(std.path.host_flavor(), workspace, sub)
         let entries = try { std.sys.Fs.list(sub_path)? } catch { std.sys.IoError { .. } => continue }
         let names: Vec<str> = []
+        let subdirs: Vec<str> = []
         for e in entries {
-            if !is_ignored_top_entry(e.name) && names.len() < 12 {
+            if is_ignored_top_entry(e.name) { continue }
+            if names.len() < 12 {
                 names.push(if e.kind == .Dir { "${e.name}/" } else { e.name.clone() })
+            }
+            if e.kind == .Dir && sub == "src" && subdirs.len() < 6 {
+                subdirs.push(e.name.clone())
             }
         }
         names.sort()
         if !names.is_empty() {
             extras.push("$sub/: ${std.text.join(names, ", ")}")
         }
+        subdirs.sort()
+        for child in subdirs {
+            let child_path = std.path.join_in(std.path.host_flavor(), sub_path, child)
+            let centries = try { std.sys.Fs.list(child_path)? } catch { std.sys.IoError { .. } => continue }
+            let cnames: Vec<str> = []
+            for ce in centries {
+                if !is_ignored_top_entry(ce.name) && cnames.len() < 8 {
+                    cnames.push(if ce.kind == .Dir { "${ce.name}/" } else { ce.name.clone() })
+                }
+            }
+            cnames.sort()
+            if !cnames.is_empty() {
+                extras.push("src/$child/: ${std.text.join(cnames, ", ")}")
+            }
+        }
     }
     std.text.join(extras, "\n")
+}
+
+priv fn read_package_scripts(workspace: str, top_names: Vec<str>) -> str needs { std.sys.Fs } {
+    if !top_names.contains("package.json") { return "" }
+    let full = std.path.join_in(std.path.host_flavor(), workspace, "package.json")
+    let meta = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => return "" }
+    if meta.kind != .File || meta.len == 0 || meta.len > 32768 { return "" }
+    let raw = try { std.sys.Fs.read_text(full)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return "",
+    }
+    let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return "" }
+    let .Some(scripts) = parsed.get_view("scripts") else { return "" }
+    let .Object { keys, values } = scripts else { return "" }
+    let parts: Vec<str> = []
+    for i in 0..std.num.min(keys.len(), 8) {
+        let k = keys[i]
+        if values[i].as_str() is .Some(cmd) {
+            parts.push("$k=`${take_chars(cmd, 40)}`")
+        } else {
+            parts.push(k.clone())
+        }
+    }
+    if parts.is_empty() { return "" }
+    "package.json scripts: ${std.text.join(parts, ", ")}"
 }
 
 priv fn is_ascii_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
@@ -418,15 +461,19 @@ pub fn build_turn0_context(workspace: str, user_prompt: str) -> str needs { std.
     let more_note = if display.len() > MAX_TOP_ENTRIES { " (+${display.len() - MAX_TOP_ENTRIES} more)" } else { "" }
 
     let lines: Vec<str> = []
-    let stack = detect_stack(raw_names.clone())
+    let stack = detect_stack(raw_names)
     let branch = read_git_branch(workspace)
-    let header = "[workspace context]"
+    let resolved_cwd: str = try { std.sys.Fs.resolve(workspace)? } catch { std.sys.IoError { .. } => workspace.clone() }
+    let header = "[workspace context] cwd=$resolved_cwd"
     if !stack.is_empty() { header.push(" stack=$stack") }
     if !branch.is_empty() { header.push(" git=$branch") }
     lines.push(header)
     lines.push("root: ${std.text.join(capped_display, ", ")}$more_note")
 
-    let sub_listing = list_small_src_files(workspace, raw_names.clone())
+    let pkg_scripts = read_package_scripts(workspace, raw_names)
+    if !pkg_scripts.is_empty() { lines.push(pkg_scripts) }
+
+    let sub_listing = list_small_src_files(workspace, raw_names)
     if !sub_listing.is_empty() { lines.push(sub_listing) }
 
     let excerpts = extract_prompt_and_sibling_excerpts(workspace, user_prompt, raw_names)

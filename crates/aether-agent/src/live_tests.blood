@@ -31,6 +31,7 @@ priv struct Plan {
     compaction: aether_core.CompactionPolicy = aether_core.CompactionPolicy {}
     detach_after_s: Option<u64> = .None
     cancel_after_ms: Option<u64> = .None
+    enable_delegate: bool = false
 }
 
 priv struct Seen {
@@ -293,6 +294,7 @@ priv fn drive_plan(fx: Fixture, plan: Plan, script: std.sync.Shared<std.sync.Mut
         prompt: plan.prompt.clone(),
         media: [],
         receipt_cache: .Some(aether_supervisor.ReceiptCacheClient.new(cache_dir, .None)),
+        enable_delegate: plan.enable_delegate,
     }
     let cancel_at = cancel_deadline(plan.cancel_after_ms)
     let started = std.sys.Clock.now()
@@ -404,7 +406,7 @@ test "hosted turn drives ctx checkpoint and rewind on the shared session tree" {
         defer std.r#test.TempDir.close_quiet(move temp)
         let fx = fixture(temp.path())?
         let replies: Vec<Reply> = [calls("c1", "ctx", "{\"op\":\"checkpoint\",\"label\":\"base\"}"), shell("c2", "echo BRANCH_NOISE"), calls("c3", "ctx", "{\"op\":\"rewind\",\"target\":\"base\",\"note\":\"REWIND_NOTE\"}"), says("rewound")]
-        let .Some(seen) = run_plan(fx, Plan { prompt: "explore", replies, keys: ["key-a"], checks: [] })? else {
+        let .Some(seen) = run_plan(fx, Plan { prompt: "explore", replies, keys: ["key-a"], checks: [], enable_delegate: true })? else {
             assert false
             return
         }
@@ -737,7 +739,7 @@ test "hosted delegate enforces read-only policy hides delegate in subagent and r
             when_req("INSPECT_RO", says_with_usage("ro-findings", 1000, 200, 600, 80)),
             says_with_usage("coord-done", 500, 100, 200, 30),
         ]
-        let .Some(seen) = run_plan(fx, Plan { prompt: "explore", replies, keys: ["key-a"], checks: [] })? else {
+        let .Some(seen) = run_plan(fx, Plan { prompt: "explore", replies, keys: ["key-a"], checks: [], enable_delegate: true })? else {
             assert false
             return
         }
@@ -778,7 +780,7 @@ test "hosted parallel delegates write disjoint files concurrently without false 
             when_req("WRITER_B", says_with_usage("wrote-b", 400, 60, 100, 20)),
             says_with_usage("merged-done", 600, 90, 200, 30),
         ]
-        let .Some(seen) = run_plan(fx, Plan { prompt: "parallel build", replies, keys: ["key-a"], checks: [] })? else {
+        let .Some(seen) = run_plan(fx, Plan { prompt: "parallel build", replies, keys: ["key-a"], checks: [], enable_delegate: true })? else {
             assert false
             return
         }

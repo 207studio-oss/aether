@@ -396,6 +396,9 @@ test "pytest, go test, js/ts compactors and rg exit=2 vs exit=1 distinction" {
         assert py_out.contains("AssertionError: expected regex match")
         assert py_out.len() < py_log.len()
 
+        let py_diag = compact_shell_output("python3 - <<'PY'\nprint('ok')\nPY", std.bytes.of_str(py_log), 0)
+        assert !py_diag.starts_with("[pytest compacted:")
+
         let go_log = ""
         for i in 0..300 { go_log.push("ok  example.com/pkg$i 0.01s\n") }
         go_log.push("--- FAIL: TestForth (0.00s)\n")

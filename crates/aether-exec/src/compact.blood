@@ -154,7 +154,7 @@ priv fn is_exact_audit_command(cmd: str) -> bool {
 }
 
 priv fn is_python_test_cmd(trimmed: str) -> bool {
-    trimmed.contains("pytest") || trimmed.contains("unittest") || trimmed.starts_with("python ") || trimmed.starts_with("python3 ")
+    trimmed.contains("pytest") || trimmed.contains("unittest")
 }
 
 priv fn is_go_test_cmd(trimmed: str) -> bool {

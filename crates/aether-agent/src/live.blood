@@ -535,6 +535,7 @@ pub struct HostedTurn {
     pub prompt: str
     pub media: Vec<aether_agent.MediaBlock>
     pub receipt_cache: Option<aether_supervisor.ReceiptCacheClient> = .None
+    pub enable_delegate: bool = false
 }
 
 pub bundle HostedEffects = {
@@ -567,17 +568,32 @@ pub fn run_hosted_turn(
 ) -> str needs { HostedEffects } fails { aether_agent.TurnError } {
     let hub = WireHub.new()
     defer release_wire_hub(move hub)
-    let outcome = provide {
-        Wire.Live(std.sync.Shared.share(hub), turn.client),
-        Session.Tree(std.sync.Shared.share(tree), std.sync.Shared.share(task_state)),
-        Tools.Hosted(std.sync.Shared.share(executor), std.sync.Shared.share(hub), turn.client),
-        Runner.Live(std.sync.Shared.share(executor), std.sync.Shared.share(task_state), turn.receipt_cache),
-        aether_exec.services.SessionOps.Tree(std.sync.Shared.share(tree)),
-        aether_exec.services.TaskJournal.Ledger(std.sync.Shared.share(task_state)),
-        aether_exec.services.ReceiptLedger.Durable(std.sync.Shared.share(receipts)),
-        aether_exec.services.Seatbelt.Live,
-    } {
-        drive_wired(mut agent, turn, hub)
+    let outcome = if turn.enable_delegate {
+        provide {
+            Wire.Live(std.sync.Shared.share(hub), turn.client),
+            Session.Tree(std.sync.Shared.share(tree), std.sync.Shared.share(task_state)),
+            Tools.Hosted(std.sync.Shared.share(executor), std.sync.Shared.share(hub), turn.client),
+            Runner.Live(std.sync.Shared.share(executor), std.sync.Shared.share(task_state), turn.receipt_cache),
+            aether_exec.services.SessionOps.Tree(std.sync.Shared.share(tree)),
+            aether_exec.services.TaskJournal.Ledger(std.sync.Shared.share(task_state)),
+            aether_exec.services.ReceiptLedger.Durable(std.sync.Shared.share(receipts)),
+            aether_exec.services.Seatbelt.Live,
+        } {
+            drive_wired(mut agent, turn, hub)
+        }
+    } else {
+        provide {
+            Wire.Live(std.sync.Shared.share(hub), turn.client),
+            Session.Tree(std.sync.Shared.share(tree), std.sync.Shared.share(task_state)),
+            Tools.Exec(std.sync.Shared.share(executor)),
+            Runner.Live(std.sync.Shared.share(executor), std.sync.Shared.share(task_state), turn.receipt_cache),
+            aether_exec.services.SessionOps.Tree(std.sync.Shared.share(tree)),
+            aether_exec.services.TaskJournal.Ledger(std.sync.Shared.share(task_state)),
+            aether_exec.services.ReceiptLedger.Durable(std.sync.Shared.share(receipts)),
+            aether_exec.services.Seatbelt.Live,
+        } {
+            drive_wired(mut agent, turn, hub)
+        }
     }
     match outcome {
         .Ok(answer) => answer.clone(),

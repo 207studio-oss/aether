@@ -5,7 +5,7 @@ pub const TURN_CANCEL_UNCONFIRMED_PREFIX: str = "turn cancellation unconfirmed: 
 pub const TURN_LOOP_DETECTED_PREFIX: str = "loop_detected"
 pub const MAX_STREAM_RETRY_WAIT_MS: u64 = 600000
 
-const CRITIC_TIMEOUT_S: u64 = 30
+const CRITIC_TIMEOUT_S: u64 = 90
 const CRITIC_LIMIT_BYTES: u64 = 1500
 const CRITIC_SYSTEM_PROMPT: str = "You are a strict verification critic. Reply with PASS if the agent completed the goal and observed verification, or FAIL: <concise reason>."
 
@@ -480,6 +480,10 @@ priv fn collect_critic_evidence(workspace: str, st: TurnState) -> str needs { st
     if !st.last_verify_summary.is_empty() {
         parts.push("Last verification: ${st.last_verify_summary}")
     }
+    let status_short = run_git_capture(workspace, ["status", "--short"])
+    if !status_short.is_empty() {
+        parts.push("git status --short:\n${take_chars(status_short, 600)}")
+    }
     let stat = run_git_capture(workspace, ["diff", "--stat"])
     if !stat.is_empty() {
         parts.push("git diff --stat:\n${take_chars(stat, 800)}")
@@ -506,7 +510,7 @@ priv fn run_critic_check(route: CriticRoute, cfg: AgentConfig, user_prompt: str,
         system_prompt: CRITIC_SYSTEM_PROMPT.clone(),
         messages: [aether_core.Message.user_text(body)],
         tools,
-        max_tokens: .Some(300),
+        max_tokens: .Some(1200),
         cache_ttl: cfg.cache_ttl.clone(),
         service_tier: cfg.service_tier.clone(),
     }

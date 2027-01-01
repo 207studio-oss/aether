@@ -135,14 +135,18 @@ test "openai_responses_classifies_overloaded_sse_error_as_503" {
 
 test "openai_responses_serializes_and_decodes_custom_freeform_apply_patch_for_gpt5_and_gpt6" {
     let raw_patch = "*** Begin Patch\n*** Update File: a.rs\n@@\n-let x = 1;\n+let x = 2;\n*** End Patch"
+    let raw_cmd = "printf 'hi'\nwc -l a.rs"
     let call_args = aether_wire.jv.object([("patch", aether_wire.jv.string(raw_patch))])
+    let exec_args = aether_wire.jv.object([("cmd", aether_wire.jv.string(raw_cmd))])
     let messages: Vec<aether_core.Message> = [
         aether_core.Message.user_text("edit a.rs"),
         aether_core.Message.assistant_blocks([
             aether_core.ContentBlock.ToolUse { call: aether_core.ToolCall { id: "call_p1", name: "apply_patch", arguments: call_args } },
+            aether_core.ContentBlock.ToolUse { call: aether_core.ToolCall { id: "call_e1", name: "exec", arguments: exec_args } },
         ]),
         aether_core.Message.tool_results([
             aether_core.ToolResult { tool_call_id: "call_p1", name: "apply_patch", output: "Success", is_error: false },
+            aether_core.ToolResult { tool_call_id: "call_e1", name: "exec", output: "hi", is_error: false },
         ]),
     ]
     let tools = aether_core.builtin_tools()
@@ -152,16 +156,22 @@ test "openai_responses_serializes_and_decodes_custom_freeform_apply_patch_for_gp
         messages: messages.clone(),
         tools: tools.clone(),
     })?
-    assert test_str(body6, "tools.0.type") == "function"
+    assert test_str(body6, "tools.0.type") == "custom"
     assert test_str(body6, "tools.0.name") == "exec"
+    assert test_str(body6, "tools.0.format.type") == "text"
     assert test_str(body6, "tools.1.type") == "custom"
     assert test_str(body6, "tools.1.name") == "apply_patch"
     assert test_str(body6, "tools.1.format.type") == "text"
     assert test_str(body6, "input.1.type") == "custom_tool_call"
     assert test_str(body6, "input.1.call_id") == "call_p1"
     assert test_str(body6, "input.1.input") == raw_patch
-    assert test_str(body6, "input.2.type") == "custom_tool_call_output"
-    assert test_str(body6, "input.2.call_id") == "call_p1"
+    assert test_str(body6, "input.2.type") == "custom_tool_call"
+    assert test_str(body6, "input.2.call_id") == "call_e1"
+    assert test_str(body6, "input.2.input") == raw_cmd
+    assert test_str(body6, "input.3.type") == "custom_tool_call_output"
+    assert test_str(body6, "input.3.call_id") == "call_p1"
+    assert test_str(body6, "input.4.type") == "custom_tool_call_output"
+    assert test_str(body6, "input.4.call_id") == "call_e1"
 
     let body4 = test_wire_body(.OpenAiResponses, CompletionRequest {
         model: "gpt-4.1",
@@ -169,9 +179,11 @@ test "openai_responses_serializes_and_decodes_custom_freeform_apply_patch_for_gp
         messages,
         tools,
     })?
+    assert test_str(body4, "tools.0.type") == "function"
     assert test_str(body4, "tools.1.type") == "function"
     assert test_str(body4, "input.1.type") == "function_call"
-    assert test_str(body4, "input.2.type") == "function_call_output"
+    assert test_str(body4, "input.2.type") == "function_call"
+    assert test_str(body4, "input.3.type") == "function_call_output"
 
     let stream = aether_wire.openai_responses.OpenAiResponsesStream.new()
     let frames: Vec<SseFrame> = [
@@ -179,6 +191,10 @@ test "openai_responses_serializes_and_decodes_custom_freeform_apply_patch_for_gp
         test_frame("response.custom_tool_call_input.delta", r#"{"item_id":"ctc_1","delta":"*** Begin Patch\n"}"#),
         test_frame("response.custom_tool_call_input.delta", r#"{"item_id":"ctc_1","delta":"*** End Patch"}"#),
         test_frame("response.custom_tool_call_input.done", r#"{"item_id":"ctc_1","input":"*** Begin Patch\n*** End Patch"}"#),
+        test_frame("response.output_item.added", r#"{"item":{"id":"ctc_2","type":"custom_tool_call","call_id":"call_c2","name":"exec"}}"#),
+        test_frame("response.custom_tool_call_input.done", r#"{"item_id":"ctc_2","input":"echo ok\nls -la"}"#),
+        test_frame("response.output_item.added", r#"{"item":{"id":"ctc_3","type":"custom_tool_call","call_id":"call_c3","name":"exec"}}"#),
+        test_frame("response.custom_tool_call_input.done", r#"{"item_id":"ctc_3","input":"{\"cmd\":\"pwd\",\"timeout_s\":30}"}"#),
         test_frame("response.completed", r#"{"response":{"usage":{"input_tokens":200,"output_tokens":15,"input_tokens_details":{"cached_tokens":100}}}}"#),
     ]
     let out: Vec<StreamEvent> = []
@@ -186,5 +202,8 @@ test "openai_responses_serializes_and_decodes_custom_freeform_apply_patch_for_gp
         for e in stream.decode(f)? { out.push(e.clone()) }
     }
     let expected_args = aether_wire.jv.object([("patch", aether_wire.jv.string("*** Begin Patch\n*** End Patch"))])
+    let expected_exec = aether_wire.jv.object([("cmd", aether_wire.jv.string("echo ok\nls -la"))])
     assert out.contains(.ToolCall { call: aether_core.ToolCall { id: "call_c1", name: "apply_patch", arguments: expected_args } })
+    assert out.contains(.ToolCall { call: aether_core.ToolCall { id: "call_c2", name: "exec", arguments: expected_exec } })
+    assert out.contains(test_tool_call("call_c3", "exec", r#"{"cmd":"pwd","timeout_s":30}"#))
 }
