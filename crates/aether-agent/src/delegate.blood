@@ -1,0 +1,128 @@
+namespace aether_agent
+
+@derive(std.Eq)
+pub struct DelegateRequest {
+    pub call_id: str
+    pub task: str
+    pub read_only: bool
+    pub write_paths: Vec<str>
+}
+
+@derive(std.Eq)
+pub struct DelegateOutcome {
+    pub call_id: str
+    pub output: str
+    pub is_error: bool
+    pub usage: aether_core.Usage
+    pub turns: u64
+    pub wall_s: f64
+    pub mutated: bool
+}
+
+priv fn normalize_rel_path(raw: str) -> str {
+    let s = raw.trim().replace("\\", "/")
+    while s.starts_with("./") { s = s[2..s.len()].clone() }
+    while s.len() > 1 && s.ends_with("/") { s = s[0..s.len() - 1].clone() }
+    s
+}
+
+priv fn paths_overlap(a: str, b: str) -> bool {
+    if a == b || a == "." || b == "." || a.is_empty() || b.is_empty() { return true }
+    if a.starts_with("$b/") || b.starts_with("$a/") { return true }
+    false
+}
+
+pub fn parse_delegate_request(call: aether_core.ToolCall) -> Result<DelegateRequest, str> {
+    let task: str = match call.arguments.get_view("task") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.trim().clone(),
+            .None => return .Err("delegate: `task` must be a string"),
+        },
+        .None => return .Err("delegate: missing required field `task`"),
+    }
+    if task.is_empty() { return .Err("delegate: `task` must be non-empty") }
+
+    let write_paths: Vec<str> = []
+    if call.arguments.get_view("write_paths") is .Some(vp) {
+        if vp is .List { items } {
+            for i in 0..items.len() {
+                if items[i].as_str() is .Some(raw) {
+                    let norm = normalize_rel_path(raw)
+                    if !norm.is_empty() && !write_paths.contains(norm) { write_paths.push(norm) }
+                } else {
+                    return .Err("delegate: every entry in `write_paths` must be a string")
+                }
+            }
+        } else if !vp.is_null() {
+            return .Err("delegate: `write_paths` must be an array of strings")
+        }
+    }
+
+    let read_only: bool = match call.arguments.get_view("read_only") {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => if v.is_null() { write_paths.is_empty() } else { return .Err("delegate: `read_only` must be a boolean") },
+        },
+        .None => write_paths.is_empty(),
+    }
+    if read_only && !write_paths.is_empty() {
+        return .Err("delegate: `read_only: true` cannot be combined with `write_paths`")
+    }
+    .Ok(DelegateRequest { call_id: call.id.clone(), task, read_only, write_paths })
+}
+
+pub fn can_parallelize_delegates(batch: [DelegateRequest]) -> bool {
+    if batch.len() <= 1 { return true }
+    let any_read = false
+    let any_write = false
+    for i in 0..batch.len() {
+        if batch[i].read_only {
+            any_read = true
+        } else {
+            any_write = true
+            if batch[i].write_paths.is_empty() { return false }
+        }
+    }
+    if any_read && any_write { return false }
+    if !any_write { return true }
+    for i in 0..batch.len() {
+        for j in (i + 1)..batch.len() {
+            for pa in batch[i].write_paths {
+                for pb in batch[j].write_paths {
+                    if paths_overlap(pa, pb) { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+pub fn build_subagent_prompt(req: DelegateRequest) -> str {
+    if req.read_only {
+        return "[subagent: read-only explorer]\nInspect the workspace directly and return concise, exact findings (file paths, line numbers, symbols, root causes). Do not modify files.\n\nTask:\n${req.task}"
+    }
+    if !req.write_paths.is_empty() {
+        let owned = std.text.join(req.write_paths, ", ")
+        return "[subagent: scoped writer | owned write_paths: $owned]\nEdit ONLY the owned paths above (you may read any workspace file and run targeted checks/tests). Return a concise summary of exact edits and observed test results.\n\nTask:\n${req.task}"
+    }
+    "[subagent: worker]\nComplete the task directly and return a concise summary of exact edits and observed test results.\n\nTask:\n${req.task}"
+}
+
+pub fn format_delegate_result(outcome: DelegateOutcome) -> str {
+    let status = if outcome.is_error { "error" } else { "ok" }
+    let total_in = outcome.usage.input_tokens + outcome.usage.cache_read_tokens
+    let out: str = "[delegate $status turns=${outcome.turns} wall="
+    std.text.push_f64_ties_even(mut out, outcome.wall_s, 1)
+    out.push("s in=")
+    std.text.push_f64_ties_even(mut out, total_in.to_f64() / 1000.0, 1)
+    out.push("k out=")
+    out.push(std.text.show(outcome.usage.output_tokens))
+    if outcome.usage.reasoning_tokens > 0 {
+        out.push(" (reasoning=")
+        out.push(std.text.show(outcome.usage.reasoning_tokens))
+        out.push(")")
+    }
+    out.push("]\n")
+    out.push(outcome.output)
+    out
+}

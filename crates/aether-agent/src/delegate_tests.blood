@@ -1,0 +1,53 @@
+namespace aether_agent
+
+priv fn dcall(id: str, json_args: str) -> aether_core.ToolCall {
+    aether_core.ToolCall { id: id.clone(), name: "delegate", arguments: std.json.Value.parse(json_args) ?? .Null }
+}
+
+test "delegate request parsing defaults to read-only when write_paths omitted" {
+    let r1 = parse_delegate_request(dcall("1", r#"{"task":"inspect parsers"}"#))
+    assert r1 is .Ok(req) && req.read_only && req.write_paths.is_empty()
+
+    let r2 = parse_delegate_request(dcall("2", r#"{"task":"write utils","write_paths":["./src/a.ts","src/b.ts/"]}"#))
+    assert r2 is .Ok(req) && !req.read_only && req.write_paths == ["src/a.ts", "src/b.ts"]
+
+    let r3 = parse_delegate_request(dcall("3", r#"{"task":"bad","read_only":true,"write_paths":["a.ts"]}"#))
+    assert r3.is_err()
+
+    let r4 = parse_delegate_request(dcall("4", r#"{"task":"   "}"#))
+    assert r4.is_err()
+}
+
+test "delegate wave scheduler parallelizes read-only and disjoint writers and serializes conflicts" {
+    let ro1 = DelegateRequest { call_id: "1", task: "a", read_only: true, write_paths: [] }
+    let ro2 = DelegateRequest { call_id: "2", task: "b", read_only: true, write_paths: [] }
+    assert can_parallelize_delegates([ro1.clone(), ro2])
+
+    let w1 = DelegateRequest { call_id: "3", task: "c", read_only: false, write_paths: ["src/lib/a.ts", "src/lib/b.ts"] }
+    let w2 = DelegateRequest { call_id: "4", task: "d", read_only: false, write_paths: ["src/components/Form.tsx"] }
+    let w3 = DelegateRequest { call_id: "5", task: "e", read_only: false, write_paths: ["src/lib"] }
+    let w_open = DelegateRequest { call_id: "6", task: "f", read_only: false, write_paths: [] }
+
+    assert can_parallelize_delegates([w1.clone(), w2])
+    assert !can_parallelize_delegates([w1.clone(), w3])
+    assert !can_parallelize_delegates([ro1, w1.clone()])
+    assert !can_parallelize_delegates([w1, w_open])
+}
+
+test "delegate formatting and prompt framing surface usage and owned paths" {
+    let req = DelegateRequest { call_id: "1", task: "implement parser", read_only: false, write_paths: ["src/a.ts", "src/b.ts"] }
+    let prompt = build_subagent_prompt(req)
+    assert prompt.contains("owned write_paths: src/a.ts, src/b.ts")
+    assert prompt.contains("implement parser")
+
+    let out = format_delegate_result(DelegateOutcome {
+        call_id: "1",
+        output: "Done",
+        is_error: false,
+        usage: aether_core.Usage { input_tokens: 2000, output_tokens: 500, reasoning_tokens: 180, cache_read_tokens: 8000, cache_write_tokens: 0 },
+        turns: 3,
+        wall_s: 12.5,
+        mutated: true,
+    })
+    assert out == "[delegate ok turns=3 wall=12.5s in=10.0k out=500 (reasoning=180)]\nDone"
+}

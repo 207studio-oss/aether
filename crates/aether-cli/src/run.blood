@@ -53,8 +53,14 @@ priv fn Progress.report(mut p: Progress, line: str) needs { ProgressHost } {
 }
 
 pub fn command_preview(arguments: std.json.Value) -> str {
-    let .Some(value) = arguments.get_view("cmd") else { return "" }
-    let .Some(cmd) = value.as_str() else { return "" }
+    let cmd: str = match arguments.get_view("cmd") {
+        .Some(v) => v.as_str() ?? "",
+        .None => match arguments.get_view("task") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        },
+    }
+    if cmd.is_empty() { return "" }
     let lines: Vec<str> = cmd.lines()
     if lines.is_empty() { return "" }
     aether_agent.take_chars(lines[0], 80)

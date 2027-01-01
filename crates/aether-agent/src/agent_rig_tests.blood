@@ -292,6 +292,21 @@ pub layer Wire.Rig(move state: std.sync.Shared<std.sync.Mutex<RigState>>): Wire,
         for call in calls { results.push(rig_run_call(options.workspace, call)) }
         aether_exec.executor.BatchOutcome { results, cancelled: false, termination_confirmed: true, full_tree_verified: true, termination_scope: .NoSubprocess, unconfirmed_reasons: reasons }
     }
+    fn run_delegates(move requests: Vec<DelegateRequest>, cfg: AgentConfig, effort_mode: EffortMode) -> Vec<DelegateOutcome> {
+        let out: Vec<DelegateOutcome> = []
+        for req in requests {
+            out.push(DelegateOutcome {
+                call_id: req.call_id.clone(),
+                output: "rig-delegate:${req.task}",
+                is_error: false,
+                usage: aether_core.Usage {},
+                turns: 1,
+                wall_s: 0.0,
+                mutated: !req.read_only,
+            })
+        }
+        out
+    }
 
     fn is_cancelled() -> bool { false }
     fn sleep_unless_cancelled(ms: u64) -> bool {

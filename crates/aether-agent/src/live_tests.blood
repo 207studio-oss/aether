@@ -3,6 +3,8 @@ namespace aether_agent.live
 priv struct Reply {
     wire: str
     hold: bool = false
+    when: str = ""
+    used: bool = false
 }
 
 priv struct Script {
@@ -41,6 +43,8 @@ priv struct Seen {
     receipts: u64
     elapsed_ms: u64
     cached_receipts: u64
+    usage: aether_core.Usage
+    cost_usd: f64
 }
 
 priv layer Frontend.Probe(move script: std.sync.Shared<std.sync.Mutex<Script>>, cancel_at: u64): aether_agent.Frontend needs { std.sys.Clock } {
@@ -78,8 +82,21 @@ priv fn says(text: str) -> Reply {
     sse("{\"choices\":[{\"delta\":{\"content\":${quoted(text)}},\"finish_reason\":\"stop\"}]}")
 }
 
+priv fn says_with_usage(text: str, prompt_tok: u64, completion_tok: u64, cached_tok: u64, reasoning_tok: u64) -> Reply {
+    sse("{\"choices\":[{\"delta\":{\"content\":${quoted(text)}},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":$prompt_tok,\"completion_tokens\":$completion_tok,\"prompt_tokens_details\":{\"cached_tokens\":$cached_tok},\"completion_tokens_details\":{\"reasoning_tokens\":$reasoning_tok}}}")
+}
+
+priv fn when_req(needle: str, move r: Reply) -> Reply {
+    r.when = needle.clone()
+    r
+}
+
 priv fn calls(id: str, name: str, arguments: str) -> Reply {
     sse("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":${quoted(id)},\"function\":{\"name\":${quoted(name)},\"arguments\":${quoted(arguments)}}}]},\"finish_reason\":\"tool_calls\"}]}")
+}
+
+priv fn two_calls(id1: str, name1: str, args1: str, id2: str, name2: str, args2: str) -> Reply {
+    sse("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":${quoted(id1)},\"function\":{\"name\":${quoted(name1)},\"arguments\":${quoted(args1)}}},{\"index\":1,\"id\":${quoted(id2)},\"function\":{\"name\":${quoted(name2)},\"arguments\":${quoted(args2)}}}]},\"finish_reason\":\"tool_calls\"}]}")
 }
 
 priv fn shell(id: str, cmd: str) -> Reply {
@@ -125,8 +142,18 @@ priv fn read_request(peer: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock 
 
 priv fn next_reply(mut s: Script, request: str) -> Reply {
     s.requests.push(request.clone())
+    for i in 0..s.replies.len() {
+        if !s.replies[i].used && !s.replies[i].when.is_empty() && request.contains(s.replies[i].when) {
+            s.replies[i].used = true
+            return s.replies[i].clone()
+        }
+    }
+    while s.at < s.replies.len() && (s.replies[s.at].used || !s.replies[s.at].when.is_empty()) {
+        s.at += 1
+    }
     if s.at >= s.replies.len() { return says("out of script") }
     let at = s.at
+    s.replies[at].used = true
     s.at += 1
     s.replies[at].clone()
 }
@@ -289,7 +316,8 @@ priv fn drive_plan(fx: Fixture, plan: Plan, script: std.sync.Shared<std.sync.Mut
     let events = std.sync.Shared.with_mutex(script, { mut s => s.events.clone() })
     let transcript = std.sync.Shared.with_mutex(tree, { mut t => transcript_of(t) })
     let stored = std.sync.Shared.with_mutex(receipts, { mut l => l.len() })
-    Seen { answer, failure, requests, events, transcript, ledger: aether_core.TaskState.load(fx.ledger_path)?, receipts: stored, elapsed_ms, cached_receipts }
+    let meter = agent.meter()
+    Seen { answer, failure, requests, events, transcript, ledger: aether_core.TaskState.load(fx.ledger_path)?, receipts: stored, elapsed_ms, cached_receipts, usage: meter.cumulative, cost_usd: meter.estimated_cost_usd() }
 }
 
 priv bundle LoopbackNet = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup }
@@ -695,4 +723,74 @@ priv fn finished_job(jobs: str, id: str) needs { std.sys.Fs } fails { aether_exe
     std.sys.Fs.make_dir_all(jobs)?
     let record = aether_exec.job_client.AsyncJobRecord { id: id.clone(), cmd: "true", cwd: "/", state: .Done, started_unix_ms: 1, exit_code: .Some(0), log_path: "log" }
     aether_exec.job_client.save_job_record(jobs, id, record)?
+}
+
+test "hosted delegate enforces read-only policy hides delegate in subagent and rolls up usage" {
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
+        let temp = std.r#test.TempDir.with_prefix("agent-live-delegate-ro")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let fx = fixture(temp.path())?
+        std.sys.write_text(std.path.join(fx.workspace, "note.txt"), "secret-value")?
+        let replies: Vec<Reply> = [
+            calls("d1", "delegate", "{\"task\":\"INSPECT_RO read note.txt and try writing\",\"read_only\":true}"),
+            when_req("INSPECT_RO", calls("s1", "patch", "{\"op\":\"write\",\"path\":\"blocked.txt\",\"content\":\"nope\"}")),
+            when_req("INSPECT_RO", says_with_usage("ro-findings", 1000, 200, 600, 80)),
+            says_with_usage("coord-done", 500, 100, 200, 30),
+        ]
+        let .Some(seen) = run_plan(fx, Plan { prompt: "explore", replies, keys: ["key-a"], checks: [] })? else {
+            assert false
+            return
+        }
+        assert seen.failure == ""
+        assert seen.answer == "coord-done"
+        assert !std.sys.Fs.exists(std.path.join(fx.workspace, "blocked.txt"))?
+        assert seen.requests.len() == 4
+        assert seen.requests[0].contains("\"name\":\"delegate\"")
+        assert seen.requests[0].contains("Parallel subagents:")
+        assert !seen.requests[1].contains("\"name\":\"delegate\"")
+        assert !seen.requests[1].contains("Parallel subagents:")
+        assert seen.requests[2].contains("read-only mutation denied")
+        assert seen.requests[3].contains("[delegate ok turns=2")
+        assert seen.requests[3].contains("ro-findings")
+        assert seen.usage.input_tokens == 700
+        assert seen.usage.output_tokens == 300
+        assert seen.usage.reasoning_tokens == 110
+        assert seen.usage.cache_read_tokens == 800
+        assert seen.cost_usd > 0.0
+        assert has_event(seen.events) { e => e is .Usage { route_reason: "delegate", output_tokens: 200, reasoning_tokens: 80, .. } }
+    }
+}
+
+test "hosted parallel delegates write disjoint files concurrently without false external edit advisory" {
+    if std.os.windows() { return }
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
+        let temp = std.r#test.TempDir.with_prefix("agent-live-delegate-par")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let fx = fixture(temp.path())?
+        let replies: Vec<Reply> = [
+            two_calls(
+                "d1", "delegate", "{\"task\":\"WRITER_A\",\"write_paths\":[\"a.txt\"]}",
+                "d2", "delegate", "{\"task\":\"WRITER_B\",\"write_paths\":[\"b.txt\"]}",
+            ),
+            when_req("WRITER_A", shell("sa1", "sleep 0.25 && printf alpha > a.txt")),
+            when_req("WRITER_A", says_with_usage("wrote-a", 400, 50, 100, 10)),
+            when_req("WRITER_B", shell("sb1", "sleep 0.25 && printf beta > b.txt")),
+            when_req("WRITER_B", says_with_usage("wrote-b", 400, 60, 100, 20)),
+            says_with_usage("merged-done", 600, 90, 200, 30),
+        ]
+        let .Some(seen) = run_plan(fx, Plan { prompt: "parallel build", replies, keys: ["key-a"], checks: [] })? else {
+            assert false
+            return
+        }
+        assert seen.failure == ""
+        assert seen.answer == "merged-done"
+        assert std.sys.Fs.read_text(std.path.join(fx.workspace, "a.txt"))? == "alpha"
+        assert std.sys.Fs.read_text(std.path.join(fx.workspace, "b.txt"))? == "beta"
+        assert seen.requests.len() == 6
+        assert seen.requests[5].contains("wrote-a")
+        assert seen.requests[5].contains("wrote-b")
+        assert seen.usage.output_tokens == 200
+        assert seen.usage.reasoning_tokens == 60
+        assert seen.usage.cache_read_tokens == 400
+    }
 }

@@ -178,6 +178,11 @@ pub fn ToolExecutor.set_context_headroom(e: ToolExecutor, tokens: Option<u64>) {
     std.sync.Shared.with_mutex(e.state, { mut s => s.context_headroom_tokens = tokens })
 }
 
+pub fn ToolExecutor.absorb_external_self_mutation(e: ToolExecutor) needs { std.sys.Fs, std.sys.Clock } {
+    let workspace = e.settings.gate.workspace().clone()
+    std.sync.Shared.with_mutex(e.state, { mut s => s.watch.refresh_after_self_mutation(workspace) })
+}
+
 pub fn ToolExecutor.detach_after_for(e: ToolExecutor, call: aether_core.ToolCall) -> Option<u64> {
     if call.name != "exec" && call.name != "sh" { return .None }
     let requested = try {

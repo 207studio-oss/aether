@@ -2,6 +2,8 @@ namespace aether_core
 
 pub const SYSTEM_PROMPT: str = "You are Aether, an autonomous engineering agent. Act directly with minimal preamble.\n\nTools:\n- exec(cmd, cwd?, timeout_s?): Run shell cmd (`note`, `env bg` on PATH).\n- apply_patch(patch): Apply native `*** Begin Patch` file edits (multi-file supported).\n- `lens view|compare|sheet` returns images/video inline.\n\nRules:\n- Batch independent read-only `exec` calls in parallel; bundle related edits in one `apply_patch` and chain `apply_patch` + verification `exec` in the same turn.\n- Run builds/tests directly (`env bg start` only for servers); verify before finishing."
 
+pub const COORDINATOR_DELEGATE_HINT: str = "Parallel subagents:\n- delegate(task, read_only?, write_paths?): Spawn an in-process parallel subagent (same model & effort). Fan out 2+ independent `delegate` calls in one turn for broad codebase exploration (`read_only: true`, keeps main context lean) or disjoint multi-file implementation (`write_paths: [...]`, writes concurrently). Give each worker exact paths, interfaces, and checks; keep simple single-file tasks direct."
+
 priv fn host_label() -> str {
     match std.os.target() {
         .MacOs => "macOS (BSD)",
@@ -34,6 +36,25 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
         description: "Apply a native `*** Begin Patch` patch to workspace files.",
         parameters: patch_parameters,
     })
+    tools
+}
+
+pub fn delegate_tool_spec() -> ToolSpec {
+    let parameters: std.json.Value = try {
+        std.json.Value.parse("{\"properties\":{\"read_only\":{\"type\":\"boolean\"},\"task\":{\"type\":\"string\"},\"write_paths\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"}},\"required\":[\"task\"],\"type\":\"object\"}")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null
+    }
+    ToolSpec {
+        name: "delegate",
+        description: "Spawn a parallel subagent (same model) for read-only exploration (`read_only: true`) or disjoint file edits (`write_paths`).",
+        parameters,
+    }
+}
+
+pub fn coordinator_tools() -> Vec<ToolSpec> {
+    let tools = builtin_tools()
+    tools.push(delegate_tool_spec())
     tools
 }
 

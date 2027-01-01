@@ -88,6 +88,12 @@ pub fn Meter.record_turn_for_model(mut m: Meter, model: str, active_context_toke
     m.cumulative_cost_usd += pricing.cost_usd(turn_usage)
 }
 
+pub fn Meter.record_subagent_usage(mut m: Meter, model: str, sub_usage: Usage) {
+    let pricing: ModelPricing = ModelPricing.for_model(model)
+    m.cumulative.add_assign(sub_usage)
+    m.cumulative_cost_usd += pricing.cost_usd(sub_usage)
+}
+
 pub fn Meter.cache_hit_ratio(m: Meter) -> f64 {
     let total_input: u64 = m.cumulative.input_tokens + m.cumulative.cache_read_tokens
     if total_input == 0 { return 0.0 }
@@ -95,7 +101,7 @@ pub fn Meter.cache_hit_ratio(m: Meter) -> f64 {
 }
 
 pub fn Meter.estimated_cost_usd(m: Meter) -> f64 {
-    if m.turns > 0 { return m.cumulative_cost_usd }
+    if m.turns > 0 || m.cumulative_cost_usd > 0.0 { return m.cumulative_cost_usd }
     m.pricing.cost_usd(m.cumulative)
 }
 

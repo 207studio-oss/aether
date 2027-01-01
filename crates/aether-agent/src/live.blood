@@ -199,6 +199,284 @@ pub layer Tools.Exec(move executor: std.sync.Shared<std.sync.Mutex<aether_exec.e
         }
         batch
     }
+    fn run_delegates(move requests: Vec<aether_agent.DelegateRequest>, cfg: aether_agent.AgentConfig, effort_mode: aether_agent.EffortMode) -> Vec<aether_agent.DelegateOutcome> {
+        let out: Vec<aether_agent.DelegateOutcome> = []
+        for req in requests {
+            out.push(aether_agent.DelegateOutcome {
+                call_id: req.call_id.clone(),
+                output: "delegate unavailable inside subagent",
+                is_error: true,
+                usage: aether_core.Usage {},
+                turns: 0,
+                wall_s: 0.0,
+                mutated: false,
+            })
+        }
+        out
+    }
+}
+
+priv bundle DelegateEffects = {
+    aether_exec.services.Approver,
+    aether_exec.shell.Cancellation,
+    aether_wire.AccountPool,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Random,
+    std.sys.Unix,
+    std.os.Libc,
+    aether_exec.supervisor.ProcInfo,
+    aether_exec.supervisor.Posix,
+    aether_exec.win32.Kernel32,
+    std.tasks.Tasks,
+}
+
+priv layer Frontend.Subagent: aether_agent.Frontend needs { aether_exec.shell.Cancellation, std.sys.Clock } {
+    fn is_cancelled() -> bool {
+        aether_exec.shell.Cancellation.requested()
+    }
+    fn sleep_unless_cancelled(ms: u64) -> bool {
+        let deadline = std.sys.Clock.now() + ms * 1000000
+        while std.sys.Clock.now() < deadline {
+            if aether_exec.shell.Cancellation.requested() { return false }
+            let rem_ns = std.u64.saturating_sub(deadline, std.sys.Clock.now())
+            let step_ms = std.num.min(rem_ns / 1000000, 25)
+            std.sys.Clock.sleep(std.time.millis(std.num.max(step_ms, 1).to_i64()))
+        }
+        !aether_exec.shell.Cancellation.requested()
+    }
+    fn drain_steers() -> Vec<str> { [] }
+    fn emit(move event: aether_agent.AgentEvent) {}
+}
+
+priv fn run_one_delegate(
+    req: aether_agent.DelegateRequest,
+    base_settings: aether_exec.executor.ExecSettings,
+    default_timeout: Option<u64>,
+    hub: std.sync.Shared<std.sync.Mutex<WireHub>>,
+    client: aether_wire.WireClient,
+    cfg: aether_agent.AgentConfig,
+    effort_mode: aether_agent.EffortMode,
+) -> aether_agent.DelegateOutcome needs { DelegateEffects } {
+    let started = std.sys.Clock.now()
+    let sub_settings = base_settings.clone()
+    sub_settings.ledger_path = .None
+    sub_settings.job_dir = .None
+    sub_settings.exec_status_dir = .None
+    if req.read_only {
+        sub_settings.gate = aether_policy.PolicyGate.as_read_only(sub_settings.gate)
+    }
+    let sub_sid = "sub-${req.call_id}"
+    let sub_tools = aether_exec.executor.ToolExecutor.new(move sub_settings, sub_sid)
+    sub_tools.set_default_shell_timeout(default_timeout)
+    let sub_executor = share_executor(move sub_tools)
+    defer release_executor(move sub_executor)
+
+    let sub_tree = std.sync.Shared.new_mutex(aether_core.SessionTree.in_memory(sub_sid))
+    defer std.sync.Shared.release_mutex(move sub_tree)
+    let sub_state = std.sync.Shared.new_mutex(aether_core.TaskState.new(sub_sid, req.task))
+    defer std.sync.Shared.release_mutex(move sub_state)
+
+    let sub_identity = try { aether_core.AttemptIdentity.new(sub_sid, "sub", "turn_1")? } catch {
+        e => {
+            let wall_s = std.u64.saturating_sub(std.sys.Clock.now(), started).to_f64() / 1000000000.0
+            return aether_agent.DelegateOutcome {
+                call_id: req.call_id.clone(),
+                output: "subagent init failed: ${e.message()}",
+                is_error: true,
+                usage: aether_core.Usage {},
+                turns: 0,
+                wall_s,
+                mutated: false,
+            }
+        }
+    }
+    let sub_agent = aether_agent.AgentLoop.new(move sub_identity, .None)
+        .with_effort_mode(effort_mode)
+        .with_cow_rollback(false)
+    let sub_cfg = aether_agent.AgentConfig {
+        provider: cfg.provider.clone(),
+        model: cfg.model.clone(),
+        billing_policy: cfg.billing_policy,
+        max_turns: cfg.max_turns,
+        max_tokens: cfg.max_tokens,
+        reasoning_effort: cfg.reasoning_effort.clone(),
+        service_tier: cfg.service_tier.clone(),
+        stream_idle_timeout_s: cfg.stream_idle_timeout_s,
+        system_prompt: .None,
+        turn_id: .None,
+        compaction_threshold_tokens: cfg.compaction_threshold_tokens,
+        compaction: cfg.compaction,
+        cache_ttl: cfg.cache_ttl.clone(),
+    }
+    let sub_prompt = aether_agent.build_subagent_prompt(req)
+    let outcome: Result<str, aether_agent.TurnError> = provide {
+        Frontend.Subagent,
+    } {
+        provide {
+            Wire.Live(std.sync.Shared.share(hub), client),
+            Session.Tree(std.sync.Shared.share(sub_tree), std.sync.Shared.share(sub_state)),
+            Tools.Exec(std.sync.Shared.share(sub_executor)),
+            Runner.Live(std.sync.Shared.share(sub_executor), std.sync.Shared.share(sub_state), .None),
+            aether_exec.services.SessionOps.Tree(std.sync.Shared.share(sub_tree)),
+            aether_exec.services.TaskJournal.Ledger(std.sync.Shared.share(sub_state)),
+            aether_exec.services.ReceiptLedger.Memory,
+            aether_exec.services.Seatbelt.Live,
+        } {
+            try sub_agent.run_turn(sub_cfg, sub_prompt)
+        }
+    }
+    let wall_s = std.u64.saturating_sub(std.sys.Clock.now(), started).to_f64() / 1000000000.0
+    let meter = sub_agent.meter()
+    let mutated = sub_agent.last_turn_mutated()
+    match outcome {
+        .Ok(text) => aether_agent.DelegateOutcome {
+            call_id: req.call_id.clone(),
+            output: text.clone(),
+            is_error: false,
+            usage: meter.cumulative,
+            turns: meter.turns,
+            wall_s,
+            mutated,
+        },
+        .Err(err) => aether_agent.DelegateOutcome {
+            call_id: req.call_id.clone(),
+            output: err.message.clone(),
+            is_error: true,
+            usage: meter.cumulative,
+            turns: meter.turns,
+            wall_s,
+            mutated,
+        },
+    }
+}
+
+priv fn run_delegate_wave(
+    base_settings: aether_exec.executor.ExecSettings,
+    default_timeout: Option<u64>,
+    hub: std.sync.Shared<std.sync.Mutex<WireHub>>,
+    client: aether_wire.WireClient,
+    wave: [aether_agent.DelegateRequest],
+    cfg: aether_agent.AgentConfig,
+    effort_mode: aether_agent.EffortMode,
+    mut outcomes: Vec<aether_agent.DelegateOutcome>,
+) needs { DelegateEffects } {
+    if wave.len() == 1 {
+        outcomes.push(run_one_delegate(wave[0], base_settings, default_timeout, hub, client, cfg, effort_mode))
+        return
+    }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<aether_agent.DelegateOutcome, std.tasks.NoError>>()
+        let last = wave.len() - 1
+        for i in 0..last {
+            tasks.push_linear(fork { run_one_delegate(wave[i], base_settings, default_timeout, hub, client, cfg, effort_mode) })
+        }
+        let tail = run_one_delegate(wave[last], base_settings, default_timeout, hub, client, cfg, effort_mode)
+        for task in move tasks { outcomes.push(std.tasks.Task.join_ok(move task)) }
+        outcomes.push(move tail)
+    }
+}
+
+priv fn execute_delegates(
+    executor: std.sync.Shared<std.sync.Mutex<aether_exec.executor.ToolExecutor>>,
+    hub: std.sync.Shared<std.sync.Mutex<WireHub>>,
+    client: aether_wire.WireClient,
+    requests: Vec<aether_agent.DelegateRequest>,
+    cfg: aether_agent.AgentConfig,
+    effort_mode: aether_agent.EffortMode,
+) -> Vec<aether_agent.DelegateOutcome> needs { DelegateEffects } {
+    let (base_settings, default_timeout) = std.sync.Shared.with_mutex(executor, { mut e => (e.settings.clone(), e.default_shell_timeout()) })
+    let outcomes: Vec<aether_agent.DelegateOutcome> = []
+    let start: u64 = 0
+    while start < requests.len() {
+        if aether_exec.shell.Cancellation.requested() {
+            outcomes.push(aether_agent.DelegateOutcome {
+                call_id: requests[start].call_id.clone(),
+                output: "delegate skipped: turn cancelled",
+                is_error: true,
+                usage: aether_core.Usage {},
+                turns: 0,
+                wall_s: 0.0,
+                mutated: false,
+            })
+            start += 1
+            continue
+        }
+        let end = start + 1
+        while end < requests.len() && aether_agent.can_parallelize_delegates(requests[start..end + 1]) { end += 1 }
+        let before_len = outcomes.len()
+        run_delegate_wave(base_settings, default_timeout, hub, client, requests[start..end], cfg, effort_mode, mut outcomes)
+        let wave_mutated = false
+        for i in before_len..outcomes.len() {
+            if outcomes[i].mutated { wave_mutated = true }
+        }
+        if wave_mutated {
+            std.sync.Shared.with_mutex(executor, { mut e => e.absorb_external_self_mutation() })
+        }
+        start = end
+    }
+    outcomes
+}
+
+pub layer Tools.Hosted(
+    move executor: std.sync.Shared<std.sync.Mutex<aether_exec.executor.ToolExecutor>>,
+    move hub: std.sync.Shared<std.sync.Mutex<WireHub>>,
+    client: aether_wire.WireClient,
+): aether_agent.Tools needs { aether_exec.executor.Services, aether_wire.AccountPool, std.sys.Unix, aether_exec.win32.Kernel32 } {
+    let seen: std.sync.Shared<std.sync.Mutex<Set<str>>> = std.sync.Shared.new_mutex<Set<str>>(Set.new())
+    let snapshots: std.sync.Shared<std.sync.Mutex<Snapshots>> = std.sync.Shared.new_mutex<Snapshots>(Snapshots { current: .None })
+    defer release_wire_hub(move hub)
+    defer close_snapshots(snapshots)
+    defer release_executor(move executor)
+    fn definitions() -> Vec<aether_core.ToolSpec> {
+        aether_core.coordinator_tools()
+    }
+    fn workspace() -> str {
+        workspace_of(executor)
+    }
+    fn can_write_workspace() -> bool {
+        std.sync.Shared.with_mutex(executor, { mut e => e.settings.gate.policy() != .ReadOnly })
+    }
+    fn set_turn_attempt(turn_id: str, attempt_id: str) {
+        std.sync.Shared.with_mutex(executor, { mut e => e.set_turn_attempt(turn_id, attempt_id) })
+    }
+    fn set_context_headroom(tokens: u64) {
+        std.sync.Shared.with_mutex(executor, { mut e => e.set_context_headroom(.Some(tokens)) })
+    }
+    fn mark_completed_jobs_seen() {
+        if job_dir_of(executor) is .Some(dir) { mark_seen(dir, seen) }
+    }
+    fn new_job_notices() -> Vec<str> {
+        let .Some(dir) = job_dir_of(executor) else { return [] }
+        std.sync.Shared.with_mutex(seen, { mut s => completed_notices(dir, mut s) })
+    }
+    fn is_mutating_shell_cmd(cmd: str) -> bool {
+        aether_policy.is_mutating_shell_cmd(cmd)
+    }
+    fn workspace_digest() -> Option<str> {
+        aether_agent.workspace_state_digest(workspace_of(executor))
+    }
+    fn capture_snapshot(task_id: str, label: str) -> bool {
+        let workspace = workspace_of(executor)
+        std.sync.Shared.with_mutex(snapshots, { mut s => capture(mut s, workspace, task_id, label) })
+    }
+    fn restore_snapshot(label: str) fails { aether_exec.snapshot.SnapshotError } {
+        let workspace = workspace_of(executor)
+        std.sync.Shared.with_mutex(snapshots, { mut s => restore(s, workspace, label)? })
+    }
+    fn execute_batch(move calls: Vec<aether_core.ToolCall>) -> aether_exec.executor.BatchOutcome {
+        let batch = std.sync.Shared.with_mutex(executor, { mut e => e.execute_batch_cancellable(calls) })
+        for id in batch.settled_job_ids {
+            std.sync.Shared.with_mutex(seen, { mut s => insert_seen(mut s, id) })
+        }
+        batch
+    }
+    fn run_delegates(move requests: Vec<aether_agent.DelegateRequest>, cfg: aether_agent.AgentConfig, effort_mode: aether_agent.EffortMode) -> Vec<aether_agent.DelegateOutcome> {
+        execute_delegates(executor, hub, client, requests, cfg, effort_mode)
+    }
 }
 
 priv fn run_check(executor: std.sync.Shared<std.sync.Mutex<aether_exec.executor.ToolExecutor>>, cmd: str, cwd: Option<str>, timeout_s: Option<u64>) -> aether_exec.shell.ShellOutcome needs { aether_exec.shell.Effects } fails { aether_exec.shell.ShellError } {
@@ -292,7 +570,7 @@ pub fn run_hosted_turn(
     let outcome = provide {
         Wire.Live(std.sync.Shared.share(hub), turn.client),
         Session.Tree(std.sync.Shared.share(tree), std.sync.Shared.share(task_state)),
-        Tools.Exec(std.sync.Shared.share(executor)),
+        Tools.Hosted(std.sync.Shared.share(executor), std.sync.Shared.share(hub), turn.client),
         Runner.Live(std.sync.Shared.share(executor), std.sync.Shared.share(task_state), turn.receipt_cache),
         aether_exec.services.SessionOps.Tree(std.sync.Shared.share(tree)),
         aether_exec.services.TaskJournal.Ledger(std.sync.Shared.share(task_state)),

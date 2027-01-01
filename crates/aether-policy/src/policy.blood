@@ -85,6 +85,10 @@ pub fn PolicyGate.with_operator_roots(move gate: PolicyGate, move read_roots: Ve
     PolicyGate { root: gate.root.clone(), mode: gate.mode, refs: read_roots, scratch: write_scratch, vault: gate.vault.clone() }
 }
 
+pub fn PolicyGate.as_read_only(gate: PolicyGate) -> PolicyGate {
+    PolicyGate { root: gate.root.clone(), mode: SandboxPolicy.ReadOnly, refs: gate.refs.clone(), scratch: .None, vault: gate.vault.clone() }
+}
+
 pub fn PolicyGate.vault_dir(gate: PolicyGate) -> Option<str> {
     gate.vault.clone()
 }

@@ -1,6 +1,6 @@
 namespace aether_agent.live
 
-const WIRE_WORKERS: u64 = 3
+const WIRE_WORKERS: u64 = 8
 const CANCEL_CHECK_NS: u64 = 5000000
 
 enum WireMessage {

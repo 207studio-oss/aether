@@ -70,6 +70,7 @@ pub service Tools {
     fn capture_snapshot(task_id: str, label: str) -> bool;
     fn restore_snapshot(label: str) fails { aether_exec.snapshot.SnapshotError };
     fn execute_batch(move calls: Vec<aether_core.ToolCall>) -> aether_exec.executor.BatchOutcome;
+    fn run_delegates(move requests: Vec<DelegateRequest>, cfg: AgentConfig, effort_mode: EffortMode) -> Vec<DelegateOutcome>;
 }
 
 pub service Frontend {
@@ -111,6 +112,7 @@ pub enum CriticVerdict {
 pub struct AgentLoop {
     priv meter: aether_core.Meter
     priv last_turn_usage: aether_core.Usage
+    priv last_turn_mutated: bool
     priv last_cancel_scope: aether_policy.CancelScope
     priv identity: aether_core.AttemptIdentity
     priv task_state_path: Option<str>
@@ -133,6 +135,7 @@ pub fn AgentLoop.new(move identity: aether_core.AttemptIdentity, move task_state
     AgentLoop {
         meter: aether_core.Meter.with_default_pricing(),
         last_turn_usage: aether_core.Usage {},
+        last_turn_mutated: false,
         last_cancel_scope: .NoSubprocess,
         identity,
         task_state_path,
@@ -219,6 +222,10 @@ pub fn AgentLoop.last_turn_usage(a: AgentLoop) -> aether_core.Usage {
     a.last_turn_usage
 }
 
+pub fn AgentLoop.last_turn_mutated(a: AgentLoop) -> bool {
+    a.last_turn_mutated
+}
+
 pub fn AgentLoop.last_cancel_scope(a: AgentLoop) -> aether_policy.CancelScope {
     a.last_cancel_scope
 }
@@ -294,6 +301,7 @@ priv fn begin_turn(mut a: AgentLoop, cfg: AgentConfig, user_prompt: str, media: 
     }
     a.identity = fresh_identity(a.identity.task_id, a.identity.run_id, base_turn_id)?
     a.last_turn_usage = aether_core.Usage {}
+    a.last_turn_mutated = false
     a.last_cancel_scope = .NoSubprocess
     a.gearshift_counts = Map.new()
     a.route_counts = Map.new()
@@ -318,9 +326,13 @@ priv fn begin_turn(mut a: AgentLoop, cfg: AgentConfig, user_prompt: str, media: 
     append_message(move message)?
     Session.set_latest_instruction(user_prompt)
 
+    let tools = Tools.definitions()
     let base = Session.base_system_prompt()
     let extra = if cfg.system_prompt is .Some(text) { text.trim() } else { "" }
     let effective_system = if extra.is_empty() { base } else { "$base\n\n$extra" }
+    if has_tool_named(tools, "delegate") {
+        effective_system = "$effective_system\n\n${aether_core.COORDINATOR_DELEGATE_HINT}"
+    }
     let max_turns: Option<u64> = if cfg.max_turns is .Some(n) && n > 0 { .Some(n) } else { .None }
     let base_route = ModelRoute { provider: cfg.provider.clone(), model: cfg.model.clone(), effort: cfg.reasoning_effort.clone() }
     let gearshift = GearshiftController.new(cfg.reasoning_effort, a.effort_mode).with_routes(move base_route, a.route_orient.clone(), a.route_escalate.clone())
@@ -338,9 +350,16 @@ priv fn begin_turn(mut a: AgentLoop, cfg: AgentConfig, user_prompt: str, media: 
         critic_ran: false,
         snapshots_enabled,
         effective_system,
-        tools: Tools.definitions(),
+        tools,
         max_turns,
     }
+}
+
+priv fn has_tool_named(tools: Vec<aether_core.ToolSpec>, name: str) -> bool {
+    for t in tools {
+        if t.name == name { return true }
+    }
+    false
 }
 
 priv fn append_message(move message: aether_core.Message) needs { Session } fails { TurnError } {
@@ -950,7 +969,22 @@ priv fn batch_has_mutation(calls: Vec<aether_core.ToolCall>) -> bool needs { Too
     false
 }
 
-priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streamed: StreamedStep) needs { Session, Tools, Frontend } fails { TurnError } {
+priv fn batch_has_delegate_write(calls: Vec<aether_core.ToolCall>) -> bool {
+    for call in calls {
+        if call.name == "delegate" {
+            if parse_delegate_request(call) is .Ok(req) && !req.read_only { return true }
+        }
+    }
+    false
+}
+
+priv fn merge_agent_cancel_scope(cur: aether_policy.CancelScope, next: aether_policy.CancelScope) -> aether_policy.CancelScope {
+    if cur == .DirectChildAndPinnedPgid || next == .DirectChildAndPinnedPgid { return .DirectChildAndPinnedPgid }
+    if cur == .ProcessTree || next == .ProcessTree { return .ProcessTree }
+    .NoSubprocess
+}
+
+priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streamed: StreamedStep) needs { Session, Tools, Frontend, std.sys.Fs } fails { TurnError } {
     let budget_ceiling = match cfg.compaction_threshold_tokens {
         .Some(t) => if t > 0 { t } else { 160000 },
         .None => 160000,
@@ -961,33 +995,131 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streame
     }
 
     let step_number = st.step
-    let mutated_hint = batch_has_mutation(streamed.tool_calls)
+    let mutated_hint = batch_has_mutation(streamed.tool_calls) || batch_has_delegate_write(streamed.tool_calls)
     let before_digest: Option<str> = if mutated_hint { Tools.workspace_digest() } else { .None }
 
-    let batch = Tools.execute_batch(streamed.tool_calls.clone())
-    for r in batch.results {
-        Frontend.emit(AgentEvent.ToolEnd { name: r.name.clone(), id: r.tool_call_id.clone(), is_error: r.is_error, output: r.output.clone() })
-    }
-
     let results: Vec<aether_core.ToolResult> = []
-    for i in 0..streamed.tool_calls.len() {
-        if i < batch.results.len() {
-            results.push(batch.results[i].clone())
+    let delegate_mutated_flags: Vec<bool> = []
+    let any_cancelled = false
+    let termination_confirmed = true
+    let termination_scope: aether_policy.CancelScope = .NoSubprocess
+    let unconfirmed_reasons: Vec<str> = []
+
+    let idx: u64 = 0
+    while idx < streamed.tool_calls.len() {
+        if any_cancelled || Frontend.is_cancelled() {
+            any_cancelled = true
+            let call = streamed.tool_calls[idx]
+            let skipped = aether_core.ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: "tool execution skipped: turn cancelled", is_error: true }
+            Frontend.emit(AgentEvent.ToolEnd { name: skipped.name.clone(), id: skipped.tool_call_id.clone(), is_error: true, output: skipped.output.clone() })
+            results.push(move skipped)
+            delegate_mutated_flags.push(false)
+            idx += 1
+            continue
+        }
+        if streamed.tool_calls[idx].name == "delegate" {
+            let end = idx + 1
+            while end < streamed.tool_calls.len() && streamed.tool_calls[end].name == "delegate" { end += 1 }
+            let valid_reqs: Vec<DelegateRequest> = []
+            let parse_errs: Vec<Option<str>> = []
+            for k in idx..end {
+                match parse_delegate_request(streamed.tool_calls[k]) {
+                    .Ok(req) => {
+                        valid_reqs.push(move req)
+                        parse_errs.push(.None)
+                    }
+                    .Err(msg) => parse_errs.push(.Some(msg)),
+                }
+            }
+            let outcomes: Vec<DelegateOutcome> = if valid_reqs.is_empty() { [] } else { Tools.run_delegates(move valid_reqs, cfg, a.effort_mode) }
+            let out_at: u64 = 0
+            for k in idx..end {
+                let call = streamed.tool_calls[k]
+                if parse_errs[k - idx] is .Some(err_msg) {
+                    let res = aether_core.ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: err_msg.clone(), is_error: true }
+                    Frontend.emit(AgentEvent.ToolEnd { name: res.name.clone(), id: res.tool_call_id.clone(), is_error: true, output: res.output.clone() })
+                    results.push(move res)
+                    delegate_mutated_flags.push(false)
+                } else if out_at < outcomes.len() {
+                    let outcome = outcomes[out_at]
+                    out_at += 1
+                    a.meter.record_subagent_usage(cfg.model, outcome.usage)
+                    a.last_turn_usage.add_assign(outcome.usage)
+                    let sub_step = StepContext {
+                        provider: cfg.provider.clone(),
+                        model: cfg.model.clone(),
+                        effort: cfg.reasoning_effort.clone(),
+                        route_reason: "delegate",
+                        turn_id: a.identity.turn_id.clone(),
+                    }
+                    if a.usage_log_path is .Some(path) { append_usage_jsonl(path, step_number, sub_step, outcome.usage) }
+                    Frontend.emit(AgentEvent.Usage {
+                        provider: cfg.provider.clone(),
+                        model: cfg.model.clone(),
+                        effort: effort_name(cfg.reasoning_effort),
+                        route_reason: "delegate",
+                        input_tokens: outcome.usage.input_tokens,
+                        output_tokens: outcome.usage.output_tokens,
+                        reasoning_tokens: outcome.usage.reasoning_tokens,
+                        cache_read_tokens: outcome.usage.cache_read_tokens,
+                        cache_write_tokens: outcome.usage.cache_write_tokens,
+                        context_tokens: a.meter.active_context_tokens,
+                        cost_usd: a.meter.estimated_cost_usd(),
+                    })
+                    let formatted = format_delegate_result(outcome)
+                    let res = aether_core.ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: formatted.clone(), is_error: outcome.is_error }
+                    Frontend.emit(AgentEvent.ToolEnd { name: res.name.clone(), id: res.tool_call_id.clone(), is_error: outcome.is_error, output: formatted })
+                    results.push(move res)
+                    delegate_mutated_flags.push(outcome.mutated)
+                } else {
+                    let res = aether_core.ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: "delegate execution interrupted", is_error: true }
+                    Frontend.emit(AgentEvent.ToolEnd { name: res.name.clone(), id: res.tool_call_id.clone(), is_error: true, output: res.output.clone() })
+                    results.push(move res)
+                    delegate_mutated_flags.push(false)
+                }
+            }
+            if Frontend.is_cancelled() { any_cancelled = true }
+            idx = end
         } else {
-            results.push(aether_core.ToolResult { tool_call_id: streamed.tool_calls[i].id.clone(), name: streamed.tool_calls[i].name.clone(), output: "tool execution interrupted", is_error: true })
+            let end = idx + 1
+            while end < streamed.tool_calls.len() && streamed.tool_calls[end].name != "delegate" { end += 1 }
+            let span_calls = streamed.tool_calls.slice(idx, end)
+            let batch = Tools.execute_batch(move span_calls)
+            for r in batch.results {
+                Frontend.emit(AgentEvent.ToolEnd { name: r.name.clone(), id: r.tool_call_id.clone(), is_error: r.is_error, output: r.output.clone() })
+            }
+            for k in 0..(end - idx) {
+                if k < batch.results.len() {
+                    results.push(batch.results[k].clone())
+                } else {
+                    let call = streamed.tool_calls[idx + k]
+                    results.push(aether_core.ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: "tool execution interrupted", is_error: true })
+                }
+                delegate_mutated_flags.push(false)
+            }
+            any_cancelled = any_cancelled || batch.cancelled
+            termination_confirmed = termination_confirmed && batch.termination_confirmed
+            termination_scope = merge_agent_cancel_scope(termination_scope, batch.termination_scope)
+            for reason in batch.unconfirmed_reasons { unconfirmed_reasons.push(reason.clone()) }
+            idx = end
         }
     }
 
     append_message(aether_core.Message.assistant_blocks(streamed.blocks.clone()))?
     append_message(aether_core.Message.tool_results(results.clone()))?
 
-    let after_digest: Option<str> = if mutated_hint { Tools.workspace_digest() } else { .None }
-    let mutated_step = match (before_digest, after_digest) {
+    let any_delegate_mutated = false
+    for dm in delegate_mutated_flags {
+        if dm { any_delegate_mutated = true }
+    }
+    let after_digest: Option<str> = if mutated_hint || any_delegate_mutated { Tools.workspace_digest() } else { .None }
+    let mutated_step = any_delegate_mutated || match (before_digest, after_digest) {
         (.Some(b), .Some(a_dig)) => b != a_dig || batch_has_explicit_patch(streamed.tool_calls),
         _ => mutated_hint,
     }
     if mutated_step {
         st.any_mutation = true
+        a.last_turn_mutated = true
         st.mutations_since_checkpoint = true
     }
 
@@ -1001,9 +1133,10 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streame
         if is_err { feedback.has_error = true }
         let cmd_opt = shell_cmd(call)
         let explicit_patch = has_explicit_patch(call)
-        let is_mut_call = explicit_patch || (cmd_opt is .Some(c) && Tools.is_mutating_shell_cmd(c))
+        let is_mut_call = explicit_patch || delegate_mutated_flags[i] || (cmd_opt is .Some(c) && Tools.is_mutating_shell_cmd(c))
         if is_mut_call {
             st.any_mutation = true
+            a.last_turn_mutated = true
             mut_after_verify = true
         }
         if st.any_mutation && cmd_opt is .Some(cmd) {
@@ -1042,11 +1175,11 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streame
         }
     }
 
-    if batch.cancelled || Frontend.is_cancelled() {
+    if any_cancelled || Frontend.is_cancelled() {
         report_persist_failure(a)
-        a.last_cancel_scope = batch.termination_scope
-        if batch.termination_confirmed { fail TurnError { message: TURN_CANCELLED_ERR } }
-        let detail = if batch.unconfirmed_reasons.is_empty() { "tool termination could not be verified" } else { std.text.join(batch.unconfirmed_reasons, "; ") }
+        a.last_cancel_scope = termination_scope
+        if termination_confirmed { fail TurnError { message: TURN_CANCELLED_ERR } }
+        let detail = if unconfirmed_reasons.is_empty() { "tool termination could not be verified" } else { std.text.join(unconfirmed_reasons, "; ") }
         let message = "$TURN_CANCEL_UNCONFIRMED_PREFIX$detail"
         Frontend.emit(AgentEvent.Error { message: message.clone() })
         fail TurnError { message }
