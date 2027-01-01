@@ -160,23 +160,62 @@ test "lens changing visual outputs are progress even with identical folded text 
     expect_nudge(guard.record_step(calls, [result]), .DirectRepeat)
 }
 
-test "loop guard detects no-progress drift across distinct mutating steps and resets on passing check" {
+test "loop guard allows distinct forward multi-file edits without false drift rollback" {
     let guard = LoopGuard.standard()
-    for i in 1..=5u64 {
-        guard.record_progress(true, false, false)
-        let c: Vec<aether_core.ToolCall> = [tc("$i", "exec", "{\"cmd\":\"echo edit $i > a.py\"}")]
-        let r: Vec<aether_core.ToolResult> = [tr("$i", "exec", "ok", false)]
+    for i in 1..=12u64 {
+        let prev = if i == 1 { "d0" } else { "d${i - 1}" }
+        let next = "d$i"
+        guard.record_progress(ProgressObservation { mutated: true, before_digest: .Some(prev), after_digest: .Some(next) })
+        let c: Vec<aether_core.ToolCall> = [tc("$i", "apply_patch", "{\"patch\":\"file_$i\"}")]
+        let r: Vec<aether_core.ToolResult> = [tr("$i", "apply_patch", "Success", false)]
         assert guard.record_step(c, r) == .Continue
     }
-    guard.record_progress(false, true, false)
-    for i in 6..=10u64 {
-        guard.record_progress(true, false, false)
-        let c: Vec<aether_core.ToolCall> = [tc("$i", "exec", "{\"cmd\":\"echo edit $i > a.py\"}")]
-        let r: Vec<aether_core.ToolResult> = [tr("$i", "exec", "ok", false)]
+}
+
+test "loop guard detects workspace state oscillation and allows deliberate reset to baseline" {
+    let guard = LoopGuard.standard()
+    guard.record_progress(ProgressObservation { mutated: true, before_digest: .Some("d0"), after_digest: .Some("d1") })
+    assert guard.record_step([tc("1", "apply_patch", "{\"p\":1}")], [tr("1", "apply_patch", "ok", false)]) == .Continue
+    guard.record_progress(ProgressObservation { mutated: true, before_digest: .Some("d1"), after_digest: .Some("d0") })
+    assert guard.record_step([tc("2", "exec", "{\"cmd\":\"git checkout -- .\"}")], [tr("2", "exec", "ok", false)]) == .Continue
+    guard.record_progress(ProgressObservation { mutated: true, before_digest: .Some("d0"), after_digest: .Some("d2") })
+    assert guard.record_step([tc("3", "apply_patch", "{\"p\":2}")], [tr("3", "apply_patch", "ok", false)]) == .Continue
+    guard.record_progress(ProgressObservation { mutated: true, before_digest: .Some("d2"), after_digest: .Some("d1") })
+    expect_nudge(guard.record_step([tc("4", "apply_patch", "{\"p\":3}")], [tr("4", "apply_patch", "ok", false)]), .NoProgressDrift)
+}
+
+test "loop guard detects non-adjacent recurring verification error across edits and ignores exit timing" {
+    let guard = LoopGuard.standard()
+    let errs: Vec<str> = [
+        "[exit=1, 120ms]\nAssertionError: x == 1",
+        "[exit=1, 140ms]\nTypeError: bad arg",
+        "[exit=1, 210ms]\nAssertionError: x == 1",
+        "[exit=1, 180ms]\nValueError: out of range",
+        "[exit=1, 95ms]\nAssertionError: x == 1",
+    ]
+    for i in 0..4u64 {
+        guard.record_progress(ProgressObservation { verified_fail: true, before_digest: .Some("d$i"), after_digest: .Some("d$i"), verify_error_sig: .Some(errs[i].clone()) })
+        let c: Vec<aether_core.ToolCall> = [tc("t$i", "exec", "{\"cmd\":\"pytest -k case_$i\"}")]
+        let r: Vec<aether_core.ToolResult> = [tr("t$i", "exec", errs[i].clone(), true)]
         assert guard.record_step(c, r) == .Continue
     }
-    guard.record_progress(true, false, false)
-    let c11: Vec<aether_core.ToolCall> = [tc("11", "exec", "{\"cmd\":\"echo edit 11 > a.py\"}")]
-    let r11: Vec<aether_core.ToolResult> = [tr("11", "exec", "ok", false)]
-    expect_nudge(guard.record_step(c11, r11), .NoProgressDrift)
+    guard.record_progress(ProgressObservation { verified_fail: true, before_digest: .Some("d4"), after_digest: .Some("d4"), verify_error_sig: .Some(errs[4].clone()) })
+    let c5: Vec<aether_core.ToolCall> = [tc("t4", "exec", "{\"cmd\":\"pytest -k case_4\"}")]
+    let r5: Vec<aether_core.ToolResult> = [tr("t4", "exec", errs[4].clone(), true)]
+    expect_nudge(guard.record_step(c5, r5), .NoProgressDrift)
+}
+
+test "loop guard allows distinct progressing verification failures and resets on pass" {
+    let guard = LoopGuard.standard()
+    for i in 1..=6u64 {
+        let err = "[exit=1, ${i * 10}ms]\nFAIL test_$i"
+        guard.record_progress(ProgressObservation { verified_fail: true, before_digest: .Some("d$i"), after_digest: .Some("d$i"), verify_error_sig: .Some(err.clone()) })
+        let c: Vec<aether_core.ToolCall> = [tc("v$i", "exec", "{\"cmd\":\"pytest -k test_$i\"}")]
+        let r: Vec<aether_core.ToolResult> = [tr("v$i", "exec", err, true)]
+        assert guard.record_step(c, r) == .Continue
+    }
+    guard.record_progress(ProgressObservation { verified_pass: true, before_digest: .Some("d6"), after_digest: .Some("d6") })
+    let pass_c: Vec<aether_core.ToolCall> = [tc("ok", "exec", "{\"cmd\":\"pytest\"}")]
+    let pass_r: Vec<aether_core.ToolResult> = [tr("ok", "exec", "ok", false)]
+    assert guard.record_step(pass_c, pass_r) == .Continue
 }

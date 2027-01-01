@@ -1050,7 +1050,24 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streame
         return
     }
 
-    st.loop_guard.record_progress(mutated_step, saw_verify && !feedback.has_error, saw_verify && feedback.has_error)
+    let verify_error_sig: Option<str> = .None
+    if saw_verify && feedback.has_error {
+        let err_parts: Vec<str> = []
+        for i in 0..streamed.tool_calls.len() {
+            if results[i].is_error { err_parts.push(results[i].output.clone()) }
+        }
+        if !err_parts.is_empty() {
+            verify_error_sig = .Some(std.text.join(err_parts, "\n"))
+        }
+    }
+    st.loop_guard.record_progress(ProgressObservation {
+        mutated: mutated_step,
+        verified_pass: saw_verify && !feedback.has_error,
+        verified_fail: saw_verify && feedback.has_error,
+        before_digest,
+        after_digest,
+        verify_error_sig,
+    })
     let decision = st.loop_guard.record_step(streamed.tool_calls, results)
     match decision {
         .Continue => {}

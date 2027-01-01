@@ -46,8 +46,6 @@ struct LoopHit {
 }
 
 const HISTORY_CAP: u64 = 12
-const DRIFT_MUTATION_THRESHOLD: u64 = 6
-const DRIFT_FAILED_VERIFY_THRESHOLD: u64 = 4
 
 pub struct LoopGuard {
     priv history: Vec<StepFingerprint>
@@ -55,8 +53,11 @@ pub struct LoopGuard {
     priv nudges_sent: u64
     priv max_nudges: u64
     priv repeat_threshold: u64
-    priv mutating_steps_without_pass: u64 = 0
-    priv failed_verify_streak: u64 = 0
+    priv baseline_digest: Option<str> = .None
+    priv seen_mutated_digests: Vec<str> = []
+    priv workspace_oscillated: bool = false
+    priv verify_error_counts: Map<str, u64> = Map.new()
+    priv recurring_verify_error_count: u64 = 0
 }
 
 pub fn LoopGuard.new(repeat_threshold: u64, max_nudges: u64) -> LoopGuard {
@@ -72,18 +73,59 @@ pub fn LoopGuard.reset(mut g: LoopGuard) {
     g.history = []
     g.streaks = []
     g.nudges_sent = 0
-    g.mutating_steps_without_pass = 0
-    g.failed_verify_streak = 0
+    g.baseline_digest = .None
+    g.seen_mutated_digests = []
+    g.workspace_oscillated = false
+    g.verify_error_counts = Map.new()
+    g.recurring_verify_error_count = 0
 }
 
-pub fn LoopGuard.record_progress(mut g: LoopGuard, mutated: bool, verified_pass: bool, verified_fail: bool) {
-    if verified_pass {
-        g.mutating_steps_without_pass = 0
-        g.failed_verify_streak = 0
+pub struct ProgressObservation {
+    pub mutated: bool = false
+    pub verified_pass: bool = false
+    pub verified_fail: bool = false
+    pub before_digest: Option<str> = .None
+    pub after_digest: Option<str> = .None
+    pub verify_error_sig: Option<str> = .None
+}
+
+pub fn LoopGuard.record_progress(mut g: LoopGuard, obs: ProgressObservation) {
+    if g.baseline_digest.is_none() {
+        if obs.before_digest is .Some(b) { g.baseline_digest = .Some(b.clone()) }
+    }
+    if obs.verified_pass {
+        g.seen_mutated_digests = []
+        g.workspace_oscillated = false
+        g.verify_error_counts = Map.new()
+        g.recurring_verify_error_count = 0
+        if obs.after_digest is .Some(d) { g.baseline_digest = .Some(d.clone()) }
         return
     }
-    if mutated { g.mutating_steps_without_pass += 1 }
-    if verified_fail { g.failed_verify_streak += 1 }
+    if obs.mutated {
+        if obs.after_digest is .Some(after) {
+            let changed = obs.before_digest != .Some(after.clone())
+            let is_baseline = g.baseline_digest == .Some(after.clone())
+            if changed && !is_baseline {
+                if g.seen_mutated_digests.contains(after) {
+                    g.workspace_oscillated = true
+                } else {
+                    g.seen_mutated_digests.push(after.clone())
+                }
+            }
+        }
+    }
+    if obs.verified_fail {
+        if obs.verify_error_sig is .Some(raw) {
+            let sig = normalize_error(raw)
+            if !sig.is_empty() {
+                let next_count = (g.verify_error_counts.lookup(sig) ?? 0) + 1
+                g.verify_error_counts.insert(sig, next_count)
+                if next_count > g.recurring_verify_error_count {
+                    g.recurring_verify_error_count = next_count
+                }
+            }
+        }
+    }
 }
 
 pub fn LoopGuard.record_step(mut g: LoopGuard, calls: Vec<aether_core.ToolCall>, results: Vec<aether_core.ToolResult>) -> LoopDecision {
@@ -120,8 +162,10 @@ pub fn LoopGuard.record_step(mut g: LoopGuard, calls: Vec<aether_core.ToolCall>,
         g.nudges_sent += 1
         g.history = []
         g.streaks = []
-        g.mutating_steps_without_pass = 0
-        g.failed_verify_streak = 0
+        g.seen_mutated_digests = []
+        g.workspace_oscillated = false
+        g.verify_error_counts = Map.new()
+        g.recurring_verify_error_count = 0
         let instruction = "[loop guard fallback] $summary. Do not repeat the same tool call or premise. Record this dead-end, inspect the real root cause from scratch, switch to a genuinely different approach, or stop and explain the exact blocker."
         .FallbackNudge { kind, summary, instruction }
     } else {
@@ -165,13 +209,12 @@ priv fn detect_loop(g: LoopGuard) -> Option<LoopHit> {
     if count > 0 {
         return .Some(LoopHit { kind: .RepeatedError, summary: "tool [$tool] failed with the same error $count times" })
     }
-    if g.failed_verify_streak >= DRIFT_FAILED_VERIFY_THRESHOLD {
-        let fails = g.failed_verify_streak
-        return .Some(LoopHit { kind: .NoProgressDrift, summary: "verification failed $fails consecutive times without a passing check" })
+    if g.workspace_oscillated {
+        return .Some(LoopHit { kind: .NoProgressDrift, summary: "workspace mutated back to a previously abandoned state" })
     }
-    if g.mutating_steps_without_pass >= DRIFT_MUTATION_THRESHOLD {
-        let edits = g.mutating_steps_without_pass
-        return .Some(LoopHit { kind: .NoProgressDrift, summary: "$edits mutating steps without a passing verification" })
+    if g.recurring_verify_error_count >= g.repeat_threshold {
+        let fails = g.recurring_verify_error_count
+        return .Some(LoopHit { kind: .NoProgressDrift, summary: "same verification failure recurred $fails times across edits without passing" })
     }
     .None
 }
@@ -263,12 +306,19 @@ priv fn is_millis(text: str) -> bool {
     true
 }
 
+priv fn strip_async_job_header(output: str) -> str {
+    if !output.starts_with("[async job=") { return output.clone() }
+    let nl = try { output.find("\n")? } catch { std.NotFound => return output.clone() }
+    output[nl + 1..output.len()].clone()
+}
+
 priv fn normalize_error(raw: str) -> str {
+    let stable = strip_exit_timing(strip_async_job_header(raw))
     let out = std.bytes.Bytes.new()
     let prev_ws = false
     let chars: u64 = 0
-    for i in 0..raw.len() {
-        let b = raw.byte(i)
+    for i in 0..stable.len() {
+        let b = stable.byte(i)
         let boundary = (b & 192) != 128
         if boundary && chars >= 512 { break }
         if b == 32 || b == 9 || b == 10 || b == 12 || b == 13 {
