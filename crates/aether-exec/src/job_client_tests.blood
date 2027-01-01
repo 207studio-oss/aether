@@ -113,8 +113,10 @@ test "only clean unfolded exec completions omit the job header" {
     rec.folded_summary = "error"
     assert format_settled_exec(rec) == "[async job=j-short state=failed exit=1 7ms log=/jobs/j-short.log]\nerror"
     rec.state = .Running
-    assert format_exec_ticket(rec, 1).contains("log=/jobs/j-short.log]")
+    assert !format_exec_ticket(rec, 1).contains(" log=")
+    assert format_exec_ticket(rec, 1).contains("auto-notifies on next turn; keep working without polling")
     assert !format_job_ticket(rec, 1).contains(" log=")
+    assert format_job_ticket(rec, 1).contains("auto-notifies on next turn; keep working without polling")
 }
 
 test "a folded job keeps the preview and points to the full job log only once" {
@@ -139,4 +141,29 @@ test "a command printing another outputs fold header keeps that distinct path" {
     let rec = AsyncJobRecord { id: "nested", cmd: "cat", cwd: "/tmp", state: .Done, started_unix_ms: 1, exit_code: .Some(0), log_path: "/jobs/nested.log", folded_summary: summary.clone(), output_hash: .Some(aether_exec.blake3_hex(summary)) }
     assert format_settled_exec(rec) == summary
     assert format_job_completion(rec).ends_with(summary)
+}
+
+test "wait_started_job_with_sibling detaches promptly after sibling finishes" {
+    if std.os.windows() { return }
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.Host, aether_exec.win32.Kernel32 } {
+        let t = std.test.TempDir.with_prefix("job-sibling")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let runner = std.path.join(dir, "sleep.sh")
+        std.sys.write_text(runner, "#!/bin/sh\nsleep 5\n")?
+        let fd = std.sys.Fs.open(runner, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 493)?
+        let spec = AsyncJobSpec { id: "j-sib", cmd: "go test ./...", cwd: dir.clone(), workspace: dir.clone(), sandbox_policy: .WorkspaceWrite, sandbox: .None }
+        let started = start_detached_job(dir, spec, runner)?
+        let pid = started.pid ?? 0u32
+        let timer = std.time.Timer.start()
+        let pending: Option<i32> = .None
+        let waited = wait_started_job_with_sibling(dir, move started, 10000, 30000, 120, { => true }, mut pending)
+        let elapsed_ms = timer.elapsed_ms()
+        if pid > 1 { let _ = try std.sys.Process.kill(pid.to_u64(), 9) }
+        assert waited.state == .Running
+        assert pending.is_some()
+        assert elapsed_ms < 2000
+    }
 }

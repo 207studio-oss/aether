@@ -256,7 +256,39 @@ priv fn env_set(mut env: Vec<Vec<str>>, key: str, value: str) {
 }
 
 priv fn base_env_allowlist() -> Vec<str> {
-    ["PATH", "HOME", "TERM", "LANG", "LC_ALL", "TMPDIR", "USER", "CARGO_HOME", "RUSTUP_HOME", "CARGO_TARGET_DIR", "GOCACHE", "GOPATH", "GOMODCACHE", "PYTHONDONTWRITEBYTECODE"]
+    ["PATH", "HOME", "TERM", "LANG", "LC_ALL", "TMPDIR", "USER", "CARGO_HOME", "RUSTUP_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_JOBS", "GOCACHE", "GOPATH", "GOMODCACHE", "GOMAXPROCS", "PYTHONDONTWRITEBYTECODE"]
+}
+
+pub fn parse_cgroup_v2_cpu_max(raw: str) -> Option<u64> {
+    let parts = std.text.split_whitespace(raw)
+    if parts.len() < 2 || parts[0] == "max" { return .None }
+    let quota = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } | std.Overflow => return .None }
+    let period = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } | std.Overflow => return .None }
+    if quota == 0 || period == 0 { return .None }
+    .Some(std.num.max((quota + period - 1) / period, 1))
+}
+
+pub fn parse_cgroup_v1_cpu_quota(quota_raw: str, period_raw: str) -> Option<u64> {
+    let quota = std.num.parse_i64(quota_raw.trim()) catch { std.Malformed { .. } | std.Overflow => return .None }
+    let period = std.num.parse_i64(period_raw.trim()) catch { std.Malformed { .. } | std.Overflow => return .None }
+    if quota <= 0 || period <= 0 { return .None }
+    let q = quota.to_u64()
+    let p = period.to_u64()
+    .Some(std.num.max((q + p - 1) / p, 1))
+}
+
+priv fn read_optional_sys_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+}
+
+priv fn detect_linux_cgroup_cpus() -> Option<u64> needs { std.sys.Fs } {
+    if !std.os.linux() { return .None }
+    if read_optional_sys_text("/sys/fs/cgroup/cpu.max") is .Some(v2) {
+        if parse_cgroup_v2_cpu_max(v2) is .Some(n) { return .Some(n) }
+    }
+    let .Some(q) = read_optional_sys_text("/sys/fs/cgroup/cpu/cpu.cfs_quota_us") else { return .None }
+    let .Some(p) = read_optional_sys_text("/sys/fs/cgroup/cpu/cpu.cfs_period_us") else { return .None }
+    parse_cgroup_v1_cpu_quota(q, p)
 }
 
 priv fn windows_env_allowlist_all() -> Vec<str> {
@@ -1103,6 +1135,11 @@ pub fn LaunchPlan.build(req: ShellRequest, gate: aether_policy.PolicyGate, mut s
     }
 
     let env = base_environment()
+    if detect_linux_cgroup_cpus() is .Some(cpus) {
+        let val = "$cpus"
+        if env_get_index(env, "GOMAXPROCS").is_none() { env.push(pair("GOMAXPROCS", val)) }
+        if env_get_index(env, "CARGO_BUILD_JOBS").is_none() { env.push(pair("CARGO_BUILD_JOBS", val)) }
+    }
     if seatbelt_on {
         env_remove(mut env, ["TMPDIR", "GOCACHE", "GOPATH"])
         if ro_scratch is .Some(dir) {

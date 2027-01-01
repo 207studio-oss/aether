@@ -891,3 +891,14 @@ test "drain waits for either pipe and continues after the first EOF without losi
         assert err.data.to_str()? == "last"
     }
 }
+
+test "cgroup cpu quota parsers compute effective container cpu count" {
+    assert parse_cgroup_v2_cpu_max("100000 100000\n") == .Some(1)
+    assert parse_cgroup_v2_cpu_max("250000 100000") == .Some(3)
+    assert parse_cgroup_v2_cpu_max("50000 100000") == .Some(1)
+    assert parse_cgroup_v2_cpu_max("max 100000").is_none()
+    assert parse_cgroup_v2_cpu_max("").is_none()
+    assert parse_cgroup_v1_cpu_quota("100000\n", "100000\n") == .Some(1)
+    assert parse_cgroup_v1_cpu_quota("200000", "100000") == .Some(2)
+    assert parse_cgroup_v1_cpu_quota("-1", "100000").is_none()
+}

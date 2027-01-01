@@ -104,6 +104,33 @@ pub fn is_mutating_shell_cmd(cmd: str) -> bool {
     first_shell_mutation_token(cmd).is_some()
 }
 
+pub fn is_workspace_mutating_shell_cmd(cmd: str) -> bool {
+    let windows = std.os.target() == std.os.Os.Windows
+    for script in shell_readings(cmd, windows) {
+        for i in 0..script.commands.len() {
+            if simple_workspace_mutation_token(script.commands[i], windows).is_some() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn tmp_redirect_targets(cmd: str) -> Vec<str> {
+    let windows = std.os.target() == std.os.Os.Windows
+    let out: Vec<str> = []
+    for script in shell_readings(cmd, windows) {
+        for command in script.commands {
+            for r in command.redirects {
+                if writes_file(r.op, r.target) && is_tmp_redirect_target(r.target) && !out.contains(r.target.clone()) {
+                    out.push(r.target.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn invokes_lens(cmd: str) -> bool {
     let windows = std.os.windows()
     if !windows && !cmd.contains("lens") { return false }
@@ -263,6 +290,27 @@ priv fn writes_file(op: RedirectOp, target: str) -> bool {
         RedirectOp.Output | RedirectOp.Append | RedirectOp.Clobber | RedirectOp.OutputAll | RedirectOp.AppendAll | RedirectOp.ReadWrite => true,
     }
     to_file && !safe_redirect_sinks().contains(target.clone())
+}
+
+priv fn is_tmp_redirect_target(target: str) -> bool {
+    if target.contains("..") { return false }
+    target.starts_with("/tmp/") || target.starts_with("/var/tmp/")
+}
+
+priv fn simple_workspace_mutation_token(command: SimpleCommand, windows: bool) -> Option<str> {
+    for i in 0..command.redirects.len() {
+        let target = command.redirects[i].target
+        if writes_file(command.redirects[i].op, target) && !is_tmp_redirect_target(target) {
+            return .Some(">")
+        }
+    }
+    for start in invocation_starts(command.argv, windows) {
+        let found = command_mutation_token(command_basename(command.argv[start], windows), command.argv, start + 1, windows)
+        if found.is_some() {
+            return found
+        }
+    }
+    .None
 }
 
 priv fn simple_mutation_token(command: SimpleCommand, windows: bool) -> Option<str> {

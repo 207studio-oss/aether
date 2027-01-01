@@ -21,6 +21,7 @@ pub struct BatchOutcome {
 }
 
 const MAX_DURATION_S: u64 = 31536000
+const SIBLING_STRAGGLER_GRACE_MS: u64 = 8000
 
 @derive(Copy)
 priv struct Seconds {
@@ -77,6 +78,8 @@ priv struct MutableState {
     detach_after_s: Option<Seconds> = .None
     context_headroom_tokens: Option<u64> = .None
     batch_calls: u64 = 1
+    batch_generation: u64 = 0
+    batch_sibling_done: bool = false
     pending_runners: Vec<i32> = []
     mutating_detached_jobs: Vec<str> = []
     watch: aether_exec.workspace_watch.WorkspaceFileWatch
@@ -289,6 +292,10 @@ priv fn record_receipt(settings: ExecSettings, state: std.sync.Shared<std.sync.M
 }
 
 priv fn execute_cancellable(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall, seq: u64) -> OneOutcome needs { Services, aether_exec.win32.Kernel32 } {
+    execute_cancellable_in_parallel(settings, state, call, seq, .None)
+}
+
+priv fn execute_cancellable_in_parallel(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall, seq: u64, parallel_gen: Option<u64>) -> OneOutcome needs { Services, aether_exec.win32.Kernel32 } {
     if aether_exec.shell.Cancellation.requested() {
         return cancelled_before(call, "tool execution cancelled before start", .NoSubprocess)
     }
@@ -321,7 +328,7 @@ priv fn execute_cancellable(settings: ExecSettings, state: std.sync.Shared<std.s
         return cancelled_before(call, "tool execution cancelled before dispatch", .NoSubprocess)
     }
 
-    let outcome = dispatch(settings, state, call)
+    let outcome = dispatch(settings, state, call, parallel_gen)
     for item in outcome.result.media {
         if !item.receipt.is_empty() && !outcome.result.output.contains(item.receipt) {
             outcome.result.output.push("\n${item.receipt}")
@@ -423,25 +430,50 @@ priv fn should_skip_after_failed_patch(call: aether_core.ToolCall) -> bool {
     !is_read_only_inspection_cmd(cmd)
 }
 
+priv fn begin_parallel_batch(state: std.sync.Shared<std.sync.Mutex<MutableState>>) -> u64 {
+    std.sync.Shared.with_mutex(state, { mut s =>
+        s.batch_generation += 1
+        s.batch_sibling_done = false
+        s.batch_generation
+    })
+}
+
+priv fn mark_sibling_done(state: std.sync.Shared<std.sync.Mutex<MutableState>>, gen: u64) {
+    std.sync.Shared.with_mutex(state, { mut s =>
+        if s.batch_generation == gen { s.batch_sibling_done = true }
+    })
+}
+
+priv fn is_sibling_done(state: std.sync.Shared<std.sync.Mutex<MutableState>>, gen: u64) -> bool {
+    std.sync.Shared.with_mutex(state, { mut s => s.batch_generation == gen && s.batch_sibling_done })
+}
+
+priv fn run_parallel_call(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall, seq: u64, gen: u64) -> OneOutcome needs { Services, aether_exec.win32.Kernel32 } {
+    let out = execute_cancellable_in_parallel(settings, state, call, seq, .Some(gen))
+    if out.detached_job.is_none() { mark_sibling_done(state, gen) }
+    out
+}
+
 priv fn run_parallel(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, calls: [aether_core.ToolCall], base: u64, mut batch: BatchOutcome) needs { Services, aether_exec.win32.Kernel32 } {
     if calls.len() == 1 {
         absorb(mut batch, execute_cancellable(settings, state, calls[0], base))
         return
     }
+    let gen = begin_parallel_batch(state)
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<OneOutcome, std.tasks.NoError>>()
         let last = calls.len() - 1
         for i in 0..last {
-            tasks.push_linear(fork { execute_cancellable(settings, state, calls[i], base + i) })
+            tasks.push_linear(fork { run_parallel_call(settings, state, calls[i], base + i, gen) })
         }
-        let tail = execute_cancellable(settings, state, calls[last], base + last)
+        let tail = run_parallel_call(settings, state, calls[last], base + last, gen)
         for task in move tasks { absorb(mut batch, std.tasks.Task.join_ok(move task)) }
         absorb(mut batch, move tail)
     }
 }
 
-priv fn dispatch(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall) -> OneOutcome needs { Services, aether_exec.win32.Kernel32 } {
-    if call.name == "exec" || call.name == "sh" || call.name == "apply_patch" { return exec_sh(settings, state, call) }
+priv fn dispatch(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall, parallel_gen: Option<u64>) -> OneOutcome needs { Services, aether_exec.win32.Kernel32 } {
+    if call.name == "exec" || call.name == "sh" || call.name == "apply_patch" { return exec_sh(settings, state, call, parallel_gen) }
     if call.name == "patch" { return exec_patch(settings, state, call) }
     if call.name == "ctx" { return exec_ctx(settings, state, call) }
     failed(call, "unknown tool: ${call.name}")
@@ -562,7 +594,7 @@ priv fn current_fold_budget(state: std.sync.Shared<std.sync.Mutex<MutableState>>
     })
 }
 
-priv fn detach(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall, args: ShellArgs, job_dir: str, secs: Seconds, wall_yield: bool) -> Option<OneOutcome> needs { Services, aether_exec.win32.Kernel32 } {
+priv fn detach(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall, args: ShellArgs, job_dir: str, secs: Seconds, wall_yield: bool, parallel_gen: Option<u64>) -> Option<OneOutcome> needs { Services, aether_exec.win32.Kernel32 } {
     let exe = try {
         std.sys.Process.self_path()?
     } catch {
@@ -577,6 +609,9 @@ priv fn detach(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mut
         let pending: Option<i32> = .None
         let waited = if wall_yield {
             aether_exec.job_client.wait_started_job(job_dir, move started, secs.value * 1000, mut pending)
+        } else if parallel_gen is .Some(gen) && !is_read_only_inspection_cmd(args.cmd) {
+            let sibling_grace_ms = std.num.min(secs.value * 1000, SIBLING_STRAGGLER_GRACE_MS)
+            aether_exec.job_client.wait_started_job_with_sibling(job_dir, move started, secs.value * 1000, hard_limit_s * 1000, sibling_grace_ms, { => is_sibling_done(state, gen) }, mut pending)
         } else {
             aether_exec.job_client.wait_started_job_idle(job_dir, move started, secs.value * 1000, hard_limit_s * 1000, mut pending)
         }
@@ -588,7 +623,7 @@ priv fn detach(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mut
             settled.settled_job = .Some(waited.id.clone())
             return .Some(move settled)
         }
-        let elapsed_s = std.num.max(secs.value, timer.elapsed_ms() / 1000)
+        let elapsed_s = timer.elapsed_ms() / 1000
         let msg = if wall_yield {
             aether_exec.job_client.format_yield_ticket(waited, elapsed_s)
         } else {
@@ -701,7 +736,7 @@ priv fn job_spec(settings: ExecSettings, args: ShellArgs, fold_budget: Option<ae
     }
 }
 
-priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall) -> OneOutcome needs { Services, aether_exec.win32.Kernel32 } {
+priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall, parallel_gen: Option<u64>) -> OneOutcome needs { Services, aether_exec.win32.Kernel32 } {
     let args = try {
         shell_args(settings, state, call)?
     } catch {
@@ -730,7 +765,7 @@ priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mu
         (detach_window(settings, args.cmd, args.detach_after_s), false)
     }
     if detach_secs is .Some(secs) && settings.job_dir is .Some(job_dir) {
-        if detach(settings, state, call, args, job_dir, secs, wall_yield) is .Some(done) {
+        if detach(settings, state, call, args, job_dir, secs, wall_yield, parallel_gen) is .Some(done) {
             if mutating && (done.settled_job.is_some() || done.detached_job.is_some()) {
                 let detached_id = done.detached_job.clone()
                 std.sync.Shared.with_mutex(state, { mut s =>
@@ -1028,6 +1063,8 @@ priv fn can_parallelize(gate: aether_policy.PolicyGate, calls: [aether_core.Tool
     let read_paths: Set<str> = Set.new()
     let has_mutating_sh = false
     let has_sh = false
+    let cmds: Vec<str> = []
+    let tmp_writes: Vec<Vec<str>> = []
     for c in calls {
         if c.name == "patch" {
             let op = arg_str(c.arguments, "op") ?? ""
@@ -1040,19 +1077,28 @@ priv fn can_parallelize(gate: aether_policy.PolicyGate, calls: [aether_core.Tool
                 if read_paths.contains(resolved) || write_paths.contains(resolved) { return false }
                 let _ = write_paths.insert(resolved.clone())
             }
+            cmds.push("")
+            tmp_writes.push([])
         } else if c.name == "exec" || c.name == "sh" {
             has_sh = true
-            let mutating = match arg_str(c.arguments, "cmd") {
-                .Some(cmd) => aether_policy.is_mutating_shell_cmd(cmd),
-                .None => true,
-            }
+            let cmd = arg_str(c.arguments, "cmd") ?? ""
+            let mutating = if cmd.is_empty() { true } else { aether_policy.is_workspace_mutating_shell_cmd(cmd) }
             if mutating { has_mutating_sh = true }
+            cmds.push(cmd.clone())
+            tmp_writes.push(aether_policy.tmp_redirect_targets(cmd))
         } else {
             return false
         }
     }
     if has_mutating_sh && calls.len() > 1 { return false }
     if write_paths.len() > 0 && has_sh { return false }
+    for i in 0..tmp_writes.len() {
+        for target in tmp_writes[i] {
+            for j in 0..cmds.len() {
+                if i != j && cmds[j].contains(target) { return false }
+            }
+        }
+    }
     true
 }
 

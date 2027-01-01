@@ -72,3 +72,22 @@ test "failed apply_patch skips dependent exec verification but allows read-only 
     assert !should_skip_after_failed_patch(read)
     assert !should_skip_after_failed_patch(next_patch)
 }
+
+test "tmp log redirects parallelize with unrelated reads but serialize on shared tmp paths or workspace writes" {
+    provide { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("par-tmp")?
+        defer std.test.TempDir.close_quiet(move t)
+        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite, .None)?
+        let suite = aether_core.ToolCall { id: "1", name: "exec", arguments: std.json.Value.parse(r#"{"cmd":"go test ./... > /tmp/suite.log 2>&1"}"#)? }
+        let read_src = aether_core.ToolCall { id: "2", name: "exec", arguments: std.json.Value.parse(r#"{"cmd":"cat internal/app.go"}"#)? }
+        let read_log = aether_core.ToolCall { id: "3", name: "exec", arguments: std.json.Value.parse(r#"{"cmd":"grep FAIL /tmp/suite.log"}"#)? }
+        let write_ws = aether_core.ToolCall { id: "4", name: "exec", arguments: std.json.Value.parse(r#"{"cmd":"go test ./... > suite.log 2>&1"}"#)? }
+        assert aether_policy.is_mutating_shell_cmd("go test ./... > /tmp/suite.log 2>&1")
+        assert !aether_policy.is_workspace_mutating_shell_cmd("go test ./... > /tmp/suite.log 2>&1")
+        assert aether_policy.is_workspace_mutating_shell_cmd("go test ./... > suite.log 2>&1")
+        assert aether_policy.tmp_redirect_targets("go test ./... > /tmp/suite.log 2>&1") == ["/tmp/suite.log"]
+        assert can_parallelize(gate, [suite.clone(), read_src.clone()])
+        assert !can_parallelize(gate, [suite, read_log])
+        assert !can_parallelize(gate, [write_ws, read_src])
+    }
+}

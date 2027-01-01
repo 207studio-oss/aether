@@ -502,6 +502,10 @@ pub fn wait_started_job(job_dir: str, move initial: AsyncJobRecord, timeout_ms: 
 }
 
 pub fn wait_started_job_idle(job_dir: str, move initial: AsyncJobRecord, idle_timeout_ms: u64, hard_limit_ms: u64, mut pending: Option<i32>) -> AsyncJobRecord needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+    wait_started_job_with_sibling(job_dir, move initial, idle_timeout_ms, hard_limit_ms, 0, { => false }, mut pending)
+}
+
+pub fn wait_started_job_with_sibling(job_dir: str, move initial: AsyncJobRecord, idle_timeout_ms: u64, hard_limit_ms: u64, sibling_grace_ms: u64, sibling_ready: () -> bool, mut pending: Option<i32>) -> AsyncJobRecord needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
     let job_id = initial.id.clone()
     let pid = (initial.pid ?? 0u32).to_i32()
     let hard_ms = std.num.max(idle_timeout_ms, hard_limit_ms)
@@ -511,6 +515,7 @@ pub fn wait_started_job_idle(job_dir: str, move initial: AsyncJobRecord, idle_ti
     let sample_interval_ms: u64 = std.num.min(1000, std.num.max(250, idle_timeout_ms / 2))
     let last_active_ms: u64 = 0
     let last_sample_ms: u64 = 0
+    let sibling_seen_at_ms: Option<u64> = .None
     let prev = ActivitySample { log_bytes: sample_log_bytes(log_path(job_dir, job_id)), cpu_ticks: 0, io_bytes: 0 }
     let sampled_once = false
     loop {
@@ -522,6 +527,16 @@ pub fn wait_started_job_idle(job_dir: str, move initial: AsyncJobRecord, idle_ti
         if initial.state.is_terminal() {
             pending = .Some(pid)
             return initial
+        }
+        if sibling_grace_ms > 0 && sibling_seen_at_ms.is_none() && sibling_ready() {
+            sibling_seen_at_ms = .Some(elapsed)
+        }
+        if sibling_seen_at_ms is .Some(seen_at) {
+            let since_sibling = elapsed.saturating_sub(seen_at)
+            if since_sibling >= sibling_grace_ms {
+                pending = .Some(pid)
+                return initial
+            }
         }
         if hard_ms > idle_timeout_ms && elapsed >= last_sample_ms + sample_interval_ms {
             last_sample_ms = elapsed
@@ -542,6 +557,10 @@ pub fn wait_started_job_idle(job_dir: str, move initial: AsyncJobRecord, idle_ti
             return initial
         }
         let remaining = std.num.min(hard_ms - elapsed, idle_timeout_ms - idle_elapsed)
+        if sibling_seen_at_ms is .Some(seen_at) {
+            let rem_sibling = sibling_grace_ms.saturating_sub(elapsed.saturating_sub(seen_at))
+            remaining = std.num.min(remaining, rem_sibling)
+        }
         if !aether_exec.spawn.wait_exit_event(pid, std.num.min(remaining, 50)) {
             std.time.sleep(std.time.millis(std.num.min(remaining, backoff).to_i64()))
             backoff = std.num.min(backoff * 2, 16)
@@ -588,27 +607,23 @@ pub fn tail_job_log(job_dir: str, job_id: str, max_lines: u64) -> str needs { st
 }
 
 pub fn format_job_ticket(rec: AsyncJobRecord, elapsed_s: u64) -> str {
-    ticket(rec, elapsed_s, "")
+    ticket(rec, elapsed_s)
 }
 
 pub fn format_exec_ticket(rec: AsyncJobRecord, elapsed_s: u64) -> str {
-    ticket(rec, elapsed_s, " log=${rec.log_path}")
+    ticket(rec, elapsed_s)
 }
 
 pub fn format_yield_ticket(rec: AsyncJobRecord, elapsed_s: u64) -> str {
-    let lines = rec.cmd.lines()
-    let first = if lines.len() > 0 { lines[0].clone() } else { "" }
-    let preview = first[0..aether_exec.char_end(first, 100)].clone()
-    let bg_cmd = if std.os.windows() { "bg" } else { "env bg" }
-    "[async job=${rec.id} state=${rec.state.as_str()} elapsed=${elapsed_s}s cmd=`$preview` log=${rec.log_path}]\nRunning in background (completion auto-notifies on next turn; keep working without polling). Await if needed: $bg_cmd wait ${rec.id} | $bg_cmd kill ${rec.id}"
+    ticket(rec, elapsed_s)
 }
 
-priv fn ticket(rec: AsyncJobRecord, elapsed_s: u64, log: str) -> str {
+priv fn ticket(rec: AsyncJobRecord, elapsed_s: u64) -> str {
     let lines = rec.cmd.lines()
     let first = if lines.len() > 0 { lines[0].clone() } else { "" }
     let preview = first[0..aether_exec.char_end(first, 100)].clone()
     let bg_cmd = if std.os.windows() { "bg" } else { "env bg" }
-    "[async job=${rec.id} state=${rec.state.as_str()} elapsed=${elapsed_s}s cmd=`$preview`$log]\nAwait completion with: $bg_cmd wait ${rec.id} (blocks until done; avoid polling tail) | $bg_cmd kill ${rec.id}"
+    "[async job=${rec.id} state=${rec.state.as_str()} elapsed=${elapsed_s}s cmd=`$preview`]\nRunning in background (completion auto-notifies on next turn; keep working without polling). Await only if blocked: $bg_cmd wait ${rec.id} | $bg_cmd kill ${rec.id}"
 }
 
 pub fn format_job_completion(rec: AsyncJobRecord) -> str {

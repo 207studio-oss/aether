@@ -264,12 +264,16 @@ pub fn compact_shell_output_with_budget(cmd: str, raw: [u8], exit_code: i32, cap
     let trimmed = cmd.trim()
     let piped = trimmed.contains("|")
     let is_rg = !piped && (trimmed.starts_with("rg ") || trimmed.contains(" rg "))
+    let is_git_grep = !piped && (trimmed.starts_with("git grep ") || trimmed.contains(" git grep "))
     if is_rg && exit_code == 2 {
         let text = std.text.from_utf8_lossy(raw)
         return "[rg error exit=2: invalid pattern or unreadable path — not zero matches]\n$text"
     }
     if is_rg && exit_code == 1 && raw.len() == 0 {
         return "[rg: 0 matches (exit=1)]"
+    }
+    if is_git_grep && exit_code == 1 && raw.len() == 0 {
+        return "[git grep: 0 matches (exit=1)]"
     }
     if raw.len() > heavy_spill_threshold() {
         if !piped && (trimmed.contains("cargo test") || trimmed.contains("cargo check") || trimmed.contains("cargo build")) {
@@ -297,7 +301,7 @@ pub fn compact_shell_output_with_budget(cmd: str, raw: [u8], exit_code: i32, cap
             let handle = overflow_handle(raw, capped)
             return compact_git_diff_text(text, raw.len(), handle)
         }
-        if is_rg {
+        if is_rg || is_git_grep {
             let text = std.text.from_utf8_lossy(raw)
             let handle = overflow_handle(raw, capped)
             return compact_rg_text(text, raw.len(), handle)
@@ -731,13 +735,26 @@ priv fn all_digits(s: str) -> bool {
     true
 }
 
+priv fn looks_like_rel_path(s: str) -> bool {
+    if s.is_empty() || s.contains(" ") || s.contains("\t") { return false }
+    s.contains("/") || s.contains(".")
+}
+
 priv fn rg_row(line: str, mut file: str, mut row: str) -> bool {
     let first = line.find(":") catch { std.NotFound { .. } => return false }
-    let second = line.find_from(":", first + 1) catch { std.NotFound { .. } => return false }
-    let lno = line[first + 1..second].clone()
-    if !all_digits(lno) { return false }
-    file = line[0..first].clone()
-    row = "$lno:${line[second + 1..].trim()}"
+    let second_res: Result<u64, std.NotFound> = try line.find_from(":", first + 1)
+    if second_res is .Ok(second) {
+        let lno = line[first + 1..second].clone()
+        if all_digits(lno) && !lno.is_empty() {
+            file = line[0..first].clone()
+            row = "$lno:${line[second + 1..].trim()}"
+            return true
+        }
+    }
+    let head = line[0..first].clone()
+    if !looks_like_rel_path(head) { return false }
+    file = head
+    row = line[first + 1..].trim().clone()
     true
 }
 

@@ -691,6 +691,10 @@ test "live tools report finished jobs once and roll the workspace back to a snap
             finished_job(jobs, "j-old00001")?
             aether_agent.Tools.mark_completed_jobs_seen()
             assert aether_agent.Tools.new_job_notices().is_empty()
+            let killed_rec = aether_exec.job_client.AsyncJobRecord { id: "j-killed01", cmd: "npm run dev", cwd: "/", state: .Killed, started_unix_ms: 1, exit_code: .Some(137), log_path: "log" }
+            aether_exec.job_client.save_job_record(jobs, "j-killed01", killed_rec)?
+            assert aether_agent.Tools.completed_jobs().is_empty()
+            assert aether_agent.Tools.new_job_notices().is_empty()
             finished_job(jobs, "j-new00002")?
             let notices = aether_agent.Tools.new_job_notices()
             assert notices.len() == 1

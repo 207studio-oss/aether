@@ -65,6 +65,8 @@ pub service Tools {
     fn set_context_headroom(tokens: u64);
     fn mark_completed_jobs_seen();
     fn new_job_notices() -> Vec<str>;
+    fn completed_jobs() -> Vec<aether_exec.job_client.AsyncJobRecord>;
+    fn running_jobs() -> Vec<aether_exec.job_client.AsyncJobRecord>;
     fn is_mutating_shell_cmd(cmd: str) -> bool;
     fn workspace_digest() -> Option<str>;
     fn capture_snapshot(task_id: str, label: str) -> bool;
@@ -246,6 +248,8 @@ struct TurnState {
     last_verify_passed: bool = false
     stale_verification: bool = false
     stale_green_warned: bool = false
+    pending_bg_warned: bool = false
+    last_mutation_unix_ms: u64 = 0
     last_verify_summary: str = ""
 }
 
@@ -388,11 +392,36 @@ priv fn report_persist_failure(a: AgentLoop) needs { Session, Frontend } {
     try { persist_task_state(a)? } catch { TurnError { message } => Frontend.emit(AgentEvent.Error { message: message.clone() }) }
 }
 
+priv fn is_async_running_ticket(output: str) -> bool {
+    output.starts_with("[async job=") && output.contains(" state=running ")
+}
+
+priv fn ingest_completed_jobs(mut st: TurnState, jobs: Vec<aether_exec.job_client.AsyncJobRecord>) -> (str, bool) {
+    let notices: Vec<str> = []
+    let any_failed = false
+    for job in jobs {
+        notices.push(aether_exec.job_client.format_job_completion(job))
+        let ok = job.state == .Done && job.exit_code == .Some(0)
+        if !ok { any_failed = true }
+        if st.any_mutation && is_verification_runner_cmd(job.cmd) && job.started_unix_ms >= st.last_mutation_unix_ms {
+            if ok {
+                st.last_verify_passed = true
+                st.stale_verification = false
+                st.last_verify_summary = "async verification passed (${job.id})"
+            } else {
+                st.last_verify_passed = false
+                st.last_verify_summary = "async verification FAILED (${job.id})"
+            }
+        }
+    }
+    (std.text.join(notices, "\n\n"), any_failed)
+}
+
 priv fn run_step(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, user_prompt: str) -> Option<str> needs { Wire, Session, Tools, Frontend, aether_agent.exit_hook.Runner, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { TurnError } {
     if st.step > 1 {
-        let notices = Tools.new_job_notices()
-        if !notices.is_empty() {
-            let joined = std.text.join(notices, "\n\n")
+        let done_jobs = Tools.completed_jobs()
+        if !done_jobs.is_empty() {
+            let (joined, _) = ingest_completed_jobs(mut st, done_jobs)
             append_message(aether_core.Message.user_text("[async jobs completed]\n$joined"))?
         }
     }
@@ -888,6 +917,35 @@ priv fn finish_answer(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, use
                 .Exhausted { reason, .. } => fail done_check_failure(a, reason),
             }
         }
+        if below_limit {
+            let done_jobs = Tools.completed_jobs()
+            if !done_jobs.is_empty() {
+                let (joined, any_failed) = ingest_completed_jobs(mut st, done_jobs)
+                append_message(aether_core.Message.user_text("[async jobs completed]\n$joined"))?
+                persist_task_state(a)?
+                if any_failed { st.last_feedback = .Some(StepFeedback { has_error: true }) }
+                return .None
+            }
+            if !st.pending_bg_warned {
+                let pending_verify: Vec<str> = []
+                for job in Tools.running_jobs() {
+                    if is_verification_runner_cmd(job.cmd) {
+                        let lines = job.cmd.lines()
+                        let first = if lines.len() > 0 { lines[0].clone() } else { "" }
+                        let preview = take_chars(first, 80)
+                        pending_verify.push("${job.id} (`$preview`)")
+                    }
+                }
+                if !pending_verify.is_empty() {
+                    st.pending_bg_warned = true
+                    let bg_cmd = if std.os.windows() { "bg" } else { "env bg" }
+                    let summary = std.text.join(pending_verify, ", ")
+                    append_message(aether_core.Message.user_text("[async verification still running] $summary. Wait for completion with `$bg_cmd wait <id>` before finishing."))?
+                    persist_task_state(a)?
+                    return .None
+                }
+            }
+        }
         if below_limit && st.stale_verification && !st.stale_green_warned {
             st.stale_green_warned = true
             append_message(aether_core.Message.user_text("[stale green] Files were edited after the last passing verification. Re-run tests/checks to verify the final state before answering."))?
@@ -1008,7 +1066,7 @@ priv fn merge_agent_cancel_scope(cur: aether_policy.CancelScope, next: aether_po
     .NoSubprocess
 }
 
-priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streamed: StreamedStep) needs { Session, Tools, Frontend, std.sys.Fs } fails { TurnError } {
+priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streamed: StreamedStep) needs { Session, Tools, Frontend, std.sys.Fs, std.sys.Clock } fails { TurnError } {
     let budget_ceiling = match cfg.compaction_threshold_tokens {
         .Some(t) => if t > 0 { t } else { 160000 },
         .None => 160000,
@@ -1145,6 +1203,7 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streame
         st.any_mutation = true
         a.last_turn_mutated = true
         st.mutations_since_checkpoint = true
+        st.last_mutation_unix_ms = aether_exec.status.unix_ms_now()
     }
 
     let feedback = StepFeedback { prev_output_tokens: streamed.usage.output_tokens }
@@ -1165,7 +1224,7 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streame
             mut_after_verify = true
         }
         if st.any_mutation && cmd_opt is .Some(cmd) {
-            if (!is_mut_call || explicit_patch) && !aether_exec.executor.is_read_only_inspection_cmd(cmd) {
+            if (!is_mut_call || explicit_patch) && !aether_exec.executor.is_read_only_inspection_cmd(cmd) && !is_async_running_ticket(results[i].output) {
                 saw_verify = true
                 mut_after_verify = false
                 if is_err {

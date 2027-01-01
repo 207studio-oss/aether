@@ -261,6 +261,8 @@ pub layer Wire.Rig(move state: std.sync.Shared<std.sync.Mutex<RigState>>): Wire,
     fn set_context_headroom(tokens: u64) {}
     fn mark_completed_jobs_seen() {}
     fn new_job_notices() -> Vec<str> { [] }
+    fn completed_jobs() -> Vec<aether_exec.job_client.AsyncJobRecord> { [] }
+    fn running_jobs() -> Vec<aether_exec.job_client.AsyncJobRecord> { [] }
     fn is_mutating_shell_cmd(cmd: str) -> bool { cmd.contains(">") }
     fn workspace_digest() -> Option<str> { .None }
     fn capture_snapshot(task_id: str, label: str) -> bool {

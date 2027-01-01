@@ -473,3 +473,22 @@ test "diet_tool_output_with_raw writes raw bytes matching output hash for job pr
         assert !preview.contains("-> full output at ")
     }
 }
+
+test "git grep large output compacts by file and reports clean zero matches" {
+    provide { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("compact-gg")?
+        defer std.test.TempDir.close_quiet(move t)
+        assert compact_shell_output("git grep -n missing_symbol", std.bytes.of_str(""), 1) == "[git grep: 0 matches (exit=1)]"
+        let raw_num: str = ""
+        for i in 0..140 { raw_num.push("internal/storage/a.go:$i:match payload ${t.path()}\n") }
+        let out_num = compact_shell_output("git grep -n match", std.bytes.of_str(raw_num), 0)
+        assert out_num.starts_with("[rg compacted: 1 files, 140 matches")
+        assert out_num.contains("internal/storage/a.go (140 hits):")
+        let raw_plain: str = ""
+        for i in 0..140 { raw_plain.push("internal/storage/b.go:plain match $i ${t.path()}\n") }
+        let out_plain = compact_shell_output("git grep plain", std.bytes.of_str(raw_plain), 0)
+        assert out_plain.starts_with("[rg compacted: 1 files, 140 matches")
+        assert out_plain.contains("internal/storage/b.go (140 hits):")
+        assert !out_plain.contains("_other")
+    }
+}

@@ -127,12 +127,32 @@ priv fn insert_seen(mut seen: Set<str>, id: str) {
     let _ = seen.insert(id.clone())
 }
 
+priv fn completed_jobs_in(job_dir: str, mut seen: Set<str>) -> Vec<aether_exec.job_client.AsyncJobRecord> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys } {
+    let out: Vec<aether_exec.job_client.AsyncJobRecord> = []
+    for job in aether_supervisor.collect_newly_completed_jobs(job_dir, mut seen) {
+        if job.state != .Killed {
+            out.push(job.clone())
+        }
+    }
+    out
+}
+
 priv fn completed_notices(job_dir: str, mut seen: Set<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys } {
     let notices: Vec<str> = []
-    for job in aether_supervisor.collect_newly_completed_jobs(job_dir, mut seen) {
+    for job in completed_jobs_in(job_dir, mut seen) {
         notices.push(aether_exec.job_client.format_job_completion(job))
     }
     notices
+}
+
+priv fn running_jobs_in(job_dir: str) -> Vec<aether_exec.job_client.AsyncJobRecord> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys } {
+    let out: Vec<aether_exec.job_client.AsyncJobRecord> = []
+    for job in aether_supervisor.list_jobs(job_dir) {
+        if !job.state.is_terminal() {
+            out.push(job.clone())
+        }
+    }
+    out
 }
 
 pub fn share_executor(move executor: aether_exec.executor.ToolExecutor) -> std.sync.Shared<std.sync.Mutex<aether_exec.executor.ToolExecutor>> {
@@ -177,6 +197,14 @@ pub layer Tools.Exec(move executor: std.sync.Shared<std.sync.Mutex<aether_exec.e
     fn new_job_notices() -> Vec<str> {
         let .Some(dir) = job_dir_of(executor) else { return [] }
         std.sync.Shared.with_mutex(seen, { mut s => completed_notices(dir, mut s) })
+    }
+    fn completed_jobs() -> Vec<aether_exec.job_client.AsyncJobRecord> {
+        let .Some(dir) = job_dir_of(executor) else { return [] }
+        std.sync.Shared.with_mutex(seen, { mut s => completed_jobs_in(dir, mut s) })
+    }
+    fn running_jobs() -> Vec<aether_exec.job_client.AsyncJobRecord> {
+        let .Some(dir) = job_dir_of(executor) else { return [] }
+        running_jobs_in(dir)
     }
     fn is_mutating_shell_cmd(cmd: str) -> bool {
         aether_policy.is_mutating_shell_cmd(cmd)
@@ -452,6 +480,14 @@ pub layer Tools.Hosted(
     fn new_job_notices() -> Vec<str> {
         let .Some(dir) = job_dir_of(executor) else { return [] }
         std.sync.Shared.with_mutex(seen, { mut s => completed_notices(dir, mut s) })
+    }
+    fn completed_jobs() -> Vec<aether_exec.job_client.AsyncJobRecord> {
+        let .Some(dir) = job_dir_of(executor) else { return [] }
+        std.sync.Shared.with_mutex(seen, { mut s => completed_jobs_in(dir, mut s) })
+    }
+    fn running_jobs() -> Vec<aether_exec.job_client.AsyncJobRecord> {
+        let .Some(dir) = job_dir_of(executor) else { return [] }
+        running_jobs_in(dir)
     }
     fn is_mutating_shell_cmd(cmd: str) -> bool {
         aether_policy.is_mutating_shell_cmd(cmd)
