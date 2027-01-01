@@ -158,14 +158,16 @@ test "openai_responses_serializes_and_decodes_custom_freeform_apply_patch_for_gp
     })?
     assert test_str(body6, "tools.0.type") == "function"
     assert test_str(body6, "tools.0.name") == "exec"
-    assert test_str(body6, "tools.1.type") == "function"
+    assert test_str(body6, "tools.1.type") == "custom"
     assert test_str(body6, "tools.1.name") == "apply_patch"
+    assert test_str(body6, "tools.1.format.type") == "text"
     assert test_at(body6, "parallel_tool_calls").as_bool() == .Some(true)
-    assert test_str(body6, "input.1.type") == "function_call"
+    assert test_str(body6, "input.1.type") == "custom_tool_call"
     assert test_str(body6, "input.1.call_id") == "call_p1"
+    assert test_str(body6, "input.1.input") == raw_patch
     assert test_str(body6, "input.2.type") == "function_call"
     assert test_str(body6, "input.2.call_id") == "call_e1"
-    assert test_str(body6, "input.3.type") == "function_call_output"
+    assert test_str(body6, "input.3.type") == "custom_tool_call_output"
     assert test_str(body6, "input.3.call_id") == "call_p1"
     assert test_str(body6, "input.4.type") == "function_call_output"
     assert test_str(body6, "input.4.call_id") == "call_e1"

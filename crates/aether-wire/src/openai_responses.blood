@@ -29,8 +29,14 @@ priv fn replay_reasoning(r: aether_core.ReasoningBlock, model: str) -> Option<st
 }
 
 pub fn supports_custom_apply_patch(model: str) -> bool {
-    let _ = model
-    false
+    let lower = std.text.ascii_lower_str(model.trim())
+    let base = try {
+        let at = std.text.rfind(lower, "/")?
+        lower[at + 1..lower.len()].clone()
+    } catch {
+        std.NotFound => lower,
+    }
+    base.starts_with("gpt-5") || base.starts_with("gpt-6") || base.starts_with("codex")
 }
 
 priv fn push_assistant_items(mut input: Vec<std.json.Value>, m: aether_core.Message, model: str, use_custom_patch: bool, mut custom_call_ids: Set<str>) {
@@ -49,17 +55,6 @@ priv fn push_assistant_items(mut input: Vec<std.json.Value>, m: aether_core.Mess
             .ToolUse { call } => {
                 let custom_input: Option<str> = if use_custom_patch && call.name == "apply_patch" {
                     if call.arguments.get_view("patch") is .Some(pv) { pv.as_str() } else { .None }
-                } else if use_custom_patch && call.name == "exec" {
-                    let only_cmd = call.arguments.get_view("cwd").is_none()
-                        && call.arguments.get_view("timeout_s").is_none()
-                        && call.arguments.get_view("patch").is_none()
-                        && call.arguments.get_view("detach_after_s").is_none()
-                        && call.arguments.get_view("yield_s").is_none()
-                    if only_cmd && call.arguments.get_view("cmd") is .Some(cv) && cv.as_str() is .Some(raw_cmd) {
-                        .Some(raw_cmd)
-                    } else {
-                        .Some(call.arguments.encode())
-                    }
                 } else {
                     .None
                 }
@@ -121,16 +116,11 @@ pub fn build_body_with_files(req: aether_wire.CompletionRequest, files: aether_w
 
     let tools: Vec<std.json.Value> = []
     for t in req.tools {
-        if use_custom_patch && (t.name == "apply_patch" || t.name == "exec") {
-            let desc = if t.name == "exec" {
-                "${t.description} Pass raw shell command/script text directly (not JSON)."
-            } else {
-                t.description.clone()
-            }
+        if use_custom_patch && t.name == "apply_patch" {
             tools.push(aether_wire.jv.object([
                 ("type", aether_wire.jv.string("custom")),
                 ("name", aether_wire.jv.string(t.name)),
-                ("description", aether_wire.jv.string(desc)),
+                ("description", aether_wire.jv.string(t.description)),
                 ("format", aether_wire.jv.object([("type", aether_wire.jv.string("text"))])),
             ]))
         } else {

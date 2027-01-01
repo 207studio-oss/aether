@@ -1177,6 +1177,11 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streame
             }
         }
     }
+    let explicit_code_mut = batch_has_explicit_patch(streamed.tool_calls) || any_delegate_mutated
+    let verified_batch = saw_verify && !verify_failed && !feedback.has_error && !explicit_code_mut
+    if verified_batch {
+        mut_after_verify = false
+    }
     if mutated_step && mut_after_verify && st.last_verify_passed {
         st.stale_verification = true
         st.last_verify_passed = false
