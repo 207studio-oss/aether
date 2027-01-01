@@ -12,4 +12,6 @@ test "system prompt and builtin tools stay within 280 token diet" {
     assert !desc.contains("foreground-only")
     assert desc.contains("note")
     assert desc.contains("bg")
+    assert tools[0].parameters.get_view("properties") is .Some(props) && props.get_view("yield_s").is_none()
+    assert !SYSTEM_PROMPT.contains("yield_s")
 }

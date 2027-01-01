@@ -448,6 +448,32 @@ test "stage 1 loop nudge preserves unverified edits and context without collapsi
     }
 }
 
+test "same turn mutation followed by passing verification satisfies stale green without extra turn" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("chain-verify")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        let ws = std.path.join(root, "ws")
+        std.sys.Fs.make_dir_all(ws)?
+        let script: Vec<ScriptReply> = [
+            ScriptReply.Stream { items: [
+                call_item("c_mut1", "exec", "{\"cmd\":\"echo v1 > target.txt\"}"),
+                call_item("c_ver1", "exec", "{\"cmd\":\"test -f target.txt\"}"),
+            ] },
+            ScriptReply.Stream { items: [
+                call_item("c_mut2", "exec", "{\"cmd\":\"echo v2 > target.txt\"}"),
+                call_item("c_ver2", "exec", "{\"cmd\":\"test -f target.txt\"}"),
+            ] },
+            text_reply("VERIFIED_IN_SAME_TURN"),
+        ]
+        provide { Wire.Rig(rig(RigOptions { workspace: ws.clone() }, move script)), aether_agent.exit_hook.Runner.Sh(ws.clone()) } {
+            let agent = new_agent("chain-verify", std.path.join(root, "chain-verify.task.json"))
+            assert turn_outcome(mut agent, agent_config("openai", .None), "edit and verify") == "VERIFIED_IN_SAME_TURN"
+            assert RigControl.request_count() == 3
+        }
+    }
+}
+
 test "a rollback that fails after it began fails the turn as partially restored" {
     provide { std.sys.Host } {
         let cases: Vec<(Rollback, str)> = [(.Partial, "disk full"), (.SessionRefuses, "journal refused")]

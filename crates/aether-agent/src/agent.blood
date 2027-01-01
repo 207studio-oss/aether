@@ -993,22 +993,39 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streame
 
     let feedback = StepFeedback { prev_output_tokens: streamed.usage.output_tokens }
     let saw_verify = false
+    let verify_failed = false
+    let mut_after_verify = false
     for i in 0..streamed.tool_calls.len() {
-        if results[i].is_error { feedback.has_error = true }
-        if st.any_mutation && shell_cmd(streamed.tool_calls[i]) is .Some(cmd) {
-            if (!mutated_step || has_explicit_patch(streamed.tool_calls[i])) && !aether_exec.executor.is_read_only_inspection_cmd(cmd) {
+        let call = streamed.tool_calls[i]
+        let is_err = results[i].is_error
+        if is_err { feedback.has_error = true }
+        let cmd_opt = shell_cmd(call)
+        let explicit_patch = has_explicit_patch(call)
+        let is_mut_call = explicit_patch || (cmd_opt is .Some(c) && Tools.is_mutating_shell_cmd(c))
+        if is_mut_call {
+            st.any_mutation = true
+            mut_after_verify = true
+        }
+        if st.any_mutation && cmd_opt is .Some(cmd) {
+            if (!is_mut_call || explicit_patch) && !aether_exec.executor.is_read_only_inspection_cmd(cmd) {
                 saw_verify = true
-                if results[i].is_error { feedback.is_test_failure = true }
+                mut_after_verify = false
+                if is_err {
+                    feedback.is_test_failure = true
+                    verify_failed = true
+                } else {
+                    verify_failed = false
+                }
             }
         }
     }
-    if mutated_step && !saw_verify && st.last_verify_passed {
+    if mutated_step && mut_after_verify && st.last_verify_passed {
         st.stale_verification = true
         st.last_verify_passed = false
     }
     feedback.is_read_only_step = !mutated_step && !feedback.has_error && !saw_verify
-    if saw_verify {
-        if !feedback.has_error {
+    if saw_verify && !mut_after_verify {
+        if !verify_failed && !feedback.has_error {
             st.last_verify_passed = true
             st.stale_verification = false
             st.last_verify_summary = "verification passed at step $step_number"
@@ -1017,7 +1034,7 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streame
             st.last_verify_summary = "verification FAILED at step $step_number"
         }
     }
-    if saw_verify && !feedback.has_error && st.mutations_since_checkpoint && st.snapshots_enabled {
+    if saw_verify && !mut_after_verify && !verify_failed && !feedback.has_error && st.mutations_since_checkpoint && st.snapshots_enabled {
         let label = "cp_verified_$step_number"
         if Tools.capture_snapshot(a.identity.task_id, label) && Session.checkpoint(label) {
             st.last_clean_checkpoint = .Some(label)

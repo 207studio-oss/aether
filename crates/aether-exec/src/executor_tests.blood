@@ -63,3 +63,12 @@ test "direct ctx arguments agree with derived json including invalid shapes and 
         assert std.json.encode(direct.ok()) == std.json.encode(derived.ok())
     }
 }
+
+test "failed apply_patch skips dependent exec verification but allows read-only inspection" {
+    let verify = aether_core.ToolCall { id: "1", name: "exec", arguments: std.json.Value.parse(r#"{"cmd":"pytest -q"}"#)? }
+    let read = aether_core.ToolCall { id: "2", name: "exec", arguments: std.json.Value.parse(r#"{"cmd":"cat src/main.py"}"#)? }
+    let next_patch = aether_core.ToolCall { id: "3", name: "apply_patch", arguments: std.json.Value.parse(r#"{"patch":"x"}"#)? }
+    assert should_skip_after_failed_patch(verify)
+    assert !should_skip_after_failed_patch(read)
+    assert !should_skip_after_failed_patch(next_patch)
+}

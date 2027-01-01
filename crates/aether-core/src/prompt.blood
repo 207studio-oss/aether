@@ -1,6 +1,6 @@
 namespace aether_core
 
-pub const SYSTEM_PROMPT: str = "You are Aether, an autonomous engineering agent. Act directly with minimal preamble.\n\nTools:\n- exec(cmd, cwd?, timeout_s?, yield_s?): Run shell cmd (`note`, `env bg` on PATH).\n- apply_patch(patch): Apply native `*** Begin Patch` file edits.\n- `lens view|compare|sheet` returns images/video inline.\n\nRules:\n- Batch read-only `exec` calls in parallel; use `apply_patch` for edits.\n- Run builds/tests directly; set `yield_s` only to overlap a slow build with parallel work (completion auto-notifies); `env bg start` only for servers; verify before finishing."
+pub const SYSTEM_PROMPT: str = "You are Aether, an autonomous engineering agent. Act directly with minimal preamble.\n\nTools:\n- exec(cmd, cwd?, timeout_s?): Run shell cmd (`note`, `env bg` on PATH).\n- apply_patch(patch): Apply native `*** Begin Patch` file edits (multi-file supported).\n- `lens view|compare|sheet` returns images/video inline.\n\nRules:\n- Batch independent read-only `exec` calls in parallel; bundle related edits in one `apply_patch` and chain `apply_patch` + verification `exec` in the same turn.\n- Run builds/tests directly (`env bg start` only for servers); verify before finishing."
 
 priv fn host_label() -> str {
     match std.os.target() {
@@ -14,7 +14,7 @@ priv fn host_label() -> str {
 pub fn builtin_tools() -> Vec<ToolSpec> {
     let host: str = host_label()
     let parameters: std.json.Value = try {
-        std.json.Value.parse("{\"properties\":{\"cmd\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_s\":{\"minimum\":0,\"type\":\"integer\"},\"yield_s\":{\"minimum\":1,\"type\":\"integer\"}},\"required\":[\"cmd\"],\"type\":\"object\"}")?
+        std.json.Value.parse("{\"properties\":{\"cmd\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_s\":{\"minimum\":0,\"type\":\"integer\"}},\"required\":[\"cmd\"],\"type\":\"object\"}")?
     } catch {
         std.json.Bad { .. } => std.json.Value.Null
     }

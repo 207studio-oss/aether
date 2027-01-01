@@ -381,6 +381,7 @@ pub fn ToolExecutor.execute_batch_cancellable(e: ToolExecutor, calls: Vec<aether
     std.sync.Shared.with_mutex(e.state, { mut s => s.batch_calls = total_calls })
     let batch = empty_batch()
     batch.cancelled = aether_exec.shell.Cancellation.requested()
+    let patch_failed = false
     let start: u64 = 0
     while start < calls.len() {
         if batch.cancelled || aether_exec.shell.Cancellation.requested() {
@@ -390,13 +391,31 @@ pub fn ToolExecutor.execute_batch_cancellable(e: ToolExecutor, calls: Vec<aether
             start += 1
             continue
         }
+        if patch_failed && should_skip_after_failed_patch(calls[start]) {
+            let skipped = failed(calls[start], "tool execution skipped: preceding apply_patch failed")
+            batch.results.push(move skipped.result)
+            start += 1
+            continue
+        }
         let end = start + 1
         while end < calls.len() && can_parallelize(e.settings.gate, calls[start..end + 1]) { end += 1 }
+        let before_len = batch.results.len()
         let base = next_seq(e.state, end - start)
         run_parallel(e.settings, e.state, calls[start..end], base, mut batch)
+        for idx in before_len..batch.results.len() {
+            if batch.results[idx].name == "apply_patch" && batch.results[idx].is_error {
+                patch_failed = true
+            }
+        }
         start = end
     }
     batch
+}
+
+priv fn should_skip_after_failed_patch(call: aether_core.ToolCall) -> bool {
+    if call.name != "exec" && call.name != "sh" { return false }
+    let .Some(cmd) = arg_str(call.arguments, "cmd") else { return true }
+    !is_read_only_inspection_cmd(cmd)
 }
 
 priv fn run_parallel(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, calls: [aether_core.ToolCall], base: u64, mut batch: BatchOutcome) needs { Services, aether_exec.win32.Kernel32 } {
