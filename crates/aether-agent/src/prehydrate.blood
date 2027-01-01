@@ -604,7 +604,9 @@ priv fn hash_walk_tree(workspace: str) -> str needs { std.sys.Fs } {
         let items = try { std.sys.Fs.list(cur_dir)? } catch { std.sys.IoError { .. } => continue }
         let names: Vec<str> = []
         for item in items {
-            if !is_ignored_top_entry(item.name) { names.push(item.name.clone()) }
+            if !is_ignored_top_entry(item.name) && !item.name.ends_with(".pyc") && !item.name.ends_with(".pyo") {
+                names.push(item.name.clone())
+            }
         }
         names.sort()
         let sub_dirs: Vec<str> = []
@@ -616,7 +618,7 @@ priv fn hash_walk_tree(workspace: str) -> str needs { std.sys.Fs } {
             match meta.kind {
                 .File => hasher.update(std.bytes.of_str("$rel:${meta.len}:${meta.modified.ns}:${meta.changed.ns}\n")),
                 .Dir => {
-                    hasher.update(std.bytes.of_str("$rel/d:${meta.modified.ns}\n"))
+                    hasher.update(std.bytes.of_str("$rel/d\n"))
                     sub_dirs.push(full)
                     sub_prefixes.push(rel)
                 }

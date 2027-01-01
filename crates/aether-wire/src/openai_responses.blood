@@ -29,14 +29,8 @@ priv fn replay_reasoning(r: aether_core.ReasoningBlock, model: str) -> Option<st
 }
 
 pub fn supports_custom_apply_patch(model: str) -> bool {
-    let lower = std.text.ascii_lower_str(model.trim())
-    let base = try {
-        let at = std.text.rfind(lower, "/")?
-        lower[at + 1..lower.len()].clone()
-    } catch {
-        std.NotFound => lower,
-    }
-    base.starts_with("gpt-5") || base.starts_with("gpt-6") || base.starts_with("codex")
+    let _ = model
+    false
 }
 
 priv fn push_assistant_items(mut input: Vec<std.json.Value>, m: aether_core.Message, model: str, use_custom_patch: bool, mut custom_call_ids: Set<str>) {
@@ -170,6 +164,7 @@ pub fn build_body_with_files(req: aether_wire.CompletionRequest, files: aether_w
     }
     if !tools.is_empty() {
         body = aether_wire.jv.with_member(body, "tools", aether_wire.jv.list(tools))
+        body = aether_wire.jv.with_member(body, "parallel_tool_calls", aether_wire.jv.boolean(true))
     }
     if req.prompt_cache_key is .Some(key) {
         body = aether_wire.jv.with_member(body, "prompt_cache_key", aether_wire.jv.string(key))

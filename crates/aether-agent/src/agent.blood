@@ -965,6 +965,26 @@ priv fn batch_has_explicit_patch(calls: Vec<aether_core.ToolCall>) -> bool {
     false
 }
 
+priv fn is_verification_runner_cmd(cmd: str) -> bool {
+    let lower = std.text.ascii_lower_str(cmd)
+    lower.contains("pytest")
+        || lower.contains("unittest")
+        || lower.contains("cargo test")
+        || lower.contains("cargo check")
+        || lower.contains("cargo clippy")
+        || lower.contains("go test")
+        || lower.contains("npm test")
+        || lower.contains("npm run build")
+        || lower.contains("npm run test")
+        || lower.contains("vitest")
+        || lower.contains("jest")
+        || lower.contains("tsc ")
+        || lower.contains("tsc\n")
+        || lower.ends_with("tsc")
+        || lower.contains("blood test")
+        || lower.contains("blood check")
+}
+
 priv fn batch_has_mutation(calls: Vec<aether_core.ToolCall>) -> bool needs { Tools } {
     for call in calls {
         if has_explicit_patch(call) { return true }
@@ -1137,7 +1157,8 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streame
         if is_err { feedback.has_error = true }
         let cmd_opt = shell_cmd(call)
         let explicit_patch = has_explicit_patch(call)
-        let is_mut_call = explicit_patch || delegate_mutated_flags[i] || (cmd_opt is .Some(c) && Tools.is_mutating_shell_cmd(c))
+        let shell_mut = cmd_opt is .Some(c) && Tools.is_mutating_shell_cmd(c) && !is_verification_runner_cmd(c)
+        let is_mut_call = explicit_patch || delegate_mutated_flags[i] || (mutated_step && shell_mut)
         if is_mut_call {
             st.any_mutation = true
             a.last_turn_mutated = true
