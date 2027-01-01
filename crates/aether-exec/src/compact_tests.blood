@@ -428,5 +428,22 @@ test "explicit file reads keep up to 600 lines inline while noisy outputs still 
 
         let noisy_out = compact_shell_output("seq 1 500", std.bytes.of_str(src), 0)
         assert noisy_out.starts_with("[folded:")
+
+        let (hi_chars, hi_lines) = dynamic_fold_limits("cat worker.rs", FoldBudget { headroom_tokens: 150000, batch_calls: 1 })
+        assert hi_chars == 64000 && hi_lines >= 1800
+
+        let (split_chars, _) = dynamic_fold_limits("cat worker.rs", FoldBudget { headroom_tokens: 120000, batch_calls: 4 })
+        assert split_chars == 15000
+
+        let (low_chars, low_lines) = dynamic_fold_limits("cat worker.rs", FoldBudget { headroom_tokens: 4000, batch_calls: 1 })
+        assert low_chars == 8000 && low_lines >= 220
+
+        let big_src = ""
+        for i in 1..=900 { big_src.push("line $i: let x_$i = $i;\n") }
+        let spacious = compact_shell_output_with_budget("cat worker.rs", std.bytes.of_str(big_src), 0, false, .Some(FoldBudget { headroom_tokens: 150000, batch_calls: 1 }))
+        assert !spacious.starts_with("[folded:") && spacious.contains("line 900:")
+
+        let tight = compact_shell_output_with_budget("cat worker.rs", std.bytes.of_str(big_src), 0, false, .Some(FoldBudget { headroom_tokens: 4000, batch_calls: 1 }))
+        assert tight.starts_with("[folded:")
     }
 }

@@ -168,6 +168,9 @@ pub layer Tools.Exec(move executor: std.sync.Shared<std.sync.Mutex<aether_exec.e
     fn set_turn_attempt(turn_id: str, attempt_id: str) {
         std.sync.Shared.with_mutex(executor, { mut e => e.set_turn_attempt(turn_id, attempt_id) })
     }
+    fn set_context_headroom(tokens: u64) {
+        std.sync.Shared.with_mutex(executor, { mut e => e.set_context_headroom(.Some(tokens)) })
+    }
     fn mark_completed_jobs_seen() {
         if job_dir_of(executor) is .Some(dir) { mark_seen(dir, seen) }
     }

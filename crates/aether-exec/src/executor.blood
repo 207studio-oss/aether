@@ -75,6 +75,8 @@ priv struct MutableState {
     call_seq: u64 = 0
     shell_timeout_s: Option<Seconds> = .Some(Seconds { value: 60 })
     detach_after_s: Option<Seconds> = .None
+    context_headroom_tokens: Option<u64> = .None
+    batch_calls: u64 = 1
     pending_runners: Vec<i32> = []
     mutating_detached_jobs: Vec<str> = []
     watch: aether_exec.workspace_watch.WorkspaceFileWatch
@@ -170,6 +172,10 @@ pub fn ToolExecutor.default_shell_timeout(e: ToolExecutor) -> Option<u64> {
 
 pub fn ToolExecutor.set_default_detach_after(e: ToolExecutor, detach_after_s: Option<u64>) {
     std.sync.Shared.with_mutex(e.state, { mut s => s.detach_after_s = Seconds.clamped(detach_after_s) })
+}
+
+pub fn ToolExecutor.set_context_headroom(e: ToolExecutor, tokens: Option<u64>) {
+    std.sync.Shared.with_mutex(e.state, { mut s => s.context_headroom_tokens = tokens })
 }
 
 pub fn ToolExecutor.detach_after_for(e: ToolExecutor, call: aether_core.ToolCall) -> Option<u64> {
@@ -371,6 +377,8 @@ priv fn absorb(mut batch: BatchOutcome, move one: OneOutcome) {
 
 pub fn ToolExecutor.execute_batch_cancellable(e: ToolExecutor, calls: Vec<aether_core.ToolCall>) -> BatchOutcome needs { Services, aether_exec.win32.Kernel32 } {
     reap_runners(e.state)
+    let total_calls = std.num.max(calls.len(), 1)
+    std.sync.Shared.with_mutex(e.state, { mut s => s.batch_calls = total_calls })
     let batch = empty_batch()
     batch.cancelled = aether_exec.shell.Cancellation.requested()
     let start: u64 = 0
@@ -521,13 +529,22 @@ priv fn reap_runners(state: std.sync.Shared<std.sync.Mutex<MutableState>>) needs
     })
 }
 
+priv fn current_fold_budget(state: std.sync.Shared<std.sync.Mutex<MutableState>>) -> Option<aether_exec.compact.FoldBudget> {
+    std.sync.Shared.with_mutex(state, { mut s =>
+        match s.context_headroom_tokens {
+            .Some(headroom) => .Some(aether_exec.compact.FoldBudget { headroom_tokens: headroom, batch_calls: s.batch_calls }),
+            .None => .None,
+        }
+    })
+}
+
 priv fn detach(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall, args: ShellArgs, job_dir: str, secs: Seconds, wall_yield: bool) -> Option<OneOutcome> needs { Services, aether_exec.win32.Kernel32 } {
     let exe = try {
         std.sys.Process.self_path()?
     } catch {
         std.sys.IoError { .. } => return .None,
     }
-    let spec = job_spec(settings, args)
+    let spec = job_spec(settings, args, current_fold_budget(state))
     let hard_limit_s = std.num.max(secs.value, spec.timeout_s ?? 180)
     spec.lens = .Some(lens_call(settings))
     try {
@@ -632,16 +649,17 @@ priv fn lens_call(settings: ExecSettings) -> aether_exec.shell.LensCall needs { 
     aether_exec.shell.LensCall.new(root, aether_exec.services.SessionOps.lens_epoch())
 }
 
-priv fn shell_request(settings: ExecSettings, args: ShellArgs) -> aether_exec.shell.ShellRequest needs { std.sys.Fs } {
+priv fn shell_request(settings: ExecSettings, args: ShellArgs, fold_budget: Option<aether_exec.compact.FoldBudget> = .None) -> aether_exec.shell.ShellRequest needs { std.sys.Fs } {
     let request = aether_exec.shell.ShellRequest.new(args.cmd, raw_seconds(args.timeout_s), settings.sandbox, settings.supervisor)
     request.cwd_override = args.cwd.clone()
     request.status_dir = settings.exec_status_dir.clone()
     request.extra_write_dirs = harness_write_dirs(settings)
+    request.fold_budget = fold_budget
     request.export_harness_paths(settings.ledger_path, settings.job_dir)
     request
 }
 
-priv fn job_spec(settings: ExecSettings, args: ShellArgs) -> aether_exec.job_client.AsyncJobSpec needs { std.sys.Fs, std.sys.Random } {
+priv fn job_spec(settings: ExecSettings, args: ShellArgs, fold_budget: Option<aether_exec.compact.FoldBudget> = .None) -> aether_exec.job_client.AsyncJobSpec needs { std.sys.Fs, std.sys.Random } {
     aether_exec.job_client.AsyncJobSpec {
         id: aether_exec.job_client.new_job_id(),
         cmd: args.cmd.clone(),
@@ -655,6 +673,7 @@ priv fn job_spec(settings: ExecSettings, args: ShellArgs) -> aether_exec.job_cli
         read_roots: settings.gate.read_roots(),
         write_scratch: settings.gate.write_scratch(),
         extra_write_dirs: harness_write_dirs(settings),
+        fold_budget,
     }
 }
 
@@ -700,7 +719,7 @@ priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mu
         }
     }
 
-    let request = shell_request(settings, args)
+    let request = shell_request(settings, args, current_fold_budget(state))
     let lens = lens_call(settings)
     lens.export_to(mut request)
     let session = std.sync.Shared.with_mutex(state, { mut s => borrow_session(mut s) })

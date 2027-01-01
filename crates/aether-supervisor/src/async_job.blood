@@ -238,7 +238,7 @@ pub fn run_bg_runner_main(job_dir: str, job_id: str) -> u8
     let elapsed_ms: u64 = elapsed_since(started)
     let bytes: Vec<u8> = try { std.sys.Fs.read(log)? } catch { std.sys.IoError { .. } => [] }
     let output_hash: str = aether_exec.blake3_hex(bytes)
-    let folded: str = aether_exec.compact.compact_shell_output(spec.cmd, bytes, exit.code)
+    let folded: str = aether_exec.compact.compact_shell_output_with_budget(spec.cmd, bytes, exit.code, false, spec.fold_budget)
     let summary: str = if exit.notice is .Some(notice) { "$notice\n$folded" } else { folded }
     let current: Result<aether_exec.job_client.AsyncJobRecord, aether_exec.job_client.JobError> = try aether_exec.job_client.load_job_raw(job_dir, job_id)
     if current is .Ok(found) {

@@ -258,6 +258,7 @@ pub layer Wire.Rig(move state: std.sync.Shared<std.sync.Mutex<RigState>>): Wire,
     fn workspace() -> str { rig_options(state).workspace.clone() }
     fn can_write_workspace() -> bool { true }
     fn set_turn_attempt(turn_id: str, attempt_id: str) {}
+    fn set_context_headroom(tokens: u64) {}
     fn mark_completed_jobs_seen() {}
     fn new_job_notices() -> Vec<str> { [] }
     fn is_mutating_shell_cmd(cmd: str) -> bool { cmd.contains(">") }

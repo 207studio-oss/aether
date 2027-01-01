@@ -153,6 +153,7 @@ pub struct ShellRequest {
     pub status_dir: Option<str> = .None
     pub extra_env: Vec<Vec<str>>
     pub extra_write_dirs: Vec<str>
+    pub fold_budget: Option<aether_exec.compact.FoldBudget> = .None
 }
 
 pub fn ShellRequest.new(cmd: str, timeout_s: Option<u64>, sandbox: aether_policy.SandboxConfig, launcher: aether_exec.supervisor.SupervisorLauncher) -> ShellRequest {
@@ -1018,9 +1019,9 @@ priv fn combine_streams(out_bytes: [u8], err_bytes: [u8]) -> std.bytes.Bytes {
     combined
 }
 
-priv fn format_shell_outcome(cmd: str, out_bytes: [u8], out_capped: bool, err_bytes: [u8], err_capped: bool, exit_code: i32, reaped_background: u32, ro_seatbelt: bool, started_ns: i64) -> ShellOutcome needs { aether_exec.PrivateTemp, std.sys.Clock } {
+priv fn format_shell_outcome(cmd: str, out_bytes: [u8], out_capped: bool, err_bytes: [u8], err_capped: bool, exit_code: i32, reaped_background: u32, ro_seatbelt: bool, started_ns: i64, fold_budget: Option<aether_exec.compact.FoldBudget> = .None) -> ShellOutcome needs { aether_exec.PrivateTemp, std.sys.Clock } {
     let combined = combine_streams(out_bytes, err_bytes)
-    let compacted = aether_exec.compact.compact_shell_output(cmd, combined.view_of(), exit_code, out_capped || err_capped)
+    let compacted = aether_exec.compact.compact_shell_output_with_budget(cmd, combined.view_of(), exit_code, out_capped || err_capped, fold_budget)
     let elapsed_ns = std.time.wall_ns() - started_ns
     let elapsed_ms: u64 = if elapsed_ns < 0 { 0 } else { (elapsed_ns / 1000000).to_u64() }
     let body: str = if exit_code == 0 {
@@ -1163,7 +1164,7 @@ pub fn run_shell_request(req: ShellRequest, gate: aether_policy.PolicyGate, mut 
     let err = ShellCapture.new()
     match aether_exec.supervisor.SupervisedProcess.run_to_terminal(mut sup, [], mut out, mut err, mut status) {
         .Exited { code, lingering } => {
-            let outcome = format_shell_outcome(req.cmd, out.data.view_of(), out.capped, err.data.view_of(), err.capped, code, lingering, plan.ro_seatbelt, started_ns)
+            let outcome = format_shell_outcome(req.cmd, out.data.view_of(), out.capped, err.data.view_of(), err.capped, code, lingering, plan.ro_seatbelt, started_ns, req.fold_budget)
             append_shell_note(outcome, plan.note, mut session.note_shown)
         },
         .TimedOut => {
