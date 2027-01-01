@@ -1001,7 +1001,7 @@ pub fn output_log_path(output: str) -> str needs { aether_exec.PrivateTemp } {
     }
 }
 
-pub fn diet_tool_output(cmd: str, output: str) -> str needs { aether_exec.PrivateTemp } {
+pub fn diet_tool_output_with_raw(cmd: str, output: str, raw: [u8]) -> str needs { aether_exec.PrivateTemp } {
     if leads_with_file_reader(cmd) { return output.clone() }
     let lines = output.lines()
     let dieted: Vec<str> = []
@@ -1009,7 +1009,7 @@ pub fn diet_tool_output(cmd: str, output: str) -> str needs { aether_exec.Privat
     if folded == 0 { return output.clone() }
     if overflow_path_in_header(output).is_none() {
         let at: u64 = if lines.len() > 0 && lines[0].starts_with("[exit=") { 1 } else { 0 }
-        let note = "[folded: $folded build/test progress lines -> full output at ${overflow_handle(output, false)}]"
+        let note = "[folded: $folded build/test progress lines -> full output at ${overflow_handle(raw, false)}]"
         let with_note: Vec<str> = []
         for i in 0..at { with_note.push(dieted[i].clone()) }
         with_note.push(note)
@@ -1017,4 +1017,8 @@ pub fn diet_tool_output(cmd: str, output: str) -> str needs { aether_exec.Privat
         dieted = with_note
     }
     std.text.join(dieted, "\n")
+}
+
+pub fn diet_tool_output(cmd: str, output: str) -> str needs { aether_exec.PrivateTemp } {
+    diet_tool_output_with_raw(cmd, output, std.bytes.of_str(output))
 }

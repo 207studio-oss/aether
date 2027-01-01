@@ -1025,9 +1025,9 @@ priv fn format_shell_outcome(cmd: str, out_bytes: [u8], out_capped: bool, err_by
     let elapsed_ns = std.time.wall_ns() - started_ns
     let elapsed_ms: u64 = if elapsed_ns < 0 { 0 } else { (elapsed_ns / 1000000).to_u64() }
     let body: str = if exit_code == 0 {
-        if compacted.is_empty() { "[exit=0, ${elapsed_ms}ms]" } else { compacted }
+        if compacted.is_empty() { "[exit=0, ${elapsed_ms}ms]" } else { aether_exec.compact.diet_tool_output_with_raw(cmd, compacted, combined.view_of()) }
     } else {
-        "[exit=$exit_code, ${elapsed_ms}ms]\n$compacted"
+        aether_exec.compact.diet_tool_output_with_raw(cmd, "[exit=$exit_code, ${elapsed_ms}ms]\n$compacted", combined.view_of())
     }
     if ro_seatbelt && body.contains(HEREDOC_FAILURE_MARKER) {
         if !body.ends_with("\n") { body.push("\n") }

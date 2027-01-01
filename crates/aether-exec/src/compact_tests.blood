@@ -447,3 +447,20 @@ test "explicit file reads keep up to 600 lines inline while noisy outputs still 
         assert tight.starts_with("[folded:")
     }
 }
+
+test "diet_tool_output_with_raw writes raw bytes matching output hash for job preview" {
+    provide { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.sys.Host } {
+        let raw_str: str = ""
+        for i in 1..=12 { raw_str.push("Collecting pkg_$i==1.0.0\n") }
+        raw_str.push("Successfully installed pkg_12\n")
+        let raw = std.bytes.of_str(raw_str)
+        let hash = aether_exec.blake3_hex(raw)
+        let compacted = compact_shell_output("pip install -r req.txt", raw, 0)
+        let dieted = diet_tool_output_with_raw("pip install -r req.txt", compacted, raw)
+        assert dieted.contains("12 progress lines folded: pip ×12")
+        assert dieted.contains("Successfully installed pkg_12")
+        let preview = job_fold_preview(dieted, .Some(hash)) ?? ""
+        assert !preview.is_empty()
+        assert !preview.contains("-> full output at ")
+    }
+}

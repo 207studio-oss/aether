@@ -314,6 +314,26 @@ test "heredoc hint is appended once only for readonly seatbelt heredoc failures"
     }
 }
 
+test "format_shell_outcome diets build progress runs while keeping errors and file reads verbatim" {
+    provide { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.sys.Host } {
+        let log: str = ""
+        for i in 1..=20 { log.push("[ ${i * 5}%] Building CXX object src/m_$i.cpp.o\n") }
+        log.push("src/m_20.cpp:12:5: error: unknown type name 'Foo'\n")
+        let out_bytes = std.bytes.Bytes.new()
+        out_bytes.push_str(log)
+        let empty = std.bytes.Bytes.new()
+
+        let build = format_shell_outcome("cmake --build build", out_bytes.view_of(), false, empty.view_of(), false, 1, 0, false, std.time.wall_ns())
+        assert build.output.contains("20 progress lines folded: cmake ×20")
+        assert build.output.contains("error: unknown type name 'Foo'")
+        assert !build.output.contains("m_7.cpp.o")
+
+        let read = format_shell_outcome("cat build.log", out_bytes.view_of(), false, empty.view_of(), false, 0, 0, false, std.time.wall_ns())
+        assert !read.output.contains("progress lines folded")
+        assert read.output.contains("m_7.cpp.o")
+    }
+}
+
 test "session tmp pid parser requires exact shape" {
     assert parse_session_tmp_pid("aether-tmp-123-deadbeef") == .Some(123)
     assert parse_session_tmp_pid("aether-tmp-0-deadbeef").is_none()
