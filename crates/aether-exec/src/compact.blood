@@ -29,8 +29,7 @@ pub fn dynamic_fold_limits(cmd: str, budget: FoldBudget) -> (u64, u64) {
     let divisor = std.num.max(budget.batch_calls, 1)
     let per_call_tokens = budget.headroom_tokens / divisor
     if is_file_read_command(cmd) {
-        let target_chars = per_call_tokens / 2
-        let chars = std.num.min(std.num.max(target_chars, 8000), 64000)
+        let chars = std.num.min(std.num.max(per_call_tokens, 8000), 64000)
         let lines = std.num.max(chars / 35, 220)
         return (chars, lines)
     }
@@ -100,7 +99,7 @@ priv fn is_file_read_bin(bin: str) -> bool {
 }
 
 priv fn is_noisy_bin(bin: str) -> bool {
-    for name in ["grep", "rg", "find", "cargo", "pytest", "python", "python3", "go", "npm", "pnpm", "yarn", "make", "cmake", "gcc", "clang", "rustc", "blood", "vein", "apt", "apt-get", "pip", "pip3", "curl", "wget", "docker"] {
+    for name in ["cargo", "pytest", "python", "python3", "go", "npm", "pnpm", "yarn", "make", "cmake", "gcc", "clang", "rustc", "blood", "vein", "apt", "apt-get", "pip", "pip3", "curl", "wget", "docker"] {
         if bin == name { return true }
     }
     false

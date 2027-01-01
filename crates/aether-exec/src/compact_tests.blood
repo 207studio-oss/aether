@@ -433,7 +433,13 @@ test "explicit file reads keep up to 600 lines inline while noisy outputs still 
         assert hi_chars == 64000 && hi_lines >= 1800
 
         let (split_chars, _) = dynamic_fold_limits("cat worker.rs", FoldBudget { headroom_tokens: 120000, batch_calls: 4 })
-        assert split_chars == 15000
+        assert split_chars == 30000
+
+        let (mixed_chars, _) = dynamic_fold_limits("cat worker.rs; grep -n fn worker.rs", FoldBudget { headroom_tokens: 120000, batch_calls: 2 })
+        assert mixed_chars == 60000
+
+        let (grep_only_chars, _) = dynamic_fold_limits("grep -n fn worker.rs", FoldBudget { headroom_tokens: 120000, batch_calls: 2 })
+        assert grep_only_chars == 15000
 
         let (low_chars, low_lines) = dynamic_fold_limits("cat worker.rs", FoldBudget { headroom_tokens: 4000, batch_calls: 1 })
         assert low_chars == 8000 && low_lines >= 220
