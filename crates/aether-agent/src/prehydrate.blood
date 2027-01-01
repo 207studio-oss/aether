@@ -364,8 +364,15 @@ priv fn is_def_line(line: str) -> bool {
         || line.contains("type ") || line.contains("const ")
 }
 
-priv fn run_multi_symbol_grep(workspace: str, symbols: Vec<str>) -> Option<str> needs { std.sys.Process } {
-    if symbols.is_empty() { return .None }
+priv fn probe_rg_available() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("rg")
+    cmd.args.push("--version")
+    let out: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => .None }
+    out.is_some()
+}
+
+priv fn run_multi_symbol_grep(workspace: str, symbols: Vec<str>, has_git: bool) -> (Option<str>, bool) needs { std.sys.Process } {
+    if symbols.is_empty() { return (.None, probe_rg_available()) }
     let max_per_file = "${symbols.len() * 3}"
     let rg = std.sys.command("rg")
     rg.cwd = workspace.clone()
@@ -385,7 +392,24 @@ priv fn run_multi_symbol_grep(workspace: str, symbols: Vec<str>) -> Option<str> 
     }
     if rg_out is .Some(out) {
         let ok = if out.status is .Code { code } { code == 0 } else { false }
-        return if ok { .Some(out.stdout.trim()) } else { .None }
+        return (if ok { .Some(out.stdout.trim()) } else { .None }, true)
+    }
+    if has_git {
+        let gg = std.sys.command("git")
+        gg.cwd = workspace.clone()
+        for arg in ["--no-optional-locks", "grep", "-n", "-H", "-F", "-I", "--max-count", max_per_file.clone()] {
+            gg.args.push(arg.clone())
+        }
+        for sym in symbols {
+            gg.args.push("-e")
+            gg.args.push(sym.clone())
+        }
+        let gg_out: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(gg)?) } catch { std.sys.IoError { .. } => .None }
+        if gg_out is .Some(out) {
+            let ok = if out.status is .Code { code } { code == 0 } else { false }
+            if ok { return (.Some(out.stdout.trim()), false) }
+            if out.status is .Code { code } && code == 1 { return (.None, false) }
+        }
     }
     let gr = std.sys.command("grep")
     gr.cwd = workspace.clone()
@@ -398,16 +422,17 @@ priv fn run_multi_symbol_grep(workspace: str, symbols: Vec<str>) -> Option<str> 
     }
     gr.args.push(".")
     let out = try { std.sys.Process.run_status(gr)? } catch {
-        std.sys.IoError { .. } => return .None,
+        std.sys.IoError { .. } => return (.None, false),
     }
     let ok = if out.status is .Code { code } { code == 0 } else { false }
-    if ok { .Some(out.stdout.trim()) } else { .None }
+    (if ok { .Some(out.stdout.trim()) } else { .None }, false)
 }
 
-priv fn search_workspace_symbols(workspace: str, symbols: Vec<str>) -> str needs { std.sys.Process } {
-    if symbols.is_empty() { return "" }
-    let .Some(raw_stdout) = run_multi_symbol_grep(workspace, symbols) else { return "" }
-    if raw_stdout.is_empty() { return "" }
+priv fn search_workspace_symbols(workspace: str, symbols: Vec<str>, has_git: bool) -> (str, bool) needs { std.sys.Process } {
+    let (raw_opt, has_rg) = run_multi_symbol_grep(workspace, symbols, has_git)
+    if symbols.is_empty() { return ("", has_rg) }
+    let .Some(raw_stdout) = raw_opt else { return ("", has_rg) }
+    if raw_stdout.is_empty() { return ("", has_rg) }
     let all_lines = raw_stdout.lines()
     let kept: Vec<str> = []
     let used: u64 = 0
@@ -436,8 +461,8 @@ priv fn search_workspace_symbols(workspace: str, symbols: Vec<str>) -> str needs
             }
         }
     }
-    if kept.is_empty() { return "" }
-    "[symbol hits]\n${std.text.join(kept, "\n")}"
+    if kept.is_empty() { return ("", has_rg) }
+    ("[symbol hits]\n${std.text.join(kept, "\n")}", has_rg)
 }
 
 pub fn build_turn0_context(workspace: str, user_prompt: str) -> str needs { std.sys.Fs, std.sys.Process } {
@@ -464,9 +489,14 @@ pub fn build_turn0_context(workspace: str, user_prompt: str) -> str needs { std.
     let stack = detect_stack(raw_names)
     let branch = read_git_branch(workspace)
     let resolved_cwd: str = try { std.sys.Fs.resolve(workspace)? } catch { std.sys.IoError { .. } => workspace.clone() }
+    let symbols = extract_symbol_candidates(user_prompt)
+    let (hits, has_rg) = search_workspace_symbols(workspace, symbols, !branch.is_empty())
     let header = "[workspace context] cwd=$resolved_cwd"
     if !stack.is_empty() { header.push(" stack=$stack") }
     if !branch.is_empty() { header.push(" git=$branch") }
+    if !has_rg {
+        header.push(if !branch.is_empty() { " search=git-grep (no rg)" } else { " search=grep (no rg)" })
+    }
     lines.push(header)
     lines.push("root: ${std.text.join(capped_display, ", ")}$more_note")
 
@@ -479,8 +509,6 @@ pub fn build_turn0_context(workspace: str, user_prompt: str) -> str needs { std.
     let excerpts = extract_prompt_and_sibling_excerpts(workspace, user_prompt, raw_names)
     if !excerpts.is_empty() { lines.push(excerpts) }
 
-    let symbols = extract_symbol_candidates(user_prompt)
-    let hits = search_workspace_symbols(workspace, symbols)
     if !hits.is_empty() { lines.push(hits) }
 
     let combined = std.text.join(lines, "\n")

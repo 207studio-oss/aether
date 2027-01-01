@@ -736,6 +736,19 @@ priv fn job_spec(settings: ExecSettings, args: ShellArgs, fold_budget: Option<ae
     }
 }
 
+priv fn settled_job_id_from_output(output: str) -> Option<str> {
+    let trimmed = std.text.trim_start(output)
+    let rest = std.text.strip_prefix(trimmed, "[async job=") catch { std.NotFound { .. } => return .None }
+    let sp = rest.find(" ") catch { std.NotFound { .. } => return .None }
+    let id = rest[0..sp].clone()
+    if id.is_empty() { return .None }
+    let tail = rest[sp..].clone()
+    if tail.starts_with(" state=done ") || tail.starts_with(" state=failed ") || tail.starts_with(" state=killed ") {
+        return .Some(id)
+    }
+    .None
+}
+
 priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall, parallel_gen: Option<u64>) -> OneOutcome needs { Services, aether_exec.win32.Kernel32 } {
     let args = try {
         shell_args(settings, state, call)?
@@ -796,6 +809,11 @@ priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mu
         err => failed(call, "exec error: ${err.message()}"),
     }
     std.sync.Shared.with_mutex(state, { mut s => return_session(mut s, session) })
+    if result.settled_job.is_none() {
+        if settled_job_id_from_output(result.result.output) is .Some(id) {
+            result.settled_job = .Some(id)
+        }
+    }
     result.result.media = lens.collect()
     if !patch_prefix.is_empty() { result.result.output = "$patch_prefix${result.result.output}" }
     with_advisory(move result, advisory)

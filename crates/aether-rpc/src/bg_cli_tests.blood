@@ -73,6 +73,14 @@ test "bg_cli_passes_flags_after_the_command_to_the_command" {
         let dir: str = std.path.join(t.path(), "jobs")
 
         let flagged: str = bg(["start", "--", "mytool", "--job-dir", "/x"], dir, "/usr/bin/true")
+        let quoted: str = bg(["start", "--timeout", "60", "bash", "-c", "go test ./a && go vet ./a"], dir, "/usr/bin/true")
+        let qid: str = ticket_id(quoted)
+        let qspec: str = std.sys.Fs.read_text(aether_exec.job_client.spec_path(dir, qid))?
+        assert qspec.contains("bash -c 'go test ./a && go vet ./a'")
+        let single_cmd: str = bg(["start", "go test ./a && echo ok"], dir, "/usr/bin/true")
+        let sid: str = ticket_id(single_cmd)
+        let sspec: str = std.sys.Fs.read_text(aether_exec.job_client.spec_path(dir, sid))?
+        assert sspec.contains("\"cmd\": \"go test ./a && echo ok\"")
         assert flagged.contains("cmd=`mytool --job-dir /x`")
         let bare: str = bg(["start", "pytest", "--timeout", "60", "--cwd", "d", "--", "tests/"], dir, "/usr/bin/true")
         assert bare.contains("cmd=`pytest --timeout 60 --cwd d -- tests/`")

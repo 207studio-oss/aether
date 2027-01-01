@@ -80,8 +80,37 @@ priv fn job_policy() -> aether_policy.SandboxPolicy needs { std.sys.Env } fails 
     policy
 }
 
+priv fn is_already_single_quoted(tok: str) -> bool {
+    tok.len() >= 2 && tok.byte(0) == '\'' && tok.byte(tok.len() - 1) == '\''
+}
+
+priv fn needs_shell_quoting(tok: str) -> bool {
+    if tok.is_empty() { return true }
+    for i in 0..tok.len() {
+        let c = tok.byte(i)
+        let safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '/' || c == '.' || c == '_' || c == '-' || c == ':' || c == '=' || c == '+' || c == ',' || c == '@' || c == '%'
+        if !safe { return true }
+    }
+    false
+}
+
+priv fn shell_quote_arg(tok: str) -> str {
+    if is_already_single_quoted(tok) || !needs_shell_quoting(tok) { return tok.clone() }
+    let escaped = tok.replace("'", "'\\''")
+    "'$escaped'"
+}
+
+priv fn join_shell_words(words: Vec<str>, from: u64) -> str {
+    if from >= words.len() { return "" }
+    if words.len() - from == 1 { return words[from].clone() }
+    let out: Vec<str> = []
+    for i in from..words.len() { out.push(shell_quote_arg(words[i])) }
+    std.text.join(out, " ")
+}
+
 priv fn start_job(job_dir: str, tail: Vec<str>, runner_exe: str) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 }
     fails { CliError, aether_exec.job_client.JobError }
 {
     let timeout_s: Option<u64> = .None
@@ -104,7 +133,7 @@ priv fn start_job(job_dir: str, tail: Vec<str>, runner_exe: str) -> str
         if tail[at] == "--" { at += 1 }
         break
     }
-    let cmd: str = trimmed(join_words(tail, at))
+    let cmd: str = trimmed(join_shell_words(tail, at))
     if cmd.is_empty() { cli_fail(BG_START_USAGE)? }
     let workspace: str = workspace_from_env() ?? "."
     let ledger: str = std.sys.Env.var(aether_exec.shell.AETHER_LEDGER_PATH_ENV) ?? ""
@@ -121,7 +150,18 @@ priv fn start_job(job_dir: str, tail: Vec<str>, runner_exe: str) -> str
     }
     let rec: aether_exec.job_client.AsyncJobRecord =
         aether_exec.job_client.start_detached_job(job_dir, spec, runner_exe)?
-    aether_exec.job_client.format_job_ticket(rec, 0)
+    let out: str = aether_exec.job_client.format_job_ticket(rec, 0)
+    let others: Vec<str> = []
+    for j in aether_supervisor.list_jobs(job_dir) {
+        if j.id != rec.id && !j.state.is_terminal() {
+            others.push("${j.id} (`${first_line(j.cmd, 48)}`)")
+        }
+    }
+    if !others.is_empty() {
+        let bg_cmd = if std.os.windows() { "bg" } else { "env bg" }
+        out.push("\n[other running bg jobs: ${std.text.join(others, ", ")}; run `$bg_cmd kill <id>` if superseded]")
+    }
+    out
 }
 
 priv fn list_lines(job_dir: str, detailed: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {

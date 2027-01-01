@@ -63,8 +63,43 @@ priv fn heavy_spill_threshold() -> u64 needs { std.sys.Env } {
     parse_positive_limit(std.sys.Env.var(FOLD_CHAR_LIMIT_ENV), aether_core.DEFAULT_SPILL_THRESHOLD)
 }
 
+priv fn has_unquoted_char(cmd: str, target: u8) -> bool {
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    for i in 0..cmd.len() {
+        let c = cmd.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if c == '\\' && !in_single {
+            escaped = true
+            continue
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single
+            continue
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double
+            continue
+        }
+        if !in_single && !in_double && c == target { return true }
+    }
+    false
+}
+
+priv fn has_unquoted_pipe(cmd: str) -> bool {
+    has_unquoted_char(cmd, '|')
+}
+
+priv fn is_chained_cmd(cmd: str) -> bool {
+    has_unquoted_char(cmd, ';') || has_unquoted_char(cmd, '&') || has_unquoted_char(cmd, '\n')
+}
+
 priv fn is_unpiped_git_diff(trimmed: str) -> bool {
-    if trimmed.contains("|") { return false }
+    if has_unquoted_pipe(trimmed) || is_chained_cmd(trimmed) { return false }
     trimmed == "git diff" || trimmed.starts_with("git diff ") || (trimmed.starts_with("git ") && trimmed.contains(" diff") && !trimmed.contains("grep"))
 }
 
@@ -262,9 +297,10 @@ pub fn compact_shell_output(cmd: str, raw: [u8], exit_code: i32, capped: bool = 
 
 pub fn compact_shell_output_with_budget(cmd: str, raw: [u8], exit_code: i32, capped: bool, budget: Option<FoldBudget>) -> str needs { aether_exec.PrivateTemp } {
     let trimmed = cmd.trim()
-    let piped = trimmed.contains("|")
-    let is_rg = !piped && (trimmed.starts_with("rg ") || trimmed.contains(" rg "))
-    let is_git_grep = !piped && (trimmed.starts_with("git grep ") || trimmed.contains(" git grep "))
+    let piped = has_unquoted_pipe(trimmed)
+    let chained = is_chained_cmd(trimmed)
+    let is_rg = !piped && !chained && (trimmed.starts_with("rg ") || trimmed.contains(" rg "))
+    let is_git_grep = !piped && !chained && (trimmed.starts_with("git grep ") || trimmed.contains(" git grep "))
     if is_rg && exit_code == 2 {
         let text = std.text.from_utf8_lossy(raw)
         return "[rg error exit=2: invalid pattern or unreadable path — not zero matches]\n$text"

@@ -490,5 +490,11 @@ test "git grep large output compacts by file and reports clean zero matches" {
         assert out_plain.starts_with("[rg compacted: 1 files, 140 matches")
         assert out_plain.contains("internal/storage/b.go (140 hits):")
         assert !out_plain.contains("_other")
+        let out_regex_pipe = compact_shell_output("git grep -nE 'foo|bar|baz' -- '*.go'", std.bytes.of_str(raw_num), 0)
+        assert out_regex_pipe.starts_with("[rg compacted: 1 files, 140 matches")
+        let out_real_pipe = compact_shell_output("git grep -nE 'foo|bar' | head -5", std.bytes.of_str(raw_num), 0)
+        assert !out_real_pipe.starts_with("[rg compacted:")
+        let out_chained = compact_shell_output("cat a.go; git grep -nE 'foo|bar'", std.bytes.of_str(raw_num), 0)
+        assert !out_chained.starts_with("[rg compacted:")
     }
 }
