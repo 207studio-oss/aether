@@ -170,15 +170,50 @@ priv fn append_file_excerpt(workspace: str, rel: str, focus_line: Option<u64>, m
     }
 }
 
+priv fn normalize_slashes(path: str) -> str {
+    path.replace("\\", "/")
+}
+
+priv fn strip_trailing_slash(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    path[0..end].clone()
+}
+
+priv fn strip_prefix_dir(norm_path: str, norm_dir: str) -> Option<str> {
+    if norm_dir.is_empty() || norm_dir == "/" { return .None }
+    let prefix = "$norm_dir/"
+    if norm_path.starts_with(prefix) {
+        return .Some(norm_path[prefix.len()..norm_path.len()].clone())
+    }
+    .None
+}
+
+priv fn normalize_prompt_path(workspace: str, resolved_workspace: Option<str>, raw: str) -> str {
+    let norm_raw = normalize_slashes(raw)
+    let norm_ws = strip_trailing_slash(normalize_slashes(workspace))
+    if strip_prefix_dir(norm_raw, norm_ws) is .Some(rel) { return rel }
+    if resolved_workspace is .Some(real_ws) {
+        let norm_real = strip_trailing_slash(normalize_slashes(real_ws))
+        if norm_real != norm_ws {
+            if strip_prefix_dir(norm_raw, norm_real) is .Some(rel) { return rel }
+        }
+    }
+    if norm_raw.starts_with("./") { return norm_raw[2..norm_raw.len()].clone() }
+    norm_raw
+}
+
 priv fn extract_prompt_and_sibling_excerpts(workspace: str, user_prompt: str, raw_names: Vec<str>) -> str needs { std.sys.Fs } {
     let seen: Vec<str> = []
     let blocks: Vec<str> = []
     let used: u64 = 0
+    let resolved_ws: Option<str> = try { .Some(std.sys.Fs.resolve(workspace)?) } catch { std.sys.IoError { .. } => .None }
     for raw_tok in std.text.split_whitespace(user_prompt) {
         if blocks.len() >= MAX_REF_FILES || used >= MAX_TOTAL_EXCERPT_CHARS { break }
         let cleaned = trim_path_token(raw_tok)
         if cleaned.is_empty() { continue }
-        let (rel, focus_line) = split_path_and_line(cleaned)
+        let (raw_path, focus_line) = split_path_and_line(cleaned)
+        let rel = normalize_prompt_path(workspace, resolved_ws, raw_path)
         if !is_safe_rel_path(rel) { continue }
         append_file_excerpt(workspace, rel, focus_line, MAX_FILE_EXCERPT_CHARS, false, mut seen, mut blocks, mut used)
     }
@@ -286,12 +321,19 @@ priv fn is_def_line(line: str) -> bool {
         || line.contains("type ") || line.contains("const ")
 }
 
-priv fn run_symbol_grep(workspace: str, sym: str) -> Option<str> needs { std.sys.Process } {
+priv fn run_multi_symbol_grep(workspace: str, symbols: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    if symbols.is_empty() { return .None }
+    let max_per_file = "${symbols.len() * 3}"
     let rg = std.sys.command("rg")
     rg.cwd = workspace.clone()
-    for arg in ["-n", "-H", "--no-heading", "--color", "never", "--fixed-strings", "--max-count", "3", "--max-filesize", "256K", "--glob", "!.git", "--glob", "!target", "--glob", "!node_modules", "--glob", "!vendor", "--glob", "!dist", "--glob", "!build", "--", sym.clone(), "."] {
+    for arg in ["-n", "-H", "--no-heading", "--color", "never", "--fixed-strings", "--max-count", max_per_file.clone(), "--max-filesize", "256K", "--glob", "!.git", "--glob", "!target", "--glob", "!node_modules", "--glob", "!vendor", "--glob", "!dist", "--glob", "!build"] {
         rg.args.push(arg.clone())
     }
+    for sym in symbols {
+        rg.args.push("-e")
+        rg.args.push(sym.clone())
+    }
+    rg.args.push(".")
     let rg_out: Option<std.sys.Output> = try {
         let out = std.sys.Process.run_status(rg)?
         .Some(out)
@@ -304,9 +346,14 @@ priv fn run_symbol_grep(workspace: str, sym: str) -> Option<str> needs { std.sys
     }
     let gr = std.sys.command("grep")
     gr.cwd = workspace.clone()
-    for arg in ["-rn", "-H", "-F", "-I", "-m", "3", "--exclude-dir=.git", "--exclude-dir=target", "--exclude-dir=node_modules", "--exclude-dir=vendor", "--exclude-dir=dist", "--exclude-dir=build", "--", sym.clone(), "."] {
+    for arg in ["-rn", "-H", "-F", "-I", "-m", max_per_file, "--exclude-dir=.git", "--exclude-dir=target", "--exclude-dir=node_modules", "--exclude-dir=vendor", "--exclude-dir=dist", "--exclude-dir=build"] {
         gr.args.push(arg.clone())
     }
+    for sym in symbols {
+        gr.args.push("-e")
+        gr.args.push(sym.clone())
+    }
+    gr.args.push(".")
     let out = try { std.sys.Process.run_status(gr)? } catch {
         std.sys.IoError { .. } => return .None,
     }
@@ -316,17 +363,21 @@ priv fn run_symbol_grep(workspace: str, sym: str) -> Option<str> needs { std.sys
 
 priv fn search_workspace_symbols(workspace: str, symbols: Vec<str>) -> str needs { std.sys.Process } {
     if symbols.is_empty() { return "" }
+    let .Some(raw_stdout) = run_multi_symbol_grep(workspace, symbols) else { return "" }
+    if raw_stdout.is_empty() { return "" }
+    let all_lines = raw_stdout.lines()
     let kept: Vec<str> = []
     let used: u64 = 0
     for sym in symbols {
         if used >= MAX_SYMBOL_HITS_CHARS { break }
-        let .Some(raw_stdout) = run_symbol_grep(workspace, sym) else { continue }
-        if raw_stdout.is_empty() { continue }
-        let raw_lines = raw_stdout.lines()
-        if raw_lines.is_empty() || raw_lines.len() > MAX_SYMBOL_NOISE_LINES { continue }
+        let matched: Vec<str> = []
+        for l in all_lines {
+            if l.contains(sym) { matched.push(l.clone()) }
+        }
+        if matched.is_empty() || matched.len() > MAX_SYMBOL_NOISE_LINES { continue }
         let defs: Vec<str> = []
         let refs: Vec<str> = []
-        for l in raw_lines {
+        for l in matched {
             let rel = take_chars(strip_workspace_prefix(l, workspace), 140)
             if is_def_line(rel) { defs.push(rel) } else { refs.push(rel) }
         }
@@ -389,42 +440,157 @@ pub fn build_turn0_context(workspace: str, user_prompt: str) -> str needs { std.
     take_chars(combined, MAX_PREHYDRATE_CHARS)
 }
 
-priv const MAX_DIGEST_DEPTH: u64 = 3
-priv const MAX_DIGEST_FILES: u64 = 256
+priv const MAX_DIRTY_INLINE_HASH_BYTES: u64 = 1048576
 
-priv fn collect_digest_entries(dir: str, rel_prefix: str, depth: u64, mut entries_out: Vec<str>) needs { std.sys.Fs } {
-    if depth > MAX_DIGEST_DEPTH || entries_out.len() >= MAX_DIGEST_FILES { return }
-    let items = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
-    let names: Vec<str> = []
-    for item in items {
-        if !is_ignored_top_entry(item.name) {
-            names.push(item.name.clone())
+priv fn nth_space_tail(line: str, spaces: u64) -> Option<str> {
+    let seen: u64 = 0
+    for i in 0..line.len() {
+        if line.byte(i) == ' ' {
+            seen += 1
+            if seen == spaces {
+                if i + 1 < line.len() { return .Some(line[i + 1..line.len()].clone()) }
+                return .None
+            }
         }
     }
-    names.sort()
-    for name in names {
-        if entries_out.len() >= MAX_DIGEST_FILES { break }
-        let full = std.path.join_in(std.path.host_flavor(), dir, name)
-        let rel = if rel_prefix.is_empty() { name.clone() } else { "$rel_prefix/$name" }
-        let meta = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => continue }
-        match meta.kind {
-            .File => entries_out.push("$rel:${meta.len}:${meta.modified.ns}:${meta.changed.ns}"),
-            .Dir => {
-                entries_out.push("$rel/d:${meta.modified.ns}")
-                if depth < MAX_DIGEST_DEPTH {
-                    collect_digest_entries(full, rel, depth + 1, mut entries_out)
+    .None
+}
+
+priv fn porcelain_v2_path(entry: str) -> Option<(str, bool)> {
+    if entry.starts_with("? ") && entry.len() > 2 {
+        return .Some((entry[2..entry.len()].clone(), false))
+    }
+    if entry.starts_with("1 ") {
+        if nth_space_tail(entry, 8) is .Some(p) { return .Some((p, false)) }
+    }
+    if entry.starts_with("2 ") {
+        if nth_space_tail(entry, 9) is .Some(p) { return .Some((p, true)) }
+    }
+    if entry.starts_with("u ") {
+        if nth_space_tail(entry, 10) is .Some(p) { return .Some((p, false)) }
+    }
+    .None
+}
+
+priv fn hash_path_state(mut hasher: std.hash.Blake3, full: str) needs { std.sys.Fs } {
+    let meta = try { std.sys.Fs.stat(full)? } catch {
+        std.sys.IoError { .. } => {
+            hasher.update(std.bytes.of_str(":missing\n"))
+            return
+        },
+    }
+    match meta.kind {
+        .File => {
+            hasher.update(std.bytes.of_str(":f:${meta.len}:${meta.modified.ns}:${meta.changed.ns}"))
+            if meta.len <= MAX_DIRTY_INLINE_HASH_BYTES {
+                let bytes: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(full)?) } catch { std.sys.IoError { .. } => .None }
+                if bytes is .Some(raw) {
+                    hasher.update(std.bytes.of_str(":"))
+                    hasher.update(std.hash.blake3(raw))
                 }
             }
-            _ => {}
-        }
+            hasher.update(std.bytes.of_str("\n"))
+        },
+        .Dir => hasher.update(std.bytes.of_str(":d:${meta.modified.ns}\n")),
+        _ => hasher.update(std.bytes.of_str(":o:${meta.len}:${meta.modified.ns}\n")),
     }
 }
 
-pub fn workspace_state_digest(workspace: str) -> Option<str> needs { std.sys.Fs } {
+priv fn resolve_git_root(workspace: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let dot_git = std.path.join_in(std.path.host_flavor(), workspace, ".git")
+    let has_local_git = try { std.sys.Fs.exists(dot_git)? } catch { std.sys.IoError { .. } => false }
+    if has_local_git { return workspace.clone() }
+    let cmd = std.sys.command("git")
+    for arg in ["-C", workspace.clone(), "--no-optional-locks", "rev-parse", "--show-toplevel"] {
+        cmd.args.push(arg.clone())
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return workspace.clone() }
+    if out.status is .Code { code } && code == 0 {
+        let top = out.stdout.trim()
+        if !top.is_empty() { return top }
+    }
+    workspace.clone()
+}
+
+priv fn git_workspace_digest(workspace: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for arg in ["-C", workspace.clone(), "--no-optional-locks", "status", "--porcelain=v2", "-z", "-uall", "--branch"] {
+        cmd.args.push(arg.clone())
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return .None }
+    if !(out.status is .Code { code } && code == 0) { return .None }
+
+    let git_root = resolve_git_root(workspace)
+    let hasher = std.hash.Blake3.new()
+    hasher.update(std.bytes.of_str("git-v2\n"))
+    let parts = out.stdout.split("\0")
+    let i: u64 = 0
+    while i < parts.len() {
+        let entry = parts[i]
+        i += 1
+        if entry.is_empty() { continue }
+        hasher.update(std.bytes.of_str(entry))
+        hasher.update(std.bytes.of_str("\0"))
+        if porcelain_v2_path(entry) is .Some((rel_path, has_orig)) {
+            let full = std.path.join_in(std.path.host_flavor(), git_root, rel_path)
+            hash_path_state(mut hasher, full)
+            if has_orig && i < parts.len() {
+                hasher.update(std.bytes.of_str(parts[i]))
+                hasher.update(std.bytes.of_str("\0"))
+                i += 1
+            }
+        }
+    }
+    .Some(std.enc.hex_32(hasher.finish()))
+}
+
+priv fn hash_walk_tree(workspace: str) -> str needs { std.sys.Fs } {
+    let hasher = std.hash.Blake3.new()
+    hasher.update(std.bytes.of_str("fs-v1\n"))
+    let dirs: Vec<str> = [workspace.clone()]
+    let prefixes: Vec<str> = [""]
+    while !dirs.is_empty() {
+        let cur_dir = dirs[dirs.len() - 1].clone()
+        let cur_prefix = prefixes[prefixes.len() - 1].clone()
+        let _ = dirs.pop() catch { std.NotFound { .. } => break }
+        let _ = prefixes.pop() catch { std.NotFound { .. } => break }
+        let items = try { std.sys.Fs.list(cur_dir)? } catch { std.sys.IoError { .. } => continue }
+        let names: Vec<str> = []
+        for item in items {
+            if !is_ignored_top_entry(item.name) { names.push(item.name.clone()) }
+        }
+        names.sort()
+        let sub_dirs: Vec<str> = []
+        let sub_prefixes: Vec<str> = []
+        for name in names {
+            let full = std.path.join_in(std.path.host_flavor(), cur_dir, name)
+            let rel = if cur_prefix.is_empty() { name.clone() } else { "$cur_prefix/$name" }
+            let meta = try { std.sys.Fs.lstat(full)? } catch { std.sys.IoError { .. } => continue }
+            match meta.kind {
+                .File => hasher.update(std.bytes.of_str("$rel:${meta.len}:${meta.modified.ns}:${meta.changed.ns}\n")),
+                .Dir => {
+                    hasher.update(std.bytes.of_str("$rel/d:${meta.modified.ns}\n"))
+                    sub_dirs.push(full)
+                    sub_prefixes.push(rel)
+                }
+                .Symlink => hasher.update(std.bytes.of_str("$rel/l:${meta.len}:${meta.modified.ns}\n")),
+                _ => {}
+            }
+        }
+        let k = sub_dirs.len()
+        while k > 0 {
+            k -= 1
+            dirs.push(sub_dirs[k].clone())
+            prefixes.push(sub_prefixes[k].clone())
+        }
+    }
+    std.enc.hex_32(hasher.finish())
+}
+
+pub fn workspace_state_digest(workspace: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     if workspace.trim().is_empty() { return .None }
     let root_meta = try { std.sys.Fs.stat(workspace)? } catch { std.sys.IoError { .. } => return .None }
     if !(root_meta.kind is .Dir) { return .None }
-    let entries: Vec<str> = []
-    collect_digest_entries(workspace, "", 0, mut entries)
-    .Some(aether_exec.blake3_hex(std.bytes.of_str(std.text.join(entries, "\n"))))
+    if git_workspace_digest(workspace) is .Some(git_digest) { return .Some(git_digest) }
+    .Some(hash_walk_tree(workspace))
 }

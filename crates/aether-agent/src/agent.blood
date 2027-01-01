@@ -959,8 +959,8 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streame
     }
 
     let step_number = st.step
-    let before_digest = Tools.workspace_digest()
     let mutated_hint = batch_has_mutation(streamed.tool_calls)
+    let before_digest: Option<str> = if mutated_hint { Tools.workspace_digest() } else { .None }
     if mutated_hint {
         if st.snapshots_enabled && st.last_clean_checkpoint.is_none() {
             let label = "cp_pre_mut_$step_number"
@@ -987,7 +987,7 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streame
     append_message(aether_core.Message.assistant_blocks(streamed.blocks.clone()))?
     append_message(aether_core.Message.tool_results(results.clone()))?
 
-    let after_digest = Tools.workspace_digest()
+    let after_digest: Option<str> = if mutated_hint { Tools.workspace_digest() } else { .None }
     let mutated_step = match (before_digest, after_digest) {
         (.Some(b), .Some(a_dig)) => b != a_dig || batch_has_explicit_patch(streamed.tool_calls),
         _ => mutated_hint,

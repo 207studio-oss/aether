@@ -47,3 +47,80 @@ test "turn0 symbol search extracts identifiers and locates definitions via rg" {
         assert ctx.contains("pkg/checker.py:1:class NameChecker:")
     }
 }
+
+test "turn0 prehydrate resolves workspace-prefixed absolute paths and rejects outside paths" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("prehydrate-abs")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        std.sys.Fs.make_dir_all(std.path.join(root, "src"))?
+        let target = std.path.join(root, "src/worker.py")
+        std.sys.Fs.write(target, std.bytes.of_str("def run():\n    return 42\n"))?
+
+        let ctx = build_turn0_context(root, "Inspect `$target:2` and ignore `/etc/passwd`.")
+        assert ctx.contains("--- src/worker.py (lines 1-2 of 2) ---")
+        assert ctx.contains("2:     return 42")
+        assert !ctx.contains("/etc/passwd")
+    }
+}
+
+test "workspace_state_digest detects deep edits in git repos and same-length rewrites" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("digest-git")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        let deep_dir = std.path.join(root, "a/b/c/d/e")
+        std.sys.Fs.make_dir_all(deep_dir)?
+        let deep_file = std.path.join(deep_dir, "leaf.rs")
+        std.sys.Fs.write(deep_file, std.bytes.of_str("let v = 1;\n"))?
+
+        let init = std.sys.command("git")
+        init.args = ["-C", root.clone(), "init", "-q"]
+        let _ = std.sys.Process.run_status(init)?
+        let cfg1 = std.sys.command("git")
+        cfg1.args = ["-C", root.clone(), "config", "user.email", "t@example.com"]
+        let _ = std.sys.Process.run_status(cfg1)?
+        let cfg2 = std.sys.command("git")
+        cfg2.args = ["-C", root.clone(), "config", "user.name", "t"]
+        let _ = std.sys.Process.run_status(cfg2)?
+        let add = std.sys.command("git")
+        add.args = ["-C", root.clone(), "add", "."]
+        let _ = std.sys.Process.run_status(add)?
+        let commit = std.sys.command("git")
+        commit.args = ["-C", root.clone(), "commit", "-q", "-m", "init"]
+        let _ = std.sys.Process.run_status(commit)?
+
+        let d0 = workspace_state_digest(root) ?? ""
+        assert !d0.is_empty()
+
+        std.sys.Fs.write(deep_file, std.bytes.of_str("let v = 2;\n"))?
+        let d1 = workspace_state_digest(root) ?? ""
+        assert d1 != d0
+
+        std.sys.Fs.write(deep_file, std.bytes.of_str("let v = 3;\n"))?
+        let d2 = workspace_state_digest(root) ?? ""
+        assert d2 != d1 && d2 != d0
+
+        std.sys.Fs.write(deep_file, std.bytes.of_str("let v = 1;\n"))?
+        let d3 = workspace_state_digest(root) ?? ""
+        assert d3 == d0
+    }
+}
+
+test "workspace_state_digest detects deep edits beyond depth 3 in non-git workspaces" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("digest-nogit")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        let deep_dir = std.path.join(root, "l1/l2/l3/l4/l5")
+        std.sys.Fs.make_dir_all(deep_dir)?
+        let deep_file = std.path.join(deep_dir, "mod.py")
+        std.sys.Fs.write(deep_file, std.bytes.of_str("x = 1\n"))?
+
+        let d0 = workspace_state_digest(root) ?? ""
+        assert !d0.is_empty()
+        std.sys.Fs.write(deep_file, std.bytes.of_str("x = 1000\n"))?
+        let d1 = workspace_state_digest(root) ?? ""
+        assert d1 != d0
+    }
+}
