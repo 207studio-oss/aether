@@ -249,7 +249,7 @@ pub fn agent_event_notification(session_id: str, event: aether_agent.AgentEvent)
         .MeterLine { line } => w.field_str("meter", line),
         .Usage {
             provider, model, effort, route_reason, input_tokens, output_tokens,
-            cache_read_tokens, cache_write_tokens, context_tokens, cost_usd,
+            reasoning_tokens, cache_read_tokens, cache_write_tokens, context_tokens, cost_usd,
         } => {
             w.field_str("provider", provider)
             w.field_str("model", model)
@@ -257,6 +257,7 @@ pub fn agent_event_notification(session_id: str, event: aether_agent.AgentEvent)
             w.field_str("route_reason", route_reason)
             w.field_u64("input_tokens", input_tokens)
             w.field_u64("output_tokens", output_tokens)
+            w.field_u64("reasoning_tokens", reasoning_tokens)
             w.field_u64("cache_read_tokens", cache_read_tokens)
             w.field_u64("cache_write_tokens", cache_write_tokens)
             w.field_u64("context_tokens", context_tokens)

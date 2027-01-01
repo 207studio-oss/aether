@@ -34,7 +34,7 @@ test "openai_responses_stream_decodes_text_function_and_usage" {
         test_frame("response.output_item.added", r#"{"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"patch"}}"#),
         test_frame("response.function_call_arguments.delta", r#"{"item_id":"fc_1","delta":"{\"op\":\"read\",\"path\":\"a.rs\"}"}"#),
         test_frame("response.function_call_arguments.done", r#"{"item_id":"fc_1","arguments":"{\"op\":\"read\",\"path\":\"a.rs\"}"}"#),
-        test_frame("response.completed", r#"{"response":{"usage":{"input_tokens":500,"output_tokens":30,"input_tokens_details":{"cached_tokens":450}}}}"#),
+        test_frame("response.completed", r#"{"response":{"usage":{"input_tokens":500,"output_tokens":30,"input_tokens_details":{"cached_tokens":450},"output_tokens_details":{"reasoning_tokens":18}}}}"#),
     ]
     let out: Vec<StreamEvent> = []
     for f in frames {
@@ -44,7 +44,7 @@ test "openai_responses_stream_decodes_text_function_and_usage" {
     }
     assert out.contains(test_text("Hello"))
     assert out.contains(test_tool_call("call_1", "patch", r#"{"op":"read","path":"a.rs"}"#))
-    assert out.contains(test_usage(50, 30, 450, 0))
+    assert out.contains(StreamEvent.Usage { usage: aether_core.Usage { input_tokens: 50, output_tokens: 30, reasoning_tokens: 18, cache_read_tokens: 450, cache_write_tokens: 0 } })
 }
 
 test "openai_responses_replays_reasoning_in_order_and_guards_mismatch_or_orphan" {

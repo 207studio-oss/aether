@@ -120,9 +120,11 @@ pub fn OpenAiChatStream.decode(mut s: OpenAiChatStream, frame: aether_wire.SseFr
     if !usage.is_null() {
         let prompt = aether_wire.jv.count_at(usage, "prompt_tokens")
         let cached = aether_wire.jv.count_at(aether_wire.jv.child(usage, "prompt_tokens_details"), "cached_tokens")
+        let reasoning = aether_wire.jv.count_at(aether_wire.jv.child(usage, "completion_tokens_details"), "reasoning_tokens")
         events.push(.Usage { usage: aether_core.Usage {
             input_tokens: std.u64.saturating_sub(prompt, cached),
             output_tokens: aether_wire.jv.count_at(usage, "completion_tokens"),
+            reasoning_tokens: reasoning,
             cache_read_tokens: cached,
             cache_write_tokens: 0,
         } })

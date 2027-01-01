@@ -218,6 +218,7 @@ priv fn estimate_json_bytes(v: std.json.Value) -> u64 {
 pub struct Usage {
     pub input_tokens: u64 = 0,
     pub output_tokens: u64 = 0,
+    pub reasoning_tokens: u64 = 0,
     pub cache_read_tokens: u64 = 0,
     pub cache_write_tokens: u64 = 0,
 }
@@ -225,6 +226,7 @@ pub struct Usage {
 pub fn Usage.add_assign(mut u: Usage, rhs: Usage) {
     u.input_tokens = std.u64.saturating_add(u.input_tokens, rhs.input_tokens)
     u.output_tokens = std.u64.saturating_add(u.output_tokens, rhs.output_tokens)
+    u.reasoning_tokens = std.u64.saturating_add(u.reasoning_tokens, rhs.reasoning_tokens)
     u.cache_read_tokens = std.u64.saturating_add(u.cache_read_tokens, rhs.cache_read_tokens)
     u.cache_write_tokens = std.u64.saturating_add(u.cache_write_tokens, rhs.cache_write_tokens)
 }
@@ -240,6 +242,7 @@ pub fn write_usage(mut w: std.json.Writer, u: Usage) {
     w.begin_object()
     w.field_u64("input_tokens", u.input_tokens)
     w.field_u64("output_tokens", u.output_tokens)
+    w.field_u64("reasoning_tokens", u.reasoning_tokens)
     w.field_u64("cache_read_tokens", u.cache_read_tokens)
     w.field_u64("cache_write_tokens", u.cache_write_tokens)
     w.end_object()

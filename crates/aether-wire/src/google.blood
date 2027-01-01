@@ -123,6 +123,7 @@ pub fn GoogleStream.decode(mut s: GoogleStream, frame: aether_wire.SseFrame) -> 
         s.last_usage = .Some(aether_core.Usage {
             input_tokens: std.u64.saturating_sub(prompt, cached),
             output_tokens: std.u64.saturating_add(candidates, thoughts),
+            reasoning_tokens: thoughts,
             cache_read_tokens: cached,
             cache_write_tokens: 0,
         })

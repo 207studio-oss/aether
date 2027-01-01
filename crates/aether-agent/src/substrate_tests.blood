@@ -179,8 +179,10 @@ test "session end json carries bounded final text and usage totals" {
     assert bounded.ends_with("\n[truncated]")
     assert bounded.len() < 8100
     assert bounded_final_text("  ") == .None
-    let full: SubstrateEvent = .SessionEnd { engine: "run", ok: true, turns: 2, wall_s: 1.5, error: .None, ts_ms: 7, final_text: .Some("done"), input_tokens: 1, output_tokens: 2, cache_read_tokens: 3, cache_write_tokens: 4, cost_usd: .Some(0.25) }
-    assert full.to_json().ends_with("\"final_text\":\"done\",\"input_tokens\":1,\"output_tokens\":2,\"cache_read_tokens\":3,\"cache_write_tokens\":4,\"cost_usd\":0.25}")
+    let full: SubstrateEvent = .SessionEnd { engine: "run", ok: true, turns: 2, wall_s: 1.5, error: .None, ts_ms: 7, final_text: .Some("done"), input_tokens: 1, output_tokens: 2, reasoning_tokens: 1, cache_read_tokens: 3, cache_write_tokens: 4, cost_usd: .Some(0.25) }
+    assert full.to_json().ends_with("\"final_text\":\"done\",\"input_tokens\":1,\"output_tokens\":2,\"reasoning_tokens\":1,\"cache_read_tokens\":3,\"cache_write_tokens\":4,\"cost_usd\":0.25}")
+    let turn_ev: SubstrateEvent = .TurnUsage { engine: "run", step: 1, provider: "openai", model: "gpt-6.3-astra", effort: .Some("high"), route_reason: .Some("fixed"), input_tokens: 100, output_tokens: 50, reasoning_tokens: 30, cache_read_tokens: 400, cache_write_tokens: 0, context_tokens: 500, wall_s: 1.2, ts_ms: 9 }
+    assert turn_ev.to_json().contains("\"output_tokens\":50,\"reasoning_tokens\":30,\"cache_read_tokens\":400")
     let bare: SubstrateEvent = .SessionEnd { engine: "run", ok: true, turns: 2, wall_s: 1.5, error: .None, ts_ms: 7 }
     assert bare.to_json().contains("\"final_text\":null")
     assert bare.to_json().ends_with("\"cost_usd\":null}")

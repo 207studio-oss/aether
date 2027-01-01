@@ -23,7 +23,7 @@ pub enum AgentEvent {
     ToolStart { name: str, id: str, arguments: std.json.Value }
     ToolEnd { name: str, id: str, is_error: bool, output: str }
     MeterLine { line: str }
-    Usage { provider: str, model: str, effort: Option<str>, route_reason: str, input_tokens: u64, output_tokens: u64, cache_read_tokens: u64, cache_write_tokens: u64, context_tokens: u64, cost_usd: f64 }
+    Usage { provider: str, model: str, effort: Option<str>, route_reason: str, input_tokens: u64, output_tokens: u64, reasoning_tokens: u64 = 0, cache_read_tokens: u64, cache_write_tokens: u64, context_tokens: u64, cost_usd: f64 }
     TurnDone { final_text: str, turns: u64, meter_line: str }
     Steered { text: str, count: u64 }
     ContextCompacted { before_tokens: u64, after_tokens: u64, compacted_count: u64 }
@@ -771,6 +771,7 @@ priv fn record_usage(mut a: AgentLoop, step_number: u64, step: StepContext, stre
         route_reason: step.route_reason.clone(),
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
+        reasoning_tokens: usage.reasoning_tokens,
         cache_read_tokens: usage.cache_read_tokens,
         cache_write_tokens: usage.cache_write_tokens,
         context_tokens: streamed.context_tokens,
@@ -791,11 +792,12 @@ priv fn append_usage_jsonl(path: str, step_number: u64, step: StepContext, usage
     let reason = aether_core.encode_str(step.route_reason)
     let input = usage.input_tokens
     let output = usage.output_tokens
+    let reasoning = usage.reasoning_tokens
     let read = usage.cache_read_tokens
     let write = usage.cache_write_tokens
     try {
         if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
-        aether_agent.substrate.append_text(path, "{\"step\":$step_number,\"provider\":$provider,\"model\":$model,\"effort\":$effort,\"route_reason\":$reason,\"input_tokens\":$input,\"output_tokens\":$output,\"cache_read_tokens\":$read,\"cache_write_tokens\":$write}\n")?
+        aether_agent.substrate.append_text(path, "{\"step\":$step_number,\"provider\":$provider,\"model\":$model,\"effort\":$effort,\"route_reason\":$reason,\"input_tokens\":$input,\"output_tokens\":$output,\"reasoning_tokens\":$reasoning,\"cache_read_tokens\":$read,\"cache_write_tokens\":$write}\n")?
     } catch { std.sys.IoError { .. } => return }
 }
 

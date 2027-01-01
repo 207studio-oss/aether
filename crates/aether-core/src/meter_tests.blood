@@ -26,7 +26,9 @@ test "model pricing resolves frontier models and accumulates per-turn cost" {
         assert astra.cache_read_per_mtok_usd == 0.40
 
         let meter: Meter = Meter.with_default_pricing()
-        meter.record_turn_for_model("gpt-6.3-astra", 10000, Usage { input_tokens: 1000, output_tokens: 1000, cache_read_tokens: 10000, cache_write_tokens: 0 })
+        meter.record_turn_for_model("gpt-6.3-astra", 10000, Usage { input_tokens: 1000, output_tokens: 1000, reasoning_tokens: 600, cache_read_tokens: 10000, cache_write_tokens: 0 })
+        assert meter.cumulative.reasoning_tokens == 600
+        assert meter.cumulative.to_json().contains("\"reasoning_tokens\":600")
         let expected: f64 = (1000.0 * 8.0 + 1000.0 * 40.0 + 10000.0 * 0.40) / 1000000.0
         let diff: f64 = meter.estimated_cost_usd() - expected
         assert diff > -0.000001 && diff < 0.000001

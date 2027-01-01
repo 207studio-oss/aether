@@ -101,7 +101,7 @@ pub fn maybe_emit_osc_7501(state: ProgramState, reason: Option<WaitingReason>, d
 
 pub enum SubstrateEvent {
     SessionStart { engine: str, provider: str, model: str, workspace: str, ledger_path: str, job_dir: str, ts_ms: u64 }
-    TurnUsage { engine: str, step: u64, provider: str, model: str, effort: Option<str>, route_reason: Option<str>, input_tokens: u64, output_tokens: u64, cache_read_tokens: u64, cache_write_tokens: u64, context_tokens: u64, wall_s: f64, ts_ms: u64 }
+    TurnUsage { engine: str, step: u64, provider: str, model: str, effort: Option<str>, route_reason: Option<str>, input_tokens: u64, output_tokens: u64, reasoning_tokens: u64 = 0, cache_read_tokens: u64, cache_write_tokens: u64, context_tokens: u64, wall_s: f64, ts_ms: u64 }
     ToolStart { engine: str, name: str, id: str, cmd_preview: str, ts_ms: u64 }
     ToolEnd { engine: str, name: str, id: str, is_error: bool, ts_ms: u64 }
     Heartbeat { engine: str, phase: str, elapsed_s: u64, detail: str, ts_ms: u64 }
@@ -109,7 +109,7 @@ pub enum SubstrateEvent {
     Baton { engine: str, ordinal: u32, ctx_tokens: u64, ts_ms: u64 }
     AccountFailover { engine: str, provider: str, from_account: str, to_account: str, reason: str, ts_ms: u64 }
     KvCacheMiss { engine: str, step: u64, provider: str, model: str, reason: str, expected_cached: u64, actual_cached: u64, missed_tokens: u64, prev_cached: u64, ts_ms: u64, first_diverging_slot: Option<str> = .None }
-    SessionEnd { engine: str, ok: bool, turns: u64, wall_s: f64, error: Option<str>, ts_ms: u64, final_text: Option<str> = .None, input_tokens: u64 = 0, output_tokens: u64 = 0, cache_read_tokens: u64 = 0, cache_write_tokens: u64 = 0, cost_usd: Option<f64> = .None }
+    SessionEnd { engine: str, ok: bool, turns: u64, wall_s: f64, error: Option<str>, ts_ms: u64, final_text: Option<str> = .None, input_tokens: u64 = 0, output_tokens: u64 = 0, reasoning_tokens: u64 = 0, cache_read_tokens: u64 = 0, cache_write_tokens: u64 = 0, cost_usd: Option<f64> = .None }
     ProgramStatus { engine: str, state: ProgramState, reason: Option<WaitingReason>, detail: Option<str>, ts_ms: u64 }
 }
 
@@ -153,7 +153,7 @@ pub fn SubstrateEvent.to_json(e: SubstrateEvent) -> str {
             put_str(mut out, "job_dir", job_dir)
             put_num(mut out, "ts_ms", ts_ms)
         }
-        .TurnUsage { engine, step, provider, model, effort, route_reason, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, context_tokens, wall_s, ts_ms } => {
+        .TurnUsage { engine, step, provider, model, effort, route_reason, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, context_tokens, wall_s, ts_ms } => {
             begin_event(mut out, "turn_usage", engine)
             put_num(mut out, "step", step)
             put_str(mut out, "provider", provider)
@@ -162,6 +162,7 @@ pub fn SubstrateEvent.to_json(e: SubstrateEvent) -> str {
             put_opt(mut out, "route_reason", route_reason)
             put_num(mut out, "input_tokens", input_tokens)
             put_num(mut out, "output_tokens", output_tokens)
+            put_num(mut out, "reasoning_tokens", reasoning_tokens)
             put_num(mut out, "cache_read_tokens", cache_read_tokens)
             put_num(mut out, "cache_write_tokens", cache_write_tokens)
             put_num(mut out, "context_tokens", context_tokens)
@@ -223,7 +224,7 @@ pub fn SubstrateEvent.to_json(e: SubstrateEvent) -> str {
             put_opt(mut out, "first_diverging_slot", first_diverging_slot)
             put_num(mut out, "ts_ms", ts_ms)
         }
-        .SessionEnd { engine, ok, turns, wall_s, error, ts_ms, final_text, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd } => {
+        .SessionEnd { engine, ok, turns, wall_s, error, ts_ms, final_text, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, cost_usd } => {
             begin_event(mut out, "session_end", engine)
             put_bool(mut out, "ok", ok)
             put_num(mut out, "turns", turns)
@@ -233,6 +234,7 @@ pub fn SubstrateEvent.to_json(e: SubstrateEvent) -> str {
             put_opt(mut out, "final_text", final_text)
             put_num(mut out, "input_tokens", input_tokens)
             put_num(mut out, "output_tokens", output_tokens)
+            put_num(mut out, "reasoning_tokens", reasoning_tokens)
             put_num(mut out, "cache_read_tokens", cache_read_tokens)
             put_num(mut out, "cache_write_tokens", cache_write_tokens)
             if cost_usd is .Some(cost) { put_float(mut out, "cost_usd", cost) } else { out.push_str(",\"cost_usd\":null") }
