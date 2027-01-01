@@ -111,3 +111,44 @@ test "the shim gate refuses writes into the exported vault directory" {
         assert !std.sys.Fs.exists(std.path.join(t.path(), "vault/token"))?
     }
 }
+
+test "failed hunk returns enclosing structural block with line numbers" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("apc")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = std.path.join(t.path(), "calc.rs")
+        std.sys.write_text(path, "fn alpha() {\n    let a = 1;\n}\n\nfn compute_total(items: &[u64]) -> u64 {\n    let mut sum = 0;\n    for x in items {\n        sum += x;\n    }\n    sum\n}\n\nfn omega() {\n    let z = 9;\n}\n")?
+        let err = outcome(t.path(), "*** Begin Patch\n*** Update File: calc.rs\n@@\n fn compute_total(items: &[u64]) -> u64 {\n-    let sum = 0;\n+    let sum = 1;\n*** End Patch\n")
+        assert err.starts_with("failed to find hunk #1 context in calc.rs\nActual lines 5-11 of calc.rs:")
+        assert err.contains("6:     let mut sum = 0;")
+        assert err.contains("11: }")
+        assert !err.contains("fn alpha()")
+        assert !err.contains("fn omega()")
+    }
+}
+
+test "failed anchor returns matching signature block when identifier overlaps" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("apc")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = std.path.join(t.path(), "srv.rs")
+        std.sys.write_text(path, "fn setup() {\n    init();\n}\n\npub fn process_request(id: u64) -> bool {\n    validate(id)\n}\n")?
+        let err = outcome(t.path(), "*** Begin Patch\n*** Update File: srv.rs\n@@ fn process_request(id: u32)\n-    validate(id)\n+    true\n*** End Patch\n")
+        assert err.starts_with("failed to find hunk #1 anchor `fn process_request(id: u32)` in srv.rs\nActual lines 5-7 of srv.rs:")
+        assert err.contains("5: pub fn process_request(id: u64) -> bool {")
+        assert err.contains("6:     validate(id)")
+    }
+}
+
+test "anchored hunk context miss shows the matched anchor block" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("apc")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = std.path.join(t.path(), "f.rs")
+        std.sys.write_text(path, "fn a() {\n    let x = 1;\n}\n\nfn b() {\n    let y = 2;\n}\n")?
+        let err = outcome(t.path(), "*** Begin Patch\n*** Update File: f.rs\n@@ fn b() {\n-    let nonexistent = 99;\n+    let y = 3;\n*** End Patch\n")
+        assert err.starts_with("failed to find hunk #1 context in f.rs\nActual lines 5-7 of f.rs:")
+        assert err.contains("5: fn b() {")
+        assert err.contains("6:     let y = 2;")
+    }
+}

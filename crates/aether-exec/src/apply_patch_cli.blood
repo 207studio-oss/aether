@@ -374,7 +374,10 @@ priv fn apply_hunk(mut file_lines: Vec<str>, hunk: PatchHunk, path: str, hunk_nu
     let from: u64 = 0
     for anchor in hunk.anchors {
         let .Some(at) = find_anchor(file_lines, anchor, from) else {
-            fail ApplyPatchError { message: "failed to find hunk #$hunk_num anchor `$anchor` in $path" }
+            let base = "failed to find hunk #$hunk_num anchor `$anchor` in $path"
+            let hint_block = format_anchor_miss_context(file_lines, from, anchor, path, std.num.max(old_seq.len(), 1))
+            let message = if hint_block.is_empty() { base } else { "$base\n$hint_block" }
+            fail ApplyPatchError { message }
         }
         from = at + 1
     }
@@ -393,7 +396,10 @@ priv fn apply_hunk(mut file_lines: Vec<str>, hunk: PatchHunk, path: str, hunk_nu
         .None => .None,
     }
     let .Some(pos) = find_match_position(rest, old_seq, hint) else {
-        fail ApplyPatchError { message: "failed to find hunk #$hunk_num context in $path" }
+        let base = "failed to find hunk #$hunk_num context in $path"
+        let hint_block = format_context_miss_context(file_lines, from, old_seq, hunk.hint_old_start, path)
+        let message = if hint_block.is_empty() { base } else { "$base\n$hint_block" }
+        fail ApplyPatchError { message }
     }
     splice(mut file_lines, from + pos, old_seq.len(), new_seq)
 }
@@ -471,4 +477,206 @@ priv fn unique_match(haystack: Vec<str>, needle: Vec<str>, order: Vec<u64>, mode
         }
     }
     found
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn ident_tokens(line: str) -> Vec<str> {
+    let lower = std.text.ascii_lower_str(line)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < lower.len() {
+        while i < lower.len() && !is_ident_byte(lower.byte(i)) { i += 1 }
+        let start = i
+        while i < lower.len() && is_ident_byte(lower.byte(i)) { i += 1 }
+        if i > start {
+            let tok = lower[start..i].clone()
+            if !out.contains(tok) { out.push(tok) }
+        }
+    }
+    out
+}
+
+priv fn token_chars(tokens: Vec<str>) -> u64 {
+    let sum: u64 = 0
+    for t in tokens { sum += t.len() }
+    sum
+}
+
+priv fn token_overlap_chars(query: Vec<str>, target: Vec<str>) -> u64 {
+    let score: u64 = 0
+    for t in query {
+        if target.contains(t) { score += t.len() }
+    }
+    score
+}
+
+priv fn line_indent(line: str) -> u64 {
+    let width: u64 = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == ' ' {
+            width += 1
+        } else if b == '\t' {
+            width += 4
+        } else {
+            break
+        }
+    }
+    width
+}
+
+priv fn is_closing_delim(trimmed: str) -> bool {
+    trimmed.starts_with("}") || trimmed.starts_with("]") || trimmed.starts_with(")")
+}
+
+priv fn render_structural_block(file_lines: Vec<str>, win_start: u64, span_len: u64, path: str) -> str {
+    let total = file_lines.len()
+    if total == 0 || win_start >= total { return "" }
+    let span = std.num.max(span_len, 1)
+    let win_end = std.num.min(win_start + span, total)
+
+    let base_indent: u64 = 0
+    let max_indent: u64 = 0
+    let found_nonblank = false
+    for i in win_start..win_end {
+        if !file_lines[i].trim().is_empty() {
+            let ind = line_indent(file_lines[i])
+            if !found_nonblank || ind < base_indent {
+                base_indent = ind
+                found_nonblank = true
+            }
+            if ind > max_indent { max_indent = ind }
+        }
+    }
+
+    let start = win_start
+    let has_enclosing = found_nonblank && max_indent > base_indent
+    while start > 0 {
+        if !found_nonblank || base_indent == 0 {
+            if win_start - start >= span { break }
+        }
+        let prev = file_lines[start - 1]
+        if prev.trim().is_empty() { break }
+        let ind = line_indent(prev)
+        start -= 1
+        if found_nonblank && ind < base_indent {
+            has_enclosing = true
+            break
+        }
+    }
+
+    let header_indent = line_indent(file_lines[start])
+    let end = win_end
+    while end < total {
+        if !has_enclosing {
+            if end - win_end >= span { break }
+        }
+        let cur = file_lines[end]
+        let trimmed = cur.trim()
+        if trimmed.is_empty() { break }
+        let ind = line_indent(cur)
+        if has_enclosing && ind <= header_indent {
+            if is_closing_delim(trimmed) { end += 1 }
+            break
+        }
+        end += 1
+    }
+
+    let out: Vec<str> = ["Actual lines ${start + 1}-$end of $path:"]
+    for i in start..end {
+        out.push("${i + 1}: ${file_lines[i]}")
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn format_anchor_miss_context(file_lines: Vec<str>, from: u64, anchor: str, path: str, span_len: u64) -> str {
+    let q_tokens = ident_tokens(anchor)
+    let q_chars = token_chars(q_tokens)
+    if q_chars == 0 || from >= file_lines.len() { return "" }
+    let best_idx: Option<u64> = .None
+    let best_score: u64 = 0
+    for i in from..file_lines.len() {
+        let score = token_overlap_chars(q_tokens, ident_tokens(file_lines[i]))
+        if score > best_score {
+            best_score = score
+            best_idx = .Some(i)
+        }
+    }
+    if best_score * 2 < q_chars { return "" }
+    let .Some(hit) = best_idx else { return "" }
+    let focus = if hit + 1 < file_lines.len() && !file_lines[hit + 1].trim().is_empty() && line_indent(file_lines[hit + 1]) > line_indent(file_lines[hit]) {
+        hit + 1
+    } else {
+        hit
+    }
+    render_structural_block(file_lines, focus, span_len, path)
+}
+
+priv fn abs_diff(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn format_context_miss_context(file_lines: Vec<str>, from: u64, old_seq: Vec<str>, hint: Option<u64>, path: str) -> str {
+    let total = file_lines.len()
+    if total == 0 || from >= total { return "" }
+    let span = std.num.max(old_seq.len(), 1)
+
+    let q_tokens_list: Vec<Vec<str>> = []
+    let q_chars_total: u64 = 0
+    for line in old_seq {
+        let toks = ident_tokens(line)
+        q_chars_total += token_chars(toks)
+        q_tokens_list.push(move toks)
+    }
+
+    let file_tokens: Vec<Vec<str>> = []
+    for i in from..total { file_tokens.push(ident_tokens(file_lines[i])) }
+
+    let best_idx: Option<u64> = .None
+    let best_score: u64 = 0
+    let best_exact_lines: u64 = 0
+    for offset in 0..(total - from) {
+        let score: u64 = 0
+        let exact_lines: u64 = 0
+        for k in 0..old_seq.len() {
+            let fi = from + offset + k
+            if fi >= total { break }
+            let trimmed_q = old_seq[k].trim()
+            if trimmed_q.is_empty() { continue }
+            if lines_match(file_lines[fi], old_seq[k], .Collapsed) {
+                exact_lines += 1
+                score += std.num.max(token_chars(q_tokens_list[k]), trimmed_q.len()) * 2
+            } else {
+                score += token_overlap_chars(q_tokens_list[k], file_tokens[offset + k])
+            }
+        }
+        let better = if score != best_score {
+            score > best_score
+        } else if hint is .Some(h) && best_idx is .Some(prev) {
+            abs_diff(from + offset, h) < abs_diff(prev, h)
+        } else {
+            false
+        }
+        if better {
+            best_score = score
+            best_exact_lines = exact_lines
+            best_idx = .Some(from + offset)
+        }
+    }
+
+    let confident = best_exact_lines > 0 || (q_chars_total > 0 && best_score * 3 >= q_chars_total)
+    let chosen: Option<u64> = if confident {
+        best_idx
+    } else if hint is .Some(h) {
+        .Some(std.num.min(h, total - 1))
+    } else if from > 0 {
+        .Some(from)
+    } else {
+        .None
+    }
+    let .Some(start) = chosen else { return "" }
+    render_structural_block(file_lines, start, span, path)
 }
