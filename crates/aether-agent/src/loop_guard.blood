@@ -315,23 +315,17 @@ priv fn strip_async_job_header(output: str) -> str {
 priv fn normalize_error(raw: str) -> str {
     let stable = strip_exit_timing(strip_async_job_header(raw))
     let out = std.bytes.Bytes.new()
-    let prev_ws = false
-    let chars: u64 = 0
+    let pending_ws = false
     for i in 0..stable.len() {
         let b = stable.byte(i)
-        let boundary = (b & 192) != 128
-        if boundary && chars >= 512 { break }
         if b == 32 || b == 9 || b == 10 || b == 12 || b == 13 {
-            if !prev_ws && !out.is_empty() {
-                out.push_byte(32)
-                chars += 1
-            }
-            prev_ws = true
+            pending_ws = true
         } else {
+            if pending_ws && !out.is_empty() { out.push_byte(32) }
             out.push_byte(b)
-            if boundary { chars += 1 }
-            prev_ws = false
+            pending_ws = false
         }
     }
-    (out.to_str() ?? "").trim()
+    if out.is_empty() { return "" }
+    std.enc.hex_32(std.hash.blake3(out.view_of()))
 }

@@ -961,14 +961,6 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streame
     let step_number = st.step
     let mutated_hint = batch_has_mutation(streamed.tool_calls)
     let before_digest: Option<str> = if mutated_hint { Tools.workspace_digest() } else { .None }
-    if mutated_hint {
-        if st.snapshots_enabled && st.last_clean_checkpoint.is_none() {
-            let label = "cp_pre_mut_$step_number"
-            if Tools.capture_snapshot(a.identity.task_id, label) && Session.checkpoint(label) {
-                st.last_clean_checkpoint = .Some(label)
-            }
-        }
-    }
 
     let batch = Tools.execute_batch(streamed.tool_calls.clone())
     for r in batch.results {
@@ -1002,7 +994,7 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streame
     for i in 0..streamed.tool_calls.len() {
         if results[i].is_error { feedback.has_error = true }
         if st.any_mutation && shell_cmd(streamed.tool_calls[i]) is .Some(cmd) {
-            if !mutated_step || has_explicit_patch(streamed.tool_calls[i]) {
+            if (!mutated_step || has_explicit_patch(streamed.tool_calls[i])) && !aether_exec.executor.is_read_only_inspection_cmd(cmd) {
                 saw_verify = true
                 if results[i].is_error { feedback.is_test_failure = true }
             }
@@ -1072,26 +1064,35 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streame
     match decision {
         .Continue => {}
         .FallbackNudge { kind, summary, instruction } => {
-            let message = "$instruction"
-            if st.mutations_since_checkpoint && st.snapshots_enabled && st.last_clean_checkpoint is .Some(label) {
-                let kind_name = kind.as_str()
-                if collapse_branch(a, label, "branch collapsed after $kind_name: $summary")? {
-                    a.branch_collapses += 1
-                    a.kv_cache_monitor.reset_baseline()
-                    st.mutations_since_checkpoint = false
-                    message = "[loop guard fallback] [branch collapsed to verified checkpoint `$label`]\n$instruction"
-                }
-            }
-            append_message(aether_core.Message.user_text(message))?
+            append_message(aether_core.Message.user_text(instruction))?
             feedback.loop_or_rollback = true
             persist_task_state(a)?
             Frontend.emit(AgentEvent.LoopFallback { kind: kind.as_str(), stage: 1, summary: summary.clone() })
         }
         .Abort { kind, summary } => {
             let kind_name = kind.as_str()
+            let verified_cp = st.last_clean_checkpoint.clone()
+            if st.mutations_since_checkpoint && st.snapshots_enabled && verified_cp is .Some(label) {
+                if collapse_branch(a, label, "branch collapsed after $kind_name: $summary")? {
+                    a.branch_collapses += 1
+                    a.kv_cache_monitor.reset_baseline()
+                    st.mutations_since_checkpoint = false
+                    st.last_clean_checkpoint = .None
+                    st.stale_verification = false
+                    st.last_verify_passed = true
+                    st.loop_guard.reset()
+                    let message = "[loop guard fallback] [branch collapsed to verified checkpoint `$label`] ($kind_name: $summary). Previous dead-end edits were discarded; inspect the real root cause from scratch and take a genuinely different approach."
+                    append_message(aether_core.Message.user_text(message))?
+                    feedback.loop_or_rollback = true
+                    persist_task_state(a)?
+                    Frontend.emit(AgentEvent.LoopFallback { kind: kind_name, stage: 2, summary: summary.clone() })
+                    st.last_feedback = .Some(feedback)
+                    return
+                }
+            }
             let message = "$TURN_LOOP_DETECTED_PREFIX ($kind_name): $summary"
             record_cancelled_note(a, "[turn stopped: $message]")
-            Frontend.emit(AgentEvent.LoopFallback { kind: kind.as_str(), stage: 2, summary: summary.clone() })
+            Frontend.emit(AgentEvent.LoopFallback { kind: kind_name, stage: 2, summary: summary.clone() })
             Frontend.emit(AgentEvent.Error { message: message.clone() })
             fail TurnError { message }
         }

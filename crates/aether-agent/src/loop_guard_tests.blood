@@ -219,3 +219,28 @@ test "loop guard allows distinct progressing verification failures and resets on
     let pass_r: Vec<aether_core.ToolResult> = [tr("ok", "exec", "ok", false)]
     assert guard.record_step(pass_c, pass_r) == .Continue
 }
+
+test "normalize error distinguishes long errors differing past 512 chars and matches identical long errors" {
+    let prefix = std.bytes.Bytes.new()
+    for _ in 0..640u64 { prefix.push_byte(120) }
+    let head = prefix.to_str() ?? ""
+    let guard = LoopGuard.standard()
+    for i in 1..=4u64 {
+        let err = "[exit=1, ${i * 10}ms]\n$head\nerror TS2304 at line $i"
+        guard.record_progress(ProgressObservation { verified_fail: true, before_digest: .Some("d$i"), after_digest: .Some("d$i"), verify_error_sig: .Some(err.clone()) })
+        let c: Vec<aether_core.ToolCall> = [tc("b$i", "exec", "{\"cmd\":\"npm run build --step=$i\"}")]
+        let r: Vec<aether_core.ToolResult> = [tr("b$i", "exec", err, true)]
+        assert guard.record_step(c, r) == .Continue
+    }
+
+    let same_guard = LoopGuard.standard()
+    let same_a = "[exit=1, 101ms]\n$head\nerror TS2304: missing foo"
+    let same_b = "[exit=1, 205ms]\n$head\n  error\tTS2304: missing foo\n"
+    let same_c = "[exit=1, 309ms]\n$head\nerror TS2304: missing foo"
+    same_guard.record_progress(ProgressObservation { verified_fail: true, before_digest: .Some("s1"), after_digest: .Some("s1"), verify_error_sig: .Some(same_a.clone()) })
+    assert same_guard.record_step([tc("r1", "exec", "{\"cmd\":\"npm run build --try=1\"}")], [tr("r1", "exec", same_a, true)]) == .Continue
+    same_guard.record_progress(ProgressObservation { verified_fail: true, before_digest: .Some("s2"), after_digest: .Some("s2"), verify_error_sig: .Some(same_b.clone()) })
+    assert same_guard.record_step([tc("r2", "exec", "{\"cmd\":\"npm run build --try=2\"}")], [tr("r2", "exec", same_b, true)]) == .Continue
+    same_guard.record_progress(ProgressObservation { verified_fail: true, before_digest: .Some("s3"), after_digest: .Some("s3"), verify_error_sig: .Some(same_c.clone()) })
+    expect_nudge(same_guard.record_step([tc("r3", "exec", "{\"cmd\":\"npm run build --try=3\"}")], [tr("r3", "exec", same_c, true)]), .RepeatedError)
+}

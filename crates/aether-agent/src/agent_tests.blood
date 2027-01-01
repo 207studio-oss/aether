@@ -410,11 +410,42 @@ test "a task ledger failure fails the turn and is surfaced on an already failing
     }
 }
 
-priv fn collapse_script() -> Vec<ScriptReply> {
-    let script: Vec<ScriptReply> = [ScriptReply.Stream { items: [call_item("call_mut", "exec", "{\"cmd\":\"echo corrupted > target.txt\"}")] }]
-    for _ in 0..3 { script.push(ScriptReply.Stream { items: [call_item("call_fail", "exec", "{\"cmd\":\"cat nonexistent_file_xyz\"}")] }) }
-    script.push(text_reply("CARRIED_ON"))
+priv fn verified_collapse_script(final_text: str) -> Vec<ScriptReply> {
+    let script: Vec<ScriptReply> = [
+        ScriptReply.Stream { items: [call_item("call_good", "exec", "{\"cmd\":\"echo good-v1 > target.txt\"}")] },
+        ScriptReply.Stream { items: [call_item("call_verify", "exec", "{\"cmd\":\"test -f target.txt\"}")] },
+        ScriptReply.Stream { items: [call_item("call_mut", "exec", "{\"cmd\":\"echo corrupted > target.txt\"}")] },
+    ]
+    for _ in 0..6 { script.push(ScriptReply.Stream { items: [call_item("call_fail", "exec", "{\"cmd\":\"test -f nonexistent_file_xyz\"}")] }) }
+    script.push(text_reply(final_text))
     script
+}
+
+test "stage 1 loop nudge preserves unverified edits and context without collapsing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nudge-keep")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        let ws = std.path.join(root, "ws")
+        std.sys.Fs.make_dir_all(ws)?
+        let target = std.path.join(ws, "target.txt")
+        std.sys.Fs.write(target, std.bytes.of_str("initial\n"))?
+        let script: Vec<ScriptReply> = [
+            ScriptReply.Stream { items: [call_item("call_mut", "exec", "{\"cmd\":\"echo draft-v1 > target.txt\"}")] },
+            ScriptReply.Stream { items: [call_item("call_read", "exec", "{\"cmd\":\"cat target.txt\"}")] },
+        ]
+        for _ in 0..3 { script.push(ScriptReply.Stream { items: [call_item("call_fail", "exec", "{\"cmd\":\"test -f nonexistent_file_xyz\"}")] }) }
+        script.push(text_reply("RECOVERED_WITHOUT_WIPE"))
+        provide { Wire.Rig(rig(RigOptions { workspace: ws.clone() }, move script)), aether_agent.exit_hook.Runner.Sh(ws.clone()) } {
+            let agent = new_agent("nudge-keep", std.path.join(root, "nudge-keep.task.json"))
+            assert turn_outcome(mut agent, agent_config("openai", .None), "edit and debug") == "RECOVERED_WITHOUT_WIPE"
+            let last = RigControl.request_text(5)
+            assert last.contains("[loop guard fallback]")
+            assert !last.contains("[branch collapsed")
+            assert agent.branch_collapses() == 0
+            assert std.sys.Fs.read_text(target)? == "draft-v1\n"
+        }
+    }
 }
 
 test "a rollback that fails after it began fails the turn as partially restored" {
@@ -426,10 +457,10 @@ test "a rollback that fails after it began fails the turn as partially restored"
             let root = dir.path().clone()
             defer close_temp_dir(move dir)
             let options = RigOptions { workspace: root.clone(), rollback }
-            provide { Wire.Rig(rig(move options, collapse_script())), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            provide { Wire.Rig(rig(move options, verified_collapse_script("CARRIED_ON"))), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
                 let agent = new_agent("partial", std.path.join(root, "partial.task.json"))
                 let outcome = turn_outcome(mut agent, agent_config("openai", .None), "mutate then recover")
-                assert outcome.starts_with("error: workspace partially restored from checkpoint `cp_pre_mut_1`: ")
+                assert outcome.starts_with("error: workspace partially restored from checkpoint `cp_verified_2`: ")
                 assert outcome.contains(cause)
                 assert error_event("workspace partially restored")
                 assert agent.branch_collapses() == 0
@@ -440,9 +471,10 @@ test "a rollback that fails after it began fails the turn as partially restored"
         let root = dir.path().clone()
         defer close_temp_dir(move dir)
         let options = RigOptions { workspace: root.clone(), rollback: .Untouched }
-        provide { Wire.Rig(rig(move options, collapse_script())), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+        provide { Wire.Rig(rig(move options, verified_collapse_script("CARRIED_ON"))), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
             let agent = new_agent("untouched", std.path.join(root, "untouched.task.json"))
-            assert turn_outcome(mut agent, agent_config("openai", .None), "mutate then recover") == "CARRIED_ON"
+            let outcome = turn_outcome(mut agent, agent_config("openai", .None), "mutate then recover")
+            assert outcome.starts_with("error: loop_detected (")
             assert agent.branch_collapses() == 0
         }
     }
@@ -458,19 +490,17 @@ test "usage jsonl and cow branch collapse e2e" {
         let target = std.path.join(ws, "target.txt")
         std.sys.Fs.write(target, std.bytes.of_str("clean-v1\n"))?
         let usage_path = std.path.join(root, "test.usage.jsonl")
-        let script: Vec<ScriptReply> = [ScriptReply.Stream { items: [call_item("call_mut", "exec", "{\"cmd\":\"echo corrupted > target.txt\"}")] }]
-        for _ in 0..3 { script.push(ScriptReply.Stream { items: [call_item("call_fail", "exec", "{\"cmd\":\"cat nonexistent_file_xyz\"}")] }) }
-        script.push(text_reply("COLLAPSE_OK"))
+        let script = verified_collapse_script("COLLAPSE_OK")
         provide { Wire.Rig(rig(RigOptions { workspace: ws.clone() }, move script)), aether_agent.exit_hook.Runner.Sh(ws.clone()) } {
             let agent = new_agent("lim", std.path.join(root, "lim.task.json")).with_effort_mode(.Adaptive).with_usage_log_path(usage_path)
             let cfg = AgentConfig { provider: "openai", model: "model-test", reasoning_effort: .Some(.XHigh) }
             assert turn_outcome(mut agent, cfg, "mutate then recover") == "COLLAPSE_OK"
-            let last = RigControl.request_text(4)
+            let last = RigControl.request_text(9)
             assert last.contains("[loop guard fallback]")
-            assert last.contains("[branch collapsed")
+            assert last.contains("[branch collapsed to verified checkpoint `cp_verified_2`]")
             assert agent.branch_collapses() == 1
-            assert std.sys.Fs.read_text(target)? == "clean-v1\n"
-            assert std.sys.Fs.read_text(usage_path)?.lines().len() == 5
+            assert std.sys.Fs.read_text(target)? == "good-v1\n"
+            assert std.sys.Fs.read_text(usage_path)?.lines().len() == 10
         }
     }
 }
