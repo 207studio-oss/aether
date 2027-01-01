@@ -12,8 +12,9 @@ test "multimodal_blocks_and_anthropic_tool_cache_serialize_cleanly" {
     }
 
     let responses = test_wire_body(.OpenAiResponses, req)?
-    assert test_str(responses, "input.0.content.0.type") == "input_text"
-    assert test_str(responses, "input.0.content.1.image_url") == "data:image/png;base64,AAAA"
+    assert test_str(responses, "input.0.role") == "developer"
+    assert test_str(responses, "input.1.content.0.type") == "input_text"
+    assert test_str(responses, "input.1.content.1.image_url") == "data:image/png;base64,AAAA"
 
     let ant = test_wire_body(.AnthropicMessages, req)?
     let last_tool = test_len(ant, "tools") - 1

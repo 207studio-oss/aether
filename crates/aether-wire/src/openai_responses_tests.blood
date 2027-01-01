@@ -78,16 +78,19 @@ test "openai_responses_replays_reasoning_in_order_and_guards_mismatch_or_orphan"
         prompt_cache_key: .Some("aether:t1:e0"),
     })?
     assert test_at(body, "include") == test_json(r#"["reasoning.encrypted_content"]"#)
-    assert test_len(body, "input") == 5
-    assert test_str(body, "input.0.role") == "user"
-    assert test_str(body, "input.1.type") == "reasoning"
-    assert test_str(body, "input.1.id") == "rs_1"
-    assert test_str(body, "input.1.encrypted_content") == "enc_1"
-    assert test_str(body, "input.2.type") == "function_call"
-    assert test_str(body, "input.2.call_id") == "c1"
-    assert test_str(body, "input.3.type") == "function_call_output"
-    assert test_str(body, "input.4.role") == "assistant"
-    assert test_str(body, "input.4.content") == "switched"
+    assert test_str(body, "instructions") == ""
+    assert test_len(body, "input") == 6
+    assert test_str(body, "input.0.role") == "developer"
+    assert test_str(body, "input.0.content") == "sys"
+    assert test_str(body, "input.1.role") == "user"
+    assert test_str(body, "input.2.type") == "reasoning"
+    assert test_str(body, "input.2.id") == "rs_1"
+    assert test_str(body, "input.2.encrypted_content") == "enc_1"
+    assert test_str(body, "input.3.type") == "function_call"
+    assert test_str(body, "input.3.call_id") == "c1"
+    assert test_str(body, "input.4.type") == "function_call_output"
+    assert test_str(body, "input.5.role") == "assistant"
+    assert test_str(body, "input.5.content") == "switched"
 }
 
 test "openai_responses_stream_decodes_reasoning_once_and_other_wires_omit_it" {
@@ -162,15 +165,15 @@ test "openai_responses_serializes_and_decodes_custom_freeform_apply_patch_for_gp
     assert test_str(body6, "tools.1.name") == "apply_patch"
     assert test_str(body6, "tools.1.format.type") == "text"
     assert test_at(body6, "parallel_tool_calls").as_bool() == .Some(true)
-    assert test_str(body6, "input.1.type") == "custom_tool_call"
-    assert test_str(body6, "input.1.call_id") == "call_p1"
-    assert test_str(body6, "input.1.input") == raw_patch
-    assert test_str(body6, "input.2.type") == "function_call"
-    assert test_str(body6, "input.2.call_id") == "call_e1"
-    assert test_str(body6, "input.3.type") == "custom_tool_call_output"
-    assert test_str(body6, "input.3.call_id") == "call_p1"
-    assert test_str(body6, "input.4.type") == "function_call_output"
-    assert test_str(body6, "input.4.call_id") == "call_e1"
+    assert test_str(body6, "input.2.type") == "custom_tool_call"
+    assert test_str(body6, "input.2.call_id") == "call_p1"
+    assert test_str(body6, "input.2.input") == raw_patch
+    assert test_str(body6, "input.3.type") == "function_call"
+    assert test_str(body6, "input.3.call_id") == "call_e1"
+    assert test_str(body6, "input.4.type") == "custom_tool_call_output"
+    assert test_str(body6, "input.4.call_id") == "call_p1"
+    assert test_str(body6, "input.5.type") == "function_call_output"
+    assert test_str(body6, "input.5.call_id") == "call_e1"
 
     let body4 = test_wire_body(.OpenAiResponses, CompletionRequest {
         model: "gpt-4.1",
@@ -180,9 +183,9 @@ test "openai_responses_serializes_and_decodes_custom_freeform_apply_patch_for_gp
     })?
     assert test_str(body4, "tools.0.type") == "function"
     assert test_str(body4, "tools.1.type") == "function"
-    assert test_str(body4, "input.1.type") == "function_call"
     assert test_str(body4, "input.2.type") == "function_call"
-    assert test_str(body4, "input.3.type") == "function_call_output"
+    assert test_str(body4, "input.3.type") == "function_call"
+    assert test_str(body4, "input.4.type") == "function_call_output"
 
     let stream = aether_wire.openai_responses.OpenAiResponsesStream.new()
     let frames: Vec<SseFrame> = [

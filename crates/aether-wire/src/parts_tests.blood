@@ -45,14 +45,15 @@ test "lens_anthropic_nests_text_and_images_inside_their_tool_result" {
 test "lens_responses_output_keeps_call_id_and_input_image" {
     provide { std.sys.MemFs } {
         let body = aether_wire.openai_responses.build_body(lens_request()?)
-        assert test_str(body, "input.0.content.1.image_url") == "data:image/png;base64,$LENS_PIXEL"
-        assert test_str(body, "input.3.type") == "function_call_output"
-        assert test_str(body, "input.3.call_id") == "c1"
-        assert test_str(body, "input.3.output.0.type") == "input_text"
-        assert test_str(body, "input.3.output.0.text") == "vis:pixel"
-        assert test_str(body, "input.3.output.1.type") == "input_image"
-        assert test_str(body, "input.3.output.1.image_url") == "data:image/png;base64,$LENS_PIXEL"
-        assert test_str(body, "input.4.output") == "here"
+        assert test_str(body, "input.0.role") == "developer"
+        assert test_str(body, "input.1.content.1.image_url") == "data:image/png;base64,$LENS_PIXEL"
+        assert test_str(body, "input.4.type") == "function_call_output"
+        assert test_str(body, "input.4.call_id") == "c1"
+        assert test_str(body, "input.4.output.0.type") == "input_text"
+        assert test_str(body, "input.4.output.0.text") == "vis:pixel"
+        assert test_str(body, "input.4.output.1.type") == "input_image"
+        assert test_str(body, "input.4.output.1.image_url") == "data:image/png;base64,$LENS_PIXEL"
+        assert test_str(body, "input.5.output") == "here"
     }
 }
 

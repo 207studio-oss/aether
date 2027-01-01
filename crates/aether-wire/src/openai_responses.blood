@@ -84,6 +84,12 @@ pub fn build_body_with_files(req: aether_wire.CompletionRequest, files: aether_w
     let use_custom_patch = supports_custom_apply_patch(req.model)
     let custom_call_ids: Set<str> = Set.new()
     let input: Vec<std.json.Value> = []
+    if !req.system_prompt.is_empty() {
+        input.push(aether_wire.jv.object([
+            ("role", aether_wire.jv.string("developer")),
+            ("content", aether_wire.jv.string(req.system_prompt)),
+        ]))
+    }
     let has_video_ref = false
     for m in req.messages {
         match m.role {
@@ -141,7 +147,7 @@ pub fn build_body_with_files(req: aether_wire.CompletionRequest, files: aether_w
 
     let body = aether_wire.jv.object([
         ("model", aether_wire.jv.string(req.model)),
-        ("instructions", aether_wire.jv.string(req.system_prompt)),
+        ("instructions", aether_wire.jv.string("")),
         ("input", aether_wire.jv.list(input)),
         ("stream", aether_wire.jv.boolean(true)),
         ("store", aether_wire.jv.boolean(false)),
