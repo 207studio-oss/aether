@@ -28,7 +28,18 @@ priv fn replay_reasoning(r: aether_core.ReasoningBlock, model: str) -> Option<st
     .Some(obj)
 }
 
-priv fn push_assistant_items(mut input: Vec<std.json.Value>, m: aether_core.Message, model: str) {
+pub fn supports_custom_apply_patch(model: str) -> bool {
+    let lower = std.text.ascii_lower_str(model.trim())
+    let base = try {
+        let at = std.text.rfind(lower, "/")?
+        lower[at + 1..lower.len()].clone()
+    } catch {
+        std.NotFound => lower,
+    }
+    base.starts_with("gpt-5") || base.starts_with("gpt-6") || base.starts_with("codex")
+}
+
+priv fn push_assistant_items(mut input: Vec<std.json.Value>, m: aether_core.Message, model: str, use_custom_patch: bool, mut custom_call_ids: Set<str>) {
     for idx in 0..m.blocks.len() {
         match m.blocks[idx] {
             .Reasoning { reasoning } => {
@@ -42,12 +53,31 @@ priv fn push_assistant_items(mut input: Vec<std.json.Value>, m: aether_core.Mess
                 }
             },
             .ToolUse { call } => {
-                input.push(aether_wire.jv.object([
-                    ("type", aether_wire.jv.string("function_call")),
-                    ("call_id", aether_wire.jv.string(call.id)),
-                    ("name", aether_wire.jv.string(call.name)),
-                    ("arguments", aether_wire.jv.string(call.arguments.encode())),
-                ]))
+                let raw_patch: Option<str> = if use_custom_patch && call.name == "apply_patch" {
+                    if call.arguments.get_view("patch") is .Some(pv) {
+                        pv.as_str()
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+                if raw_patch is .Some(patch_input) {
+                    let _ = custom_call_ids.insert(call.id.clone())
+                    input.push(aether_wire.jv.object([
+                        ("type", aether_wire.jv.string("custom_tool_call")),
+                        ("call_id", aether_wire.jv.string(call.id)),
+                        ("name", aether_wire.jv.string(call.name)),
+                        ("input", aether_wire.jv.string(patch_input)),
+                    ]))
+                } else {
+                    input.push(aether_wire.jv.object([
+                        ("type", aether_wire.jv.string("function_call")),
+                        ("call_id", aether_wire.jv.string(call.id)),
+                        ("name", aether_wire.jv.string(call.name)),
+                        ("arguments", aether_wire.jv.string(call.arguments.encode())),
+                    ]))
+                }
             },
             .ToolResult { .. } | .Media { .. } | .Visual { .. } => (),
         }
@@ -55,6 +85,8 @@ priv fn push_assistant_items(mut input: Vec<std.json.Value>, m: aether_core.Mess
 }
 
 pub fn build_body_with_files(req: aether_wire.CompletionRequest, files: aether_wire.files.RemoteFileMap) -> std.json.Value needs { std.sys.Fs } {
+    let use_custom_patch = supports_custom_apply_patch(req.model)
+    let custom_call_ids: Set<str> = Set.new()
     let input: Vec<std.json.Value> = []
     let has_video_ref = false
     for m in req.messages {
@@ -68,14 +100,15 @@ pub fn build_body_with_files(req: aether_wire.CompletionRequest, files: aether_w
                     ("content", content),
                 ]))
             },
-            .Assistant => push_assistant_items(mut input, m, req.model),
+            .Assistant => push_assistant_items(mut input, m, req.model, use_custom_patch, mut custom_call_ids),
             .Tool => {
                 for b in m.blocks {
                     if b is .ToolResult { result } {
                         let (output, used_video) = aether_wire.parts.tool_content_with_files(.OpenAiResponses, req.model, result, files)
                         if used_video { has_video_ref = true }
+                        let out_type = if custom_call_ids.contains(result.tool_call_id) { "custom_tool_call_output" } else { "function_call_output" }
                         input.push(aether_wire.jv.object([
-                            ("type", aether_wire.jv.string("function_call_output")),
+                            ("type", aether_wire.jv.string(out_type)),
                             ("call_id", aether_wire.jv.string(result.tool_call_id)),
                             ("output", output),
                         ]))
@@ -87,12 +120,21 @@ pub fn build_body_with_files(req: aether_wire.CompletionRequest, files: aether_w
 
     let tools: Vec<std.json.Value> = []
     for t in req.tools {
-        tools.push(aether_wire.jv.object([
-            ("type", aether_wire.jv.string("function")),
-            ("name", aether_wire.jv.string(t.name)),
-            ("description", aether_wire.jv.string(t.description)),
-            ("parameters", t.parameters.clone()),
-        ]))
+        if use_custom_patch && t.name == "apply_patch" {
+            tools.push(aether_wire.jv.object([
+                ("type", aether_wire.jv.string("custom")),
+                ("name", aether_wire.jv.string(t.name)),
+                ("description", aether_wire.jv.string(t.description)),
+                ("format", aether_wire.jv.object([("type", aether_wire.jv.string("text"))])),
+            ]))
+        } else {
+            tools.push(aether_wire.jv.object([
+                ("type", aether_wire.jv.string("function")),
+                ("name", aether_wire.jv.string(t.name)),
+                ("description", aether_wire.jv.string(t.description)),
+                ("parameters", t.parameters.clone()),
+            ]))
+        }
     }
     if has_video_ref {
         tools.push(aether_wire.jv.object([
@@ -131,6 +173,7 @@ priv struct PendingFn {
     call_id: str,
     name: str,
     args: str,
+    is_custom: bool = false,
 }
 
 pub struct OpenAiResponsesStream {
@@ -150,6 +193,12 @@ priv fn seal_call(mut s: OpenAiResponsesStream, move entry: PendingFn, full: Opt
         if full is .Some(text) { args = text.clone() }
     }
     s.saw_call = true
+    if entry.is_custom {
+        let key = if entry.name == "apply_patch" { "patch" } else { "input" }
+        let arguments = aether_wire.jv.object([(key, aether_wire.jv.string(args))])
+        events.push(.ToolCall { call: aether_core.ToolCall { id: entry.call_id.clone(), name: entry.name.clone(), arguments } })
+        return
+    }
     s.turn.seal(aether_wire.RawCall { id: entry.call_id.clone(), name: entry.name.clone(), arguments: args }, mut events)
 }
 
@@ -213,9 +262,14 @@ pub fn OpenAiResponsesStream.decode(mut s: OpenAiResponsesStream, frame: aether_
             s.turn.prove(mut events)?
             let item_id: str = aether_wire.jv.text_at(item, "id") ?? ""
             let call_id: str = aether_wire.jv.text_at(item, "call_id") ?? item_id.clone()
-            s.items.insert(item_id, PendingFn { call_id, name: aether_wire.jv.text_at(item, "name") ?? "", args: "" })
+            s.items.insert(item_id, PendingFn { call_id, name: aether_wire.jv.text_at(item, "name") ?? "", args: "", is_custom: false })
+        } else if is_type(item, "custom_tool_call") {
+            s.turn.prove(mut events)?
+            let item_id: str = aether_wire.jv.text_at(item, "id") ?? ""
+            let call_id: str = aether_wire.jv.text_at(item, "call_id") ?? item_id.clone()
+            s.items.insert(item_id, PendingFn { call_id, name: aether_wire.jv.text_at(item, "name") ?? "", args: aether_wire.jv.text_at(item, "input") ?? "", is_custom: true })
         }
-    } else if kind == "response.function_call_arguments.delta" {
+    } else if kind == "response.function_call_arguments.delta" || kind == "response.custom_tool_call_input.delta" {
         let item_id: str = aether_wire.jv.text_at(v, "item_id") ?? ""
         let delta: str = aether_wire.jv.text_at(v, "delta") ?? ""
         if s.items.remove(item_id) is .Some(entry) {
@@ -228,6 +282,11 @@ pub fn OpenAiResponsesStream.decode(mut s: OpenAiResponsesStream, frame: aether_
         if s.items.remove(item_id) is .Some(entry) {
             seal_call(mut s, move entry, aether_wire.jv.text_at(v, "arguments"), mut events)
         }
+    } else if kind == "response.custom_tool_call_input.done" {
+        let item_id: str = aether_wire.jv.text_at(v, "item_id") ?? ""
+        if s.items.remove(item_id) is .Some(entry) {
+            seal_call(mut s, move entry, aether_wire.jv.text_at(v, "input"), mut events)
+        }
     } else if kind == "response.output_item.done" {
         let item = aether_wire.jv.child(v, "item")
         if is_type(item, "video_read_call") || is_type(item, "video_read_call_output") {
@@ -237,6 +296,11 @@ pub fn OpenAiResponsesStream.decode(mut s: OpenAiResponsesStream, frame: aether_
             let item_id: str = aether_wire.jv.text_at(item, "id") ?? ""
             if s.items.remove(item_id) is .Some(entry) {
                 seal_call(mut s, move entry, aether_wire.jv.text_at(item, "arguments"), mut events)
+            }
+        } else if is_type(item, "custom_tool_call") {
+            let item_id: str = aether_wire.jv.text_at(item, "id") ?? ""
+            if s.items.remove(item_id) is .Some(entry) {
+                seal_call(mut s, move entry, aether_wire.jv.text_at(item, "input"), mut events)
             }
         } else if is_type(item, "reasoning") {
             push_reasoning(mut s, mut events, item)
