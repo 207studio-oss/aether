@@ -1,11 +1,13 @@
 namespace aether_core
 
-test "system prompt and builtin tools stay within 225 token diet" {
+test "system prompt and builtin tools stay within 280 token diet" {
     let (pt, tt, total) = turn_zero_overhead_tokens()
-    assert pt <= 145
-    assert tt <= 81
-    assert total <= 225
+    assert pt <= 155
+    assert tt <= 135
+    assert total <= 280
     let tools: Vec<ToolSpec> = builtin_tools()
+    assert tools.len() == 2
+    assert tools[1].name == "apply_patch"
     let desc: str = tools[0].description.clone()
     assert !desc.contains("foreground-only")
     assert desc.contains("note")

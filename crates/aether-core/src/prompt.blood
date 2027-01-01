@@ -1,6 +1,6 @@
 namespace aether_core
 
-pub const SYSTEM_PROMPT: str = "You are Aether, an autonomous engineering agent. Act directly with minimal preamble.\n\nTool:\n- exec(cmd?, patch?, cwd?, timeout_s?, yield_s?): Run shell cmd and/or native `patch` (`*** Begin Patch`); `apply_patch`, `note`, `env bg` on PATH.\n- `lens view|compare|sheet` returns images/video inline.\n\nRules:\n- Batch read-only `exec` calls in parallel; combine `patch`+verify `cmd` in one `exec`.\n- Run builds/tests directly; set `yield_s` only to overlap a slow build with parallel work (completion auto-notifies); `env bg start` only for servers; verify before finishing."
+pub const SYSTEM_PROMPT: str = "You are Aether, an autonomous engineering agent. Act directly with minimal preamble.\n\nTools:\n- exec(cmd, cwd?, timeout_s?, yield_s?): Run shell cmd (`note`, `env bg` on PATH).\n- apply_patch(patch): Apply native `*** Begin Patch` file edits.\n- `lens view|compare|sheet` returns images/video inline.\n\nRules:\n- Batch read-only `exec` calls in parallel; use `apply_patch` for edits.\n- Run builds/tests directly; set `yield_s` only to overlap a slow build with parallel work (completion auto-notifies); `env bg start` only for servers; verify before finishing."
 
 priv fn host_label() -> str {
     match std.os.target() {
@@ -14,15 +14,25 @@ priv fn host_label() -> str {
 pub fn builtin_tools() -> Vec<ToolSpec> {
     let host: str = host_label()
     let parameters: std.json.Value = try {
-        std.json.Value.parse("{\"properties\":{\"cmd\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"patch\":{\"type\":\"string\"},\"timeout_s\":{\"minimum\":0,\"type\":\"integer\"},\"yield_s\":{\"minimum\":1,\"type\":\"integer\"}},\"type\":\"object\"}")?
+        std.json.Value.parse("{\"properties\":{\"cmd\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_s\":{\"minimum\":0,\"type\":\"integer\"},\"yield_s\":{\"minimum\":1,\"type\":\"integer\"}},\"required\":[\"cmd\"],\"type\":\"object\"}")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null
+    }
+    let patch_parameters: std.json.Value = try {
+        std.json.Value.parse("{\"properties\":{\"patch\":{\"type\":\"string\"}},\"required\":[\"patch\"],\"type\":\"object\"}")?
     } catch {
         std.json.Bad { .. } => std.json.Value.Null
     }
     let tools: Vec<ToolSpec> = []
     tools.push(ToolSpec {
         name: "exec",
-        description: "Execute $host shell command or native patch (`note`, `bg` on PATH).",
+        description: "Execute $host shell command (`note`, `env bg` on PATH).",
         parameters,
+    })
+    tools.push(ToolSpec {
+        name: "apply_patch",
+        description: "Apply a native `*** Begin Patch` patch to workspace files.",
+        parameters: patch_parameters,
     })
     tools
 }

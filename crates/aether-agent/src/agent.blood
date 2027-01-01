@@ -925,7 +925,7 @@ priv fn shell_cmd(call: aether_core.ToolCall) -> Option<str> {
 }
 
 priv fn has_explicit_patch(call: aether_core.ToolCall) -> bool {
-    if call.name == "patch" || call.name == "edit" || call.name == "write" { return true }
+    if call.name == "patch" || call.name == "apply_patch" || call.name == "edit" || call.name == "write" { return true }
     if (call.name == "exec" || call.name == "sh") && call.arguments.get_view("patch") is .Some(pv) {
         if pv.as_str() is .Some(raw) && !raw.trim().is_empty() { return true }
     }

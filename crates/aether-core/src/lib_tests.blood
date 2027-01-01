@@ -77,7 +77,7 @@ test "exec tool declares host and foreground only within budget" {
     let description: str = tools[0].description.clone()
     assert description.contains("bg")
     assert description.contains(expected_host())
-    assert estimate_tokens(encode_tool_specs(tools)) <= 81
+    assert estimate_tokens(encode_tool_specs(tools)) <= 135
 }
 
 test "windows sh host hint keeps tool and turn zero tokens within budget" {
@@ -85,8 +85,8 @@ test "windows sh host hint keeps tool and turn zero tokens within budget" {
     tools[0].description = tools[0].description.replace(expected_host(), "Windows (sh)")
     assert tools[0].description.contains("Execute Windows (sh) shell command")
     let tool_tokens: u64 = estimate_tokens(encode_tool_specs(tools))
-    assert tool_tokens <= 81
-    assert estimate_tokens(SYSTEM_PROMPT) + tool_tokens <= 225
+    assert tool_tokens <= 135
+    assert estimate_tokens(SYSTEM_PROMPT) + tool_tokens <= 280
 }
 
 test "blob store dedups spills and reads slices" {

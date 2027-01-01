@@ -409,7 +409,7 @@ priv fn run_parallel(settings: ExecSettings, state: std.sync.Shared<std.sync.Mut
 }
 
 priv fn dispatch(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall) -> OneOutcome needs { Services, aether_exec.win32.Kernel32 } {
-    if call.name == "exec" || call.name == "sh" { return exec_sh(settings, state, call) }
+    if call.name == "exec" || call.name == "sh" || call.name == "apply_patch" { return exec_sh(settings, state, call) }
     if call.name == "patch" { return exec_patch(settings, state, call) }
     if call.name == "ctx" { return exec_ctx(settings, state, call) }
     failed(call, "unknown tool: ${call.name}")
