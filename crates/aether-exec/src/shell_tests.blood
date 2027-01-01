@@ -667,7 +667,7 @@ test "host shell probe reports kind path and readonly support" {
         assert missing.kind == "unavailable" && missing.path.is_none() && !missing.readonly_supported
         if !std.os.windows() {
             let live = probe_host_shell()
-            assert live.kind == "posix_sh" && live.path == .Some("/bin/sh") && live.readonly_supported
+            assert live.kind == "posix_sh" && (live.path == .Some("/bin/bash") || live.path == .Some("/bin/sh")) && live.readonly_supported
         }
     }
 }

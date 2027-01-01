@@ -416,3 +416,17 @@ test "pytest, go test, js/ts compactors and rg exit=2 vs exit=1 distinction" {
         assert ts_out.contains("error TS2322")
     }
 }
+
+test "explicit file reads keep up to 600 lines inline while noisy outputs still fold at 240" {
+    provide { std.sys.Host, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } {
+        let src = ""
+        for i in 1..=500 { src.push("line $i: fn f_$i() -> u64 { $i }\n") }
+        let read_out = compact_shell_output("cat interp.py", std.bytes.of_str(src), 0)
+        assert !read_out.starts_with("[folded:")
+        assert read_out.contains("line 250:")
+        assert read_out.contains("line 500:")
+
+        let noisy_out = compact_shell_output("seq 1 500", std.bytes.of_str(src), 0)
+        assert noisy_out.starts_with("[folded:")
+    }
+}

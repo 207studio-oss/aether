@@ -6,6 +6,7 @@ const ENV_PASSTHROUGH_VAR: str = "AETHER_ENV_PASSTHROUGH"
 const SHIM_DIR_PREFIX: str = "aether-red-bin-"
 const SHELL_OVERRIDE_VAR: str = "AETHER_SHELL"
 const POSIX_SHELL_PATH: str = "/bin/sh"
+const POSIX_BASH_PATH: str = "/bin/bash"
 const WINDOWS_COMMAND_LINE_MAX: u64 = 32767
 const CMD_EXE_COMMAND_MAX: u64 = 8191
 const SH_COMMAND_ENV_VAR: str = "AETHER_SH_CMD"
@@ -737,6 +738,9 @@ pub fn resolve_host_shell() -> ResolvedShell needs { std.sys.Env, std.sys.Fs } f
             if is_existing_file(c) { found.push(c.clone()) }
         }
         return resolve_windows_shell(env, { p => found.contains(p.clone()) })?
+    }
+    if is_existing_file(POSIX_BASH_PATH) {
+        return ResolvedShell { kind: .PosixSh, path: POSIX_BASH_PATH.clone(), explicit: false }
     }
     ResolvedShell { kind: .PosixSh, path: POSIX_SHELL_PATH.clone(), explicit: false }
 }

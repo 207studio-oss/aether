@@ -976,7 +976,7 @@ priv fn is_receipt_eligible_call(call: aether_core.ToolCall) -> bool {
 }
 
 priv fn requires_approval(call: aether_core.ToolCall) -> bool {
-    if call.name == "exec" || call.name == "sh" { return true }
+    if call.name == "exec" || call.name == "sh" || call.name == "apply_patch" { return true }
     call.name == "patch" && arg_str(call.arguments, "op") != .Some("read")
 }
 

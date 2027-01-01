@@ -2,6 +2,8 @@ namespace aether_exec.compact
 
 const DEFAULT_FOLD_CHAR_LIMIT: u64 = 12000
 const DEFAULT_FOLD_LINE_LIMIT: u64 = 240
+const DEFAULT_FILE_READ_CHAR_LIMIT: u64 = 24000
+const DEFAULT_FILE_READ_LINE_LIMIT: u64 = 600
 const FOLD_RUN_MIN: u64 = 4
 const FOLD_CHAR_LIMIT_ENV: str = "AETHER_FOLD_MAX_CHARS"
 const FOLD_LINE_LIMIT_ENV: str = "AETHER_FOLD_MAX_LINES"
@@ -67,6 +69,41 @@ priv fn is_env_wrapper(bin: str) -> bool {
 
 priv fn is_assignment(bin: str) -> bool {
     bin.contains("=") && !bin.starts_with("=")
+}
+
+priv fn is_file_read_bin(bin: str) -> bool {
+    for name in ["cat", "sed", "nl", "head", "tail"] {
+        if bin == name { return true }
+    }
+    false
+}
+
+priv fn is_noisy_bin(bin: str) -> bool {
+    for name in ["grep", "rg", "find", "cargo", "pytest", "python", "python3", "go", "npm", "pnpm", "yarn", "make", "cmake", "gcc", "clang", "rustc", "blood", "vein", "apt", "apt-get", "pip", "pip3", "curl", "wget", "docker"] {
+        if bin == name { return true }
+    }
+    false
+}
+
+priv fn is_file_read_command(cmd: str) -> bool {
+    let saw_read = false
+    let segment_start = true
+    for raw_tok in std.text.split_whitespace(cmd) {
+        if is_operator(raw_tok) {
+            segment_start = true
+            continue
+        }
+        let bin = basename_token(strip_openers(raw_tok))
+        if segment_start {
+            if is_assignment(bin) { continue }
+            if is_env_wrapper(bin) { continue }
+            if is_noisy_bin(bin) { return false }
+            if is_file_read_bin(bin) { saw_read = true }
+            segment_start = false
+        }
+        if raw_tok.ends_with(";") || raw_tok.ends_with("|") { segment_start = true }
+    }
+    saw_read
 }
 
 priv fn is_audit_bin(bin: str) -> bool {
@@ -242,7 +279,10 @@ pub fn compact_shell_output(cmd: str, raw: [u8], exit_code: i32, capped: bool = 
             return compact_rg_text(text, raw.len(), handle)
         }
     }
-    fold_output_with_limits(raw, is_exact_audit_command(trimmed), fold_char_limit(), fold_line_limit(), capped)
+    let is_read = is_file_read_command(trimmed)
+    let char_limit = if is_read && std.sys.Env.var(FOLD_CHAR_LIMIT_ENV).is_none() { DEFAULT_FILE_READ_CHAR_LIMIT } else { fold_char_limit() }
+    let line_limit = if is_read && std.sys.Env.var(FOLD_LINE_LIMIT_ENV).is_none() { DEFAULT_FILE_READ_LINE_LIMIT } else { fold_line_limit() }
+    fold_output_with_limits(raw, is_exact_audit_command(trimmed), char_limit, line_limit, capped)
 }
 
 pub fn fold_output_lossless(raw: [u8]) -> str needs { aether_exec.PrivateTemp } {
@@ -274,7 +314,7 @@ priv fn fold_output_with_limits(raw: [u8], preserve_similar_lines: bool, char_li
 
     let overflow_path = write_overflow_log(raw)
     let total_folded = folded_lines.len()
-    let head_keep = std.num.max(line_limit / HEAD_KEEP_DIVISOR, 1)
+    let head_keep = if preserve_similar_lines && line_limit >= 400 { std.num.max((line_limit * 3) / 5, 1) } else { std.num.max(line_limit / HEAD_KEEP_DIVISOR, 1) }
     let tail_keep = std.num.max(line_limit / TAIL_KEEP_DIVISOR, 1)
     let head_end = std.num.min(head_keep, total_folded)
     let tail_start = std.num.max(if total_folded > tail_keep { total_folded - tail_keep } else { 0 }, head_end)
