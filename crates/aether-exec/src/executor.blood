@@ -1193,6 +1193,95 @@ priv fn try_consume_speculative(settings: ExecSettings, state: std.sync.Shared<s
     .Some(move out)
 }
 
+pub fn is_bare_sleep_cmd(cmd: str) -> bool {
+    let trimmed = cmd.trim()
+    if trimmed.is_empty() || has_shell_operator_or_redirect(trimmed) { return false }
+    let .Some(tokens) = split_shell_tokens(trimmed) else { return false }
+    let at: u64 = 0
+    while at < tokens.len() && (is_env_assign_token(tokens[at]) || tokens[at] == "env" || tokens[at] == "command") {
+        at += 1
+    }
+    if at + 1 >= tokens.len() { return false }
+    let bin = tokens[at]
+    if bin != "sleep" && !bin.ends_with("/sleep") { return false }
+    for i in (at + 1)..tokens.len() {
+        if !is_sleep_duration_token(tokens[i]) { return false }
+    }
+    true
+}
+
+priv fn is_sleep_duration_token(tok: str) -> bool {
+    if tok.is_empty() { return false }
+    let end = tok.len()
+    let last = tok.byte(end - 1)
+    if last == 's' || last == 'm' || last == 'h' || last == 'd' { end -= 1 }
+    if end == 0 { return false }
+    let saw_digit = false
+    let saw_dot = false
+    for i in 0..end {
+        let b = tok.byte(i)
+        if b >= '0' && b <= '9' {
+            saw_digit = true
+        } else if b == '.' && !saw_dot {
+            saw_dot = true
+        } else {
+            return false
+        }
+    }
+    saw_digit
+}
+
+priv fn try_intercept_sleep_wait(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall, args: ShellArgs) -> Option<OneOutcome> needs { Services, aether_exec.win32.Kernel32 } {
+    if !is_bare_sleep_cmd(args.cmd) { return .None }
+    let .Some(job_dir) = settings.job_dir else { return .None }
+    let active_ids: Vec<str> = []
+    for rec in aether_exec.job_client.list_running_job_records(job_dir) {
+        if !rec.speculative && !is_bare_sleep_cmd(rec.cmd) { active_ids.push(rec.id.clone()) }
+    }
+    if active_ids.is_empty() { return .None }
+    let started = std.time.Timer.start()
+    let timeout_ms: Option<u64> = match raw_seconds(args.timeout_s) {
+        .Some(secs) => .Some(secs * 1000),
+        .None => .None,
+    }
+    let backoff: u64 = 1
+    loop {
+        if aether_exec.shell.Cancellation.requested() {
+            return .Some(cancelled_before(call, "tool execution cancelled (NoSubprocess)", .NoSubprocess))
+        }
+        for id in active_ids {
+            let loaded = try aether_exec.job_client.load_job(job_dir, id)
+            if move loaded is .Ok(rec) && rec.state.is_terminal() {
+                let ok = rec.state == .Done && rec.exit_code == .Some(0)
+                record_verify_outcome(state, rec.cmd, rec.cwd, ok)
+                let out = finished(call, aether_exec.job_client.format_job_completion(rec), !ok)
+                out.result.media = rec.media.clone()
+                out.settled_job = .Some(rec.id.clone())
+                return .Some(move out)
+            }
+        }
+        let delay = backoff
+        if timeout_ms is .Some(limit) {
+            let elapsed = started.elapsed_ms()
+            if elapsed >= limit {
+                let still: Vec<str> = []
+                for rec in aether_exec.job_client.list_running_job_records(job_dir) {
+                    if !rec.speculative { still.push(rec.id.clone()) }
+                }
+                let body = if still.is_empty() {
+                    "[async jobs settled]"
+                } else {
+                    "[active bg jobs still running: ${std.text.join(still, ", ")}; stop without tool calls to await automatically]"
+                }
+                return .Some(finished(call, body, false))
+            }
+            delay = std.num.min(delay, limit - elapsed)
+        }
+        std.time.sleep(std.time.millis(delay.to_i64()))
+        backoff = std.num.min(backoff * 2, 16)
+    }
+}
+
 priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, build_gate: std.sync.Shared<std.sync.Mutex<u64>>, call: aether_core.ToolCall, parallel_gen: Option<u64>) -> OneOutcome needs { Services, aether_exec.win32.Kernel32 } {
     let args = try {
         shell_args(settings, state, call)?
@@ -1222,6 +1311,9 @@ priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mu
     if args.patch.is_none() {
         if try_consume_speculative(settings, state, call, args, cmd_cwd) is .Some(hit) {
             return with_advisory(move hit, advisory)
+        }
+        if try_intercept_sleep_wait(settings, state, call, args) is .Some(waited) {
+            return with_advisory(move waited, advisory)
         }
     }
     let (detach_secs, wall_yield) = if args.yield_s is .Some(ys) && ys.value > 0 {
