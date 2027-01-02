@@ -124,3 +124,23 @@ test "workspace_state_digest detects deep edits beyond depth 3 in non-git worksp
         assert d1 != d0
     }
 }
+
+test "turn0 prehydrate prioritizes visible dirs over dotfiles and lists internal packages" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("prehydrate-dirs")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        for i in 0..20 {
+            std.sys.Fs.write(std.path.join(root, ".dot_$i"), std.bytes.of_str("x\n"))?
+        }
+        std.sys.Fs.write(std.path.join(root, "go.mod"), std.bytes.of_str("module demo\n"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "internal/config"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "internal/tracing"))?
+        let ctx = build_turn0_context(root, "Update tracing config.")
+        assert ctx.contains("go (go test <pkg>)")
+        assert !ctx.contains("go test ./...")
+        assert ctx.contains("internal/")
+        assert ctx.contains("go.mod")
+        assert ctx.contains("internal/: config/, tracing/")
+    }
+}

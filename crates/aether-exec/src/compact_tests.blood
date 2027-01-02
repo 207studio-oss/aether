@@ -496,5 +496,14 @@ test "git grep large output compacts by file and reports clean zero matches" {
         assert !out_real_pipe.starts_with("[rg compacted:")
         let out_chained = compact_shell_output("cat a.go; git grep -nE 'foo|bar'", std.bytes.of_str(raw_num), 0)
         assert !out_chained.starts_with("[rg compacted:")
+        let go_mod_err: str = "# go.flipt.io/flipt/internal/tracing\n"
+        for i in 0..90 { go_mod_err.push("downloading module_$i v0.1.$i ${t.path()}\n") }
+        go_mod_err.push("go: updates to go.mod needed; to update it:\n")
+        go_mod_err.push("missing go.sum entry for module providing package go.opentelemetry.io/contrib/propagators/b3\n")
+        let out_go = compact_shell_output("go test ./internal/tracing", std.bytes.of_str(go_mod_err), 1)
+        assert out_go.starts_with("[go test compacted: exit=1")
+        assert out_go.contains("# go.flipt.io/flipt/internal/tracing")
+        assert out_go.contains("go: updates to go.mod needed")
+        assert out_go.contains("missing go.sum entry")
     }
 }

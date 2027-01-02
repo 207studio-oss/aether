@@ -2,13 +2,13 @@ namespace aether_agent
 
 priv const MAX_TOP_ENTRIES: u64 = 16
 priv const MAX_REF_FILES: u64 = 3
-priv const MAX_FILE_EXCERPT_CHARS: u64 = 2400
+priv const MAX_FILE_EXCERPT_CHARS: u64 = 4800
 priv const MAX_TEST_FILE_CHARS: u64 = 4800
-priv const MAX_TOTAL_EXCERPT_CHARS: u64 = 6400
+priv const MAX_TOTAL_EXCERPT_CHARS: u64 = 9600
 priv const MAX_SYMBOL_CANDIDATES: u64 = 4
 priv const MAX_SYMBOL_HITS_CHARS: u64 = 1800
 priv const MAX_SYMBOL_NOISE_LINES: u64 = 25
-priv const MAX_PREHYDRATE_CHARS: u64 = 8200
+priv const MAX_PREHYDRATE_CHARS: u64 = 11500
 priv const MAX_SMALL_FILE_BYTES: u64 = 65536
 
 priv fn is_ignored_top_entry(name: str) -> bool {
@@ -23,7 +23,7 @@ priv fn detect_stack(names: Vec<str>) -> str {
     for n in names {
         if n == "Blood.toml" { tags.push("blood (vein blood test)") }
         else if n == "Cargo.toml" { tags.push("rust (cargo test)") }
-        else if n == "go.mod" { tags.push("go (go test ./...)") }
+        else if n == "go.mod" { tags.push("go (go test <pkg>)") }
         else if n == "pyproject.toml" || n == "setup.py" || n == "pytest.ini" || n == "setup.cfg" {
             if !tags.contains("python (pytest)") { tags.push("python (pytest)") }
         } else if n == "package.json" {
@@ -225,7 +225,7 @@ priv fn extract_prompt_and_sibling_excerpts(workspace: str, user_prompt: str, ra
 
 priv fn list_small_src_files(workspace: str, top_names: Vec<str>) -> str needs { std.sys.Fs } {
     let extras: Vec<str> = []
-    for sub in ["src", "lib", "tests"] {
+    for sub in ["src", "lib", "internal", "core", "tests"] {
         if !top_names.contains(sub) { continue }
         let sub_path = std.path.join_in(std.path.host_flavor(), workspace, sub)
         let entries = try { std.sys.Fs.list(sub_path)? } catch { std.sys.IoError { .. } => continue }
@@ -471,14 +471,29 @@ pub fn build_turn0_context(workspace: str, user_prompt: str) -> str needs { std.
     if entries.is_empty() { return "" }
 
     let raw_names: Vec<str> = []
-    let display: Vec<str> = []
+    let vis_dirs: Vec<str> = []
+    let vis_files: Vec<str> = []
+    let dotfiles: Vec<str> = []
     for e in entries {
         if is_ignored_top_entry(e.name) { continue }
         raw_names.push(e.name.clone())
-        display.push(if e.kind == .Dir { "${e.name}/" } else { e.name.clone() })
+        let label = if e.kind == .Dir { "${e.name}/" } else { e.name.clone() }
+        if e.name.starts_with(".") {
+            dotfiles.push(label)
+        } else if e.kind == .Dir {
+            vis_dirs.push(label)
+        } else {
+            vis_files.push(label)
+        }
     }
+    vis_dirs.sort()
+    vis_files.sort()
+    dotfiles.sort()
+    let display: Vec<str> = []
+    for d in vis_dirs { display.push(d.clone()) }
+    for f in vis_files { display.push(f.clone()) }
+    for h in dotfiles { display.push(h.clone()) }
     if display.is_empty() { return "" }
-    display.sort()
     let capped_display: Vec<str> = []
     for i in 0..std.num.min(display.len(), MAX_TOP_ENTRIES) {
         capped_display.push(display[i].clone())

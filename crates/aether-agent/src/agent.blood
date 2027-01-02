@@ -246,8 +246,10 @@ struct TurnState {
     tools: Vec<aether_core.ToolSpec>
     max_turns: Option<u64>
     last_verify_passed: bool = false
+    last_verify_failed: bool = false
     stale_verification: bool = false
     stale_green_warned: bool = false
+    failed_verify_warned: bool = false
     pending_bg_warned: bool = false
     last_mutation_unix_ms: u64 = 0
     last_verify_summary: str = ""
@@ -406,10 +408,12 @@ priv fn ingest_completed_jobs(mut st: TurnState, jobs: Vec<aether_exec.job_clien
         if st.any_mutation && is_verification_runner_cmd(job.cmd) && job.started_unix_ms >= st.last_mutation_unix_ms {
             if ok {
                 st.last_verify_passed = true
+                st.last_verify_failed = false
                 st.stale_verification = false
                 st.last_verify_summary = "async verification passed (${job.id})"
             } else {
                 st.last_verify_passed = false
+                st.last_verify_failed = true
                 st.last_verify_summary = "async verification FAILED (${job.id})"
             }
         }
@@ -953,6 +957,13 @@ priv fn finish_answer(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, use
             st.last_feedback = .Some(StepFeedback { has_error: true })
             return .None
         }
+        if below_limit && st.any_mutation && st.last_verify_failed && !st.failed_verify_warned {
+            st.failed_verify_warned = true
+            append_message(aether_core.Message.user_text("[verification failed] The last observed verification failed (${st.last_verify_summary}). Fix the failure and re-verify before answering."))?
+            persist_task_state(a)?
+            st.last_feedback = .Some(StepFeedback { has_error: true })
+            return .None
+        }
         if below_limit && !st.critic_ran && st.any_mutation {
             if a.critic is .Some(route) {
                 st.critic_ran = true
@@ -1208,6 +1219,7 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streame
 
     let feedback = StepFeedback { prev_output_tokens: streamed.usage.output_tokens }
     let saw_verify = false
+    let saw_runner_fail = false
     let verify_failed = false
     let mut_after_verify = false
     for i in 0..streamed.tool_calls.len() {
@@ -1230,8 +1242,10 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streame
                 if is_err {
                     feedback.is_test_failure = true
                     verify_failed = true
+                    if is_verification_runner_cmd(cmd) { saw_runner_fail = true }
                 } else {
                     verify_failed = false
+                    if is_verification_runner_cmd(cmd) { saw_runner_fail = false }
                 }
             }
         }
@@ -1249,10 +1263,12 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streame
     if saw_verify && !mut_after_verify {
         if !verify_failed && !feedback.has_error {
             st.last_verify_passed = true
+            st.last_verify_failed = false
             st.stale_verification = false
             st.last_verify_summary = "verification passed at step $step_number"
         } else {
             st.last_verify_passed = false
+            if saw_runner_fail { st.last_verify_failed = true }
             st.last_verify_summary = "verification FAILED at step $step_number"
         }
     }
@@ -1321,6 +1337,7 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streame
                     st.last_clean_checkpoint = .None
                     st.stale_verification = false
                     st.last_verify_passed = true
+                    st.last_verify_failed = false
                     st.loop_guard.reset()
                     let message = "[loop guard fallback] [branch collapsed to verified checkpoint `$label`] ($kind_name: $summary). Previous dead-end edits were discarded; inspect the real root cause from scratch and take a genuinely different approach."
                     append_message(aether_core.Message.user_text(message))?
