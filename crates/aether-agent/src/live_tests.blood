@@ -32,6 +32,7 @@ priv struct Plan {
     detach_after_s: Option<u64> = .None
     cancel_after_ms: Option<u64> = .None
     enable_delegate: bool = false
+    delegate_mode: aether_agent.DelegateMode = .Off
 }
 
 priv struct Seen {
@@ -295,6 +296,7 @@ priv fn drive_plan(fx: Fixture, plan: Plan, script: std.sync.Shared<std.sync.Mut
         media: [],
         receipt_cache: .Some(aether_supervisor.ReceiptCacheClient.new(cache_dir, .None)),
         enable_delegate: plan.enable_delegate,
+        delegate_mode: plan.delegate_mode,
     }
     let cancel_at = cancel_deadline(plan.cancel_after_ms)
     let started = std.sys.Clock.now()
@@ -830,5 +832,48 @@ test "hosted parallel delegates write disjoint files concurrently without false 
         assert seen.usage.output_tokens == 200
         assert seen.usage.reasoning_tokens == 60
         assert seen.usage.cache_read_tokens == 400
+    }
+}
+
+test "delegate mode auto disables delegate on single-module tasks and enables it on multi-module tasks" {
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
+        let temp = std.r#test.TempDir.with_prefix("agent-live-delegate-auto")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let fx = fixture(temp.path())?
+        std.sys.Fs.make_dir_all(std.path.join(fx.workspace, "pkg/alpha/tests"))?
+        std.sys.Fs.make_dir_all(std.path.join(fx.workspace, "pkg/beta"))?
+        std.sys.write_text(std.path.join(fx.workspace, "pkg/alpha/code.py"), "def alpha_fn():\n    return 1\n")?
+        std.sys.write_text(std.path.join(fx.workspace, "pkg/alpha/tests/test_code.py"), "def test_alpha():\n    pass\n")?
+        std.sys.write_text(std.path.join(fx.workspace, "pkg/beta/service.py"), "def beta_service():\n    return 2\n")?
+
+        let .Some(solo) = run_plan(fx, Plan {
+            prompt: "Fix `alpha_fn` in `pkg/alpha/code.py` and `pkg/alpha/tests/test_code.py`.",
+            replies: [says("solo-ok")],
+            keys: ["key-a"],
+            checks: [],
+            delegate_mode: .Auto,
+        })? else {
+            assert false
+            return
+        }
+        assert solo.failure == ""
+        assert solo.answer == "solo-ok"
+        assert !solo.requests[0].contains("\"name\":\"delegate\"")
+        assert !solo.requests[0].contains("Parallel subagents:")
+
+        let .Some(multi) = run_plan(fx, Plan {
+            prompt: "Update `pkg/alpha/code.py` and `beta_service` together.",
+            replies: [says("multi-ok")],
+            keys: ["key-a"],
+            checks: [],
+            delegate_mode: .Auto,
+        })? else {
+            assert false
+            return
+        }
+        assert multi.failure == ""
+        assert multi.answer == "multi-ok"
+        assert multi.requests[0].contains("\"name\":\"delegate\"")
+        assert multi.requests[0].contains("Parallel subagents:")
     }
 }

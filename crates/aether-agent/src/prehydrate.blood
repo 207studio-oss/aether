@@ -5,7 +5,7 @@ priv const MAX_REF_FILES: u64 = 3
 priv const MAX_FILE_EXCERPT_CHARS: u64 = 2400
 priv const MAX_TEST_FILE_CHARS: u64 = 4800
 priv const MAX_TOTAL_EXCERPT_CHARS: u64 = 6400
-priv const MAX_SYMBOL_CANDIDATES: u64 = 4
+priv const MAX_SYMBOL_CANDIDATES: u64 = 24
 priv const MAX_SYMBOL_HITS_CHARS: u64 = 1800
 priv const MAX_SYMBOL_NOISE_LINES: u64 = 25
 priv const MAX_PREHYDRATE_CHARS: u64 = 8200
@@ -70,8 +70,16 @@ priv fn trim_path_token(raw: str) -> str {
     raw[start..end].clone()
 }
 
+priv fn is_source_code_extension(path: str) -> bool {
+    for ext in [".py", ".rs", ".go", ".ts", ".tsx", ".js", ".jsx", ".blood", ".c", ".h", ".cpp", ".hpp", ".java", ".rb", ".kt", ".vue", ".svelte", ".cue", ".proto"] {
+        if path.ends_with(ext) { return true }
+    }
+    false
+}
+
 priv fn has_code_extension(path: str) -> bool {
-    for ext in [".py", ".rs", ".go", ".ts", ".tsx", ".js", ".jsx", ".blood", ".toml", ".json", ".yaml", ".yml", ".c", ".h", ".cpp", ".hpp", ".java", ".rb"] {
+    if is_source_code_extension(path) { return true }
+    for ext in [".toml", ".json", ".yaml", ".yml"] {
         if path.ends_with(ext) { return true }
     }
     false
@@ -118,9 +126,15 @@ priv fn format_file_excerpt(rel: str, text: str, focus_line: Option<u64>, budget
 priv fn is_test_file_name(name: str) -> bool {
     name.ends_with("_test.go")
         || name.ends_with("_test.py")
+        || name.ends_with("_test.rs")
         || (name.starts_with("test_") && name.ends_with(".py"))
         || name.ends_with(".test.ts")
+        || name.ends_with(".test.tsx")
         || name.ends_with(".test.js")
+        || name.ends_with(".test.jsx")
+        || name.ends_with(".spec.ts")
+        || name.ends_with(".spec.tsx")
+        || name.ends_with(".spec.js")
         || name.ends_with("_tests.blood")
 }
 
@@ -339,8 +353,16 @@ priv fn candidate_from_token(move cleaned: str, backticked: bool) -> str {
     if backticked { tail } else { cleaned }
 }
 
+priv fn is_primitive_or_noisy_symbol(lower: str) -> bool {
+    for skip in ["non-empty", "read-only", "utf-8", "gpt-6", "float64", "float32", "int64", "uint64", "int32", "uint32", "string", "boolean", "number", "object", "array", "error", "true", "false", "null", "none"] {
+        if lower == skip { return true }
+    }
+    false
+}
+
 pub fn extract_symbol_candidates(user_prompt: str) -> Vec<str> {
     let out: Vec<str> = []
+    let seen_lower: Vec<str> = []
     let tokens = std.text.split_whitespace(user_prompt)
     for want_backtick in [true, false] {
         for raw_tok in tokens {
@@ -350,8 +372,8 @@ pub fn extract_symbol_candidates(user_prompt: str) -> Vec<str> {
             let cleaned = candidate_from_token(move trim_path_token(raw_tok), backticked)
             if !is_strong_symbol(cleaned, backticked) { continue }
             let lower = std.text.ascii_lower_str(cleaned)
-            let noisy = lower == "non-empty" || lower == "read-only" || lower == "utf-8" || lower == "gpt-6"
-            if noisy || out.contains(cleaned) { continue }
+            if is_primitive_or_noisy_symbol(lower) || seen_lower.contains(lower) { continue }
+            seen_lower.push(lower)
             out.push(cleaned)
         }
     }
@@ -372,10 +394,32 @@ priv fn strip_workspace_prefix(line: str, workspace: str) -> str {
     }
 }
 
-priv fn is_def_line(line: str) -> bool {
-    line.contains("def ") || line.contains("fn ") || line.contains("class ")
-        || line.contains("struct ") || line.contains("enum ") || line.contains("func ")
-        || line.contains("type ") || line.contains("const ")
+priv fn contains_def_decl(line: str, prefix: str, sym: str) -> bool {
+    let needle = "$prefix$sym"
+    let from: u64 = 0
+    while from < line.len() {
+        let pos = try { line.find_from(needle, from)? } catch { std.NotFound => return false }
+        let after = pos + needle.len()
+        if after >= line.len() || !is_symbol_char(line.byte(after)) {
+            return true
+        }
+        from = pos + 1
+    }
+    false
+}
+
+priv fn is_symbol_def_line(line: str, sym: str) -> bool {
+    for kw in ["def ", "fn ", "class ", "struct ", "enum ", "func ", "type ", "const ", "interface ", "trait "] {
+        if contains_def_decl(line, kw, sym) { return true }
+    }
+    if line.contains("func (") && contains_def_decl(line, ") ", sym) { return true }
+    false
+}
+
+priv fn path_of_grep_line(line: str) -> Option<str> {
+    let colon = try { line.find(":")? } catch { std.NotFound => return .None }
+    if colon == 0 { return .None }
+    .Some(line[0..colon].clone())
 }
 
 priv fn probe_rg_available() -> bool needs { std.sys.Process } {
@@ -442,27 +486,48 @@ priv fn run_multi_symbol_grep(workspace: str, symbols: Vec<str>, has_git: bool) 
     (if ok { .Some(out.stdout.trim()) } else { .None }, false)
 }
 
-priv fn search_workspace_symbols(workspace: str, symbols: Vec<str>, has_git: bool) -> (str, bool) needs { std.sys.Process } {
+priv struct SymbolSearch {
+    hits: str
+    def_files: Vec<str>
+    code_files: Vec<str>
+    has_rg: bool
+}
+
+priv fn search_workspace_symbols(workspace: str, symbols: Vec<str>, has_git: bool) -> SymbolSearch needs { std.sys.Process } {
     let (raw_opt, has_rg) = run_multi_symbol_grep(workspace, symbols, has_git)
-    if symbols.is_empty() { return ("", has_rg) }
-    let .Some(raw_stdout) = raw_opt else { return ("", has_rg) }
-    if raw_stdout.is_empty() { return ("", has_rg) }
+    let empty = SymbolSearch { hits: "", def_files: [], code_files: [], has_rg }
+    if symbols.is_empty() { return empty }
+    let .Some(raw_stdout) = raw_opt else { return empty }
+    if raw_stdout.is_empty() { return empty }
     let all_lines = raw_stdout.lines()
     let kept: Vec<str> = []
+    let def_files: Vec<str> = []
+    let code_files: Vec<str> = []
     let used: u64 = 0
     for sym in symbols {
-        if used >= MAX_SYMBOL_HITS_CHARS { break }
         let matched: Vec<str> = []
         for l in all_lines {
             if l.contains(sym) { matched.push(l.clone()) }
         }
-        if matched.is_empty() || matched.len() > MAX_SYMBOL_NOISE_LINES { continue }
+        if matched.is_empty() { continue }
+        let noisy = matched.len() > MAX_SYMBOL_NOISE_LINES
         let defs: Vec<str> = []
         let refs: Vec<str> = []
         for l in matched {
             let rel = take_chars(strip_workspace_prefix(l, workspace), 140)
-            if is_def_line(rel) { defs.push(rel) } else { refs.push(rel) }
+            if is_symbol_def_line(rel, sym) {
+                defs.push(rel.clone())
+                if path_of_grep_line(rel) is .Some(p) && is_source_code_extension(p) && !def_files.contains(p) {
+                    def_files.push(p)
+                }
+            } else if !noisy {
+                refs.push(rel.clone())
+                if path_of_grep_line(rel) is .Some(p) && is_source_code_extension(p) && !code_files.contains(p) {
+                    code_files.push(p)
+                }
+            }
         }
+        if used >= MAX_SYMBOL_HITS_CHARS { continue }
         let added: u64 = 0
         for group in [defs, refs] {
             for hit in group {
@@ -475,14 +540,67 @@ priv fn search_workspace_symbols(workspace: str, symbols: Vec<str>, has_git: boo
             }
         }
     }
-    if kept.is_empty() { return ("", has_rg) }
-    ("[symbol hits]\n${std.text.join(kept, "\n")}", has_rg)
+    let hits = if kept.is_empty() { "" } else { "[symbol hits]\n${std.text.join(kept, "\n")}" }
+    SymbolSearch { hits, def_files, code_files, has_rg }
 }
 
-pub fn build_turn0_context(workspace: str, user_prompt: str) -> str needs { std.sys.Fs, std.sys.Process } {
-    if workspace.trim().is_empty() { return "" }
-    let entries = try { std.sys.Fs.list(workspace)? } catch { std.sys.IoError { .. } => return "" }
-    if entries.is_empty() { return "" }
+pub struct Turn0Analysis {
+    pub context: str
+    pub distinct_modules: Vec<str>
+    pub parallelizable: bool
+}
+
+priv fn is_test_mirror_dir(name: str) -> bool {
+    name == "tests" || name == "test" || name == "__tests__" || name == "testdata" || name == "fixtures" || name == "spec" || name == "__specs__"
+}
+
+pub fn module_bucket_for_path(raw_path: str) -> Option<str> {
+    let norm = normalize_slashes(raw_path.trim())
+    while norm.starts_with("./") { norm = norm[2..norm.len()].clone() }
+    let parts: Vec<str> = []
+    for seg in norm.split("/") {
+        if !seg.is_empty() { parts.push(seg.clone()) }
+    }
+    if parts.is_empty() { return .None }
+    if parts.len() == 1 {
+        return if is_test_file_name(parts[0]) { .None } else { .Some(".") }
+    }
+    if is_test_mirror_dir(parts[0]) { return .None }
+    let dirs: Vec<str> = []
+    for i in 0..(parts.len() - 1) {
+        if is_test_mirror_dir(parts[i]) { break }
+        dirs.push(parts[i].clone())
+    }
+    if dirs.is_empty() { return .None }
+    .Some(std.text.join(dirs, "/"))
+}
+
+priv fn push_unique_module(mut modules: Vec<str>, rel_path: str) {
+    let .Some(bucket) = module_bucket_for_path(rel_path) else { return }
+    if !modules.contains(bucket) { modules.push(bucket) }
+}
+
+priv fn collect_prompt_modules(workspace: str, user_prompt: str, mut modules: Vec<str>) needs { std.sys.Fs } {
+    let resolved_ws: Option<str> = try { .Some(std.sys.Fs.resolve(workspace)?) } catch { std.sys.IoError { .. } => .None }
+    for raw_tok in std.text.split_whitespace(user_prompt) {
+        let cleaned = trim_path_token(raw_tok)
+        if cleaned.is_empty() { continue }
+        let (raw_path, _) = split_path_and_line(cleaned)
+        let rel = normalize_prompt_path(workspace, resolved_ws, raw_path)
+        if !is_safe_rel_path(rel) { continue }
+        let full = std.path.join_in(std.path.host_flavor(), workspace, rel)
+        let exists = try { std.sys.Fs.exists(full)? } catch { std.sys.IoError { .. } => false }
+        if exists || (rel.contains("/") && is_source_code_extension(rel)) {
+            push_unique_module(mut modules, rel)
+        }
+    }
+}
+
+pub fn analyze_turn0_context(workspace: str, user_prompt: str) -> Turn0Analysis needs { std.sys.Fs, std.sys.Process } {
+    let empty = Turn0Analysis { context: "", distinct_modules: [], parallelizable: false }
+    if workspace.trim().is_empty() { return empty }
+    let entries = try { std.sys.Fs.list(workspace)? } catch { std.sys.IoError { .. } => return empty }
+    if entries.is_empty() { return empty }
 
     let raw_names: Vec<str> = []
     let vis_dirs: Vec<str> = []
@@ -507,7 +625,7 @@ pub fn build_turn0_context(workspace: str, user_prompt: str) -> str needs { std.
     for d in vis_dirs { display.push(d.clone()) }
     for f in vis_files { display.push(f.clone()) }
     for h in dotfiles { display.push(h.clone()) }
-    if display.is_empty() { return "" }
+    if display.is_empty() { return empty }
     let capped_display: Vec<str> = []
     for i in 0..std.num.min(display.len(), MAX_TOP_ENTRIES) {
         capped_display.push(display[i].clone())
@@ -519,11 +637,11 @@ pub fn build_turn0_context(workspace: str, user_prompt: str) -> str needs { std.
     let branch = read_git_branch(workspace)
     let resolved_cwd: str = try { std.sys.Fs.resolve(workspace)? } catch { std.sys.IoError { .. } => workspace.clone() }
     let symbols = extract_symbol_candidates(user_prompt)
-    let (hits, has_rg) = search_workspace_symbols(workspace, symbols, !branch.is_empty())
+    let sym_search = search_workspace_symbols(workspace, symbols, !branch.is_empty())
     let header = "[workspace context] cwd=$resolved_cwd"
     if !stack.is_empty() { header.push(" stack=$stack") }
     if !branch.is_empty() { header.push(" git=$branch") }
-    if !has_rg {
+    if !sym_search.has_rg {
         header.push(if !branch.is_empty() { " search=git-grep (no rg)" } else { " search=grep (no rg)" })
     }
     if aether_exec.shell.detect_linux_cgroup_cpus() is .Some(cpus) {
@@ -541,10 +659,32 @@ pub fn build_turn0_context(workspace: str, user_prompt: str) -> str needs { std.
     let excerpts = extract_prompt_and_sibling_excerpts(workspace, user_prompt, raw_names)
     if !excerpts.is_empty() { lines.push(excerpts) }
 
-    if !hits.is_empty() { lines.push(hits) }
+    if !sym_search.hits.is_empty() { lines.push(sym_search.hits.clone()) }
+
+    let prompt_modules: Vec<str> = []
+    collect_prompt_modules(workspace, user_prompt, mut prompt_modules)
+    let distinct_modules: Vec<str> = prompt_modules.clone()
+    for f in sym_search.def_files {
+        push_unique_module(mut distinct_modules, f)
+    }
+    if prompt_modules.is_empty() {
+        for f in sym_search.code_files {
+            push_unique_module(mut distinct_modules, f)
+        }
+    }
+    distinct_modules.sort()
+    let parallelizable = distinct_modules.len() >= 2
 
     let combined = std.text.join(lines, "\n")
-    take_chars(combined, MAX_PREHYDRATE_CHARS)
+    Turn0Analysis {
+        context: take_chars(combined, MAX_PREHYDRATE_CHARS),
+        distinct_modules,
+        parallelizable,
+    }
+}
+
+pub fn build_turn0_context(workspace: str, user_prompt: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    analyze_turn0_context(workspace, user_prompt).context
 }
 
 priv const MAX_DIRTY_INLINE_HASH_BYTES: u64 = 1048576

@@ -97,6 +97,7 @@ pub struct AgentConfig {
     pub compaction: aether_core.CompactionPolicy = aether_core.CompactionPolicy {}
     pub cache_ttl: Option<str> = .None
     pub cache_key_task_id: Option<str> = .None
+    pub delegate_mode: DelegateMode = .Off
 }
 
 @derive(std.Eq)
@@ -317,10 +318,12 @@ priv fn begin_turn(mut a: AgentLoop, cfg: AgentConfig, user_prompt: str, media: 
     a.done_check_receipts = 0
 
     let prompt_text: str = user_prompt.clone()
+    let turn0_parallelizable: bool = true
     if initial_nodes == 0 {
-        let pre = build_turn0_context(Tools.workspace(), user_prompt)
-        if !pre.is_empty() {
-            prompt_text = "$user_prompt\n\n$pre"
+        let analysis = analyze_turn0_context(Tools.workspace(), user_prompt)
+        turn0_parallelizable = analysis.parallelizable
+        if !analysis.context.is_empty() {
+            prompt_text = "$user_prompt\n\n${analysis.context}"
         }
     }
     let message = aether_core.Message.user_text(prompt_text)
@@ -333,7 +336,17 @@ priv fn begin_turn(mut a: AgentLoop, cfg: AgentConfig, user_prompt: str, media: 
     append_message(move message)?
     Session.set_latest_instruction(user_prompt)
 
-    let tools = Tools.definitions()
+    let raw_tools = Tools.definitions()
+    let allow_delegate = match cfg.delegate_mode {
+        .Off => false,
+        .Force => true,
+        .Auto => initial_nodes > 0 || turn0_parallelizable,
+    }
+    let tools: Vec<aether_core.ToolSpec> = []
+    for t in raw_tools {
+        if t.name == "delegate" && !allow_delegate { continue }
+        tools.push(t.clone())
+    }
     let base = Session.base_system_prompt()
     let extra = if cfg.system_prompt is .Some(text) { text.trim() } else { "" }
     let effective_system = if extra.is_empty() { base } else { "$base\n\n$extra" }

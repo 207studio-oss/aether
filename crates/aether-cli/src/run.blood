@@ -312,6 +312,7 @@ priv fn plan_run(paths: aether_rpc.AppPaths, pool: aether_auth.AccountPool, args
             cache_ttl: args.cache_ttl.clone(),
             compaction_threshold_tokens: if args.compact_threshold == 0 { .None } else { .Some(args.compact_threshold) },
             stream_idle_timeout_s: .Some(whole_seconds(args.stream_idle_timeout)),
+            delegate_mode: args.delegate_mode,
         },
         media: attachments.blocks.clone(),
         orient,
@@ -528,6 +529,7 @@ priv fn execute_run(paths: aether_rpc.AppPaths, args: RunArgs, plan: RunPlan, st
         media: plan.media.clone(),
         receipt_cache: receipt_client(paths, args.receipt_cache),
         enable_delegate: args.enable_delegate,
+        delegate_mode: args.delegate_mode,
     }
     let outcome: Result<str, aether_agent.TurnError> = drive_run(mut agent, turn, progress, stores, executor)
     let failure: Option<str> = match outcome {

@@ -87,6 +87,7 @@ pub struct RunArgs {
     pub done_check_max_retries: u64,
     pub no_cow_rollback: bool,
     pub enable_delegate: bool = false,
+    pub delegate_mode: aether_agent.DelegateMode = .Off,
     pub critic: Option<str>,
     pub attach: Vec<str>,
     pub read_root: Vec<str>,
@@ -285,7 +286,7 @@ priv fn run_opts() -> Vec<Opt> {
         value("compact-threshold", "", "Proactive compaction threshold in tokens (default $DEFAULT_COMPACT_THRESHOLD; 0 disables proactive compaction). Compaction resets the prompt cache."),
         value("effort-mode", "adaptive", ""),
         many("done-check", DONE_CHECK_HELP), value("done-check-file", "", DONE_CHECK_FILE_HELP),
-        value("done-check-max-retries", "6", RETRIES_HELP), switch("no-cow-rollback", ""), switch("enable-delegate", "Expose the parallel in-process delegate subagent tool"), value("critic", "", ""),
+        value("done-check-max-retries", "6", RETRIES_HELP), switch("no-cow-rollback", ""), switch("enable-delegate", "Expose the parallel in-process delegate subagent tool"), value("delegate", "", "Parallel subagent mode: off, auto (enable on multi-module tasks), or on"), value("critic", "", ""),
         many("attach", ""), many("read-root", READ_ROOT_HELP), value("write-scratch", "", SCRATCH_HELP),
         value("ledger", "", "Persistent working ledger JSON path (defaults to run-scoped ledger under Aether state dir; never wiped on exit)"),
         value("exec-detach-after", "30", "Detach long-running exec calls into background jobs after N seconds (default 30; 0 disables auto-detach)"),
@@ -694,6 +695,19 @@ priv fn effort_of(raw: str) -> EffortModeArg fails { CliStop } {
     fail bad_choice("effort-mode", raw, "adaptive, fixed")
 }
 
+priv fn delegate_mode_of(p: Parsed) -> aether_agent.DelegateMode fails { CliStop } {
+    let .Some(raw) = p.opt("delegate") else {
+        return if p.on("enable-delegate") { .Force } else { .Off }
+    }
+    if p.on("enable-delegate") {
+        fail usage("the argument '--delegate <MODE>' cannot be used with '--enable-delegate'")
+    }
+    if raw == "off" { return .Off }
+    if raw == "auto" { return .Auto }
+    if raw == "on" || raw == "force" { return .Force }
+    fail bad_choice("delegate", raw, "off, auto, on")
+}
+
 priv fn run_args(p: Parsed) -> RunArgs fails { CliStop } {
     RunArgs {
         prompt: p.opt("prompt"),
@@ -720,6 +734,7 @@ priv fn run_args(p: Parsed) -> RunArgs fails { CliStop } {
         done_check_max_retries: number(p, "done-check-max-retries", 6)?,
         no_cow_rollback: p.on("no-cow-rollback"),
         enable_delegate: p.on("enable-delegate"),
+        delegate_mode: delegate_mode_of(p)?,
         critic: p.opt("critic"),
         attach: p.many("attach"),
         read_root: p.many("read-root"),

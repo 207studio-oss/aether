@@ -150,3 +150,49 @@ test "turn0 prehydrate prioritizes visible dirs over dotfiles and lists internal
         assert ctx.contains("internal/: config/, tracing/")
     }
 }
+
+test "turn0 analysis classifies single-module vs multi-module tasks deterministically" {
+    assert module_bucket_for_path("openlibrary/plugins/worksearch/code.py") == .Some("openlibrary/plugins/worksearch")
+    assert module_bucket_for_path("openlibrary/plugins/worksearch/tests/test_worksearch.py") == .Some("openlibrary/plugins/worksearch")
+    assert module_bucket_for_path("internal/config/testdata/tracing/otlp.yml") == .Some("internal/config")
+    assert module_bucket_for_path("internal/storage/sql/rule.go") == .Some("internal/storage/sql")
+    assert module_bucket_for_path("internal/storage/fs/snapshot.go") == .Some("internal/storage/fs")
+    assert module_bucket_for_path("tests/test_unit.py") == .None
+    assert module_bucket_for_path("app_test.py") == .None
+
+    let syms = extract_symbol_candidates("Use `float64` `samplingRatio` `SamplingRatio` `NewProvider` `config.TracingConfig`.")
+    assert !syms.contains("float64")
+    assert syms.contains("samplingRatio")
+    assert !syms.contains("SamplingRatio")
+    assert syms.contains("NewProvider")
+    assert syms.contains("TracingConfig")
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("prehydrate-classify")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        std.sys.Fs.make_dir_all(std.path.join(root, "openlibrary/plugins/worksearch/tests"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "openlibrary/solr"))?
+        std.sys.Fs.write(std.path.join(root, "openlibrary/plugins/worksearch/code.py"), std.bytes.of_str("def get_doc(doc):\n    return doc.get('id_openstax')\n"))?
+        std.sys.Fs.write(std.path.join(root, "openlibrary/plugins/worksearch/tests/test_worksearch.py"), std.bytes.of_str("def test_get_doc():\n    pass\n"))?
+        std.sys.Fs.write(std.path.join(root, "openlibrary/solr/fields.py"), std.bytes.of_str("FIELDS = ['id_openstax']\n"))?
+
+        let solo = analyze_turn0_context(root, "Update `get_doc` and `id_openstax` in `openlibrary/plugins/worksearch/code.py` and `openlibrary/plugins/worksearch/tests/test_worksearch.py`.")
+        assert !solo.parallelizable
+        assert solo.distinct_modules == ["openlibrary/plugins/worksearch"]
+
+        std.sys.Fs.make_dir_all(std.path.join(root, "internal/config/testdata/tracing"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "internal/tracing"))?
+        std.sys.Fs.write(std.path.join(root, "internal/config/tracing.go"), std.bytes.of_str("package config\ntype TracingConfig struct {}\n"))?
+        std.sys.Fs.write(std.path.join(root, "internal/config/testdata/tracing/otlp.yml"), std.bytes.of_str("tracing:\n  enabled: true\n"))?
+        std.sys.Fs.write(std.path.join(root, "internal/tracing/tracing.go"), std.bytes.of_str("package tracing\nfunc NewProvider() {}\n"))?
+
+        let multi = analyze_turn0_context(root, "Update `internal/config/tracing.go`, `internal/config/testdata/tracing/otlp.yml`, and `NewProvider` taking `config.TracingConfig`.")
+        assert multi.parallelizable
+        assert multi.distinct_modules == ["internal/config", "internal/tracing"]
+
+        let greenfield = analyze_turn0_context(root, "Create `src/components/LeadForm.tsx` and `src/lib/validation.ts` for the new form.")
+        assert greenfield.parallelizable
+        assert greenfield.distinct_modules == ["src/components", "src/lib"]
+    }
+}

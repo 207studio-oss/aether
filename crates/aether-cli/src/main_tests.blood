@@ -497,6 +497,13 @@ test "removed and out of range flags are usage errors" {
     }
     assert stop_of(["run", "x", "--reasoning-effort", "bad value"]).code == 2
     assert stop_of(["run", "x", "--reasoning-effort", "max"]).code == 99
+    assert run_of(["run", "x"]).delegate_mode == .Off
+    assert run_of(["run", "x", "--enable-delegate"]).delegate_mode == .Force
+    assert run_of(["run", "x", "--delegate", "off"]).delegate_mode == .Off
+    assert run_of(["run", "x", "--delegate", "auto"]).delegate_mode == .Auto
+    assert run_of(["run", "x", "--delegate", "on"]).delegate_mode == .Force
+    assert stop_of(["run", "x", "--delegate", "maybe"]).code == 2
+    assert stop_of(["run", "x", "--delegate", "auto", "--enable-delegate"]).code == 2
 }
 
 test "policy names from the environment are parsed once and unknown names fail" {

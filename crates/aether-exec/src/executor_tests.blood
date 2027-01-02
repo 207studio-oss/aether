@@ -94,3 +94,17 @@ test "tmp log redirects parallelize with unrelated reads but serialize on shared
         assert settled_job_id_from_output("[async job=j-running1 state=running elapsed=0s cmd=`go test`]\nRunning").is_none()
     }
 }
+
+test "heavy build classifier matches build/test command heads and ignores search or bg wrappers" {
+    assert is_heavy_build_cmd("go test ./internal/config/...")
+    assert is_heavy_build_cmd("cd /app && CGO_ENABLED=0 go build ./...")
+    assert is_heavy_build_cmd("python3 -m pytest tests/test_app.py")
+    assert is_heavy_build_cmd("uv run pytest -q")
+    assert is_heavy_build_cmd("npx tsc --noEmit")
+    assert is_heavy_build_cmd("vein blood test")
+    assert is_heavy_build_cmd("hstn cargo clippy --workspace")
+    assert !is_heavy_build_cmd("rg 'go test' internal/")
+    assert !is_heavy_build_cmd("git grep pytest")
+    assert !is_heavy_build_cmd("env bg start -- go test ./...")
+    assert !is_heavy_build_cmd("echo 'cargo test done'")
+}

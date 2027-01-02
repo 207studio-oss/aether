@@ -1,5 +1,12 @@
 namespace aether_agent
 
+@derive(Copy, std.Eq, std.Show)
+pub enum DelegateMode {
+    Off
+    Auto
+    Force
+}
+
 @derive(std.Eq)
 pub struct DelegateRequest {
     pub call_id: str
@@ -26,10 +33,129 @@ priv fn normalize_rel_path(raw: str) -> str {
     s
 }
 
+priv fn normalize_workspace_path(workspace: str, raw: str) -> str {
+    let s = normalize_rel_path(raw)
+    let ws = normalize_rel_path(workspace)
+    if !ws.is_empty() && ws != "." && ws != "/" {
+        if s == ws { return "." }
+        let prefix = "$ws/"
+        if s.starts_with(prefix) {
+            return normalize_rel_path(s[prefix.len()..s.len()].clone())
+        }
+    }
+    s
+}
+
+pub fn normalize_delegate_paths(workspace: str, req: DelegateRequest) -> DelegateRequest {
+    let paths: Vec<str> = []
+    for p in req.write_paths {
+        let norm = normalize_workspace_path(workspace, p)
+        if !norm.is_empty() && !paths.contains(norm) { paths.push(norm) }
+    }
+    DelegateRequest {
+        call_id: req.call_id.clone(),
+        task: req.task.clone(),
+        read_only: req.read_only,
+        write_paths: paths,
+    }
+}
+
 priv fn paths_overlap(a: str, b: str) -> bool {
     if a == b || a == "." || b == "." || a.is_empty() || b.is_empty() { return true }
     if a.starts_with("$b/") || b.starts_with("$a/") { return true }
     false
+}
+
+priv fn path_basename(path: str) -> str {
+    let slash = try { std.text.rfind(path, "/")? } catch { std.NotFound => return path.clone() }
+    if slash + 1 < path.len() { path[slash + 1..path.len()].clone() } else { path.clone() }
+}
+
+priv fn trim_task_token(raw: str) -> str {
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end {
+        let b = raw.byte(start)
+        if b == '`' || b == '\'' || b == '"' || b == '(' || b == '[' || b == '{' || b == '<' {
+            start += 1
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b = raw.byte(end - 1)
+        if b == '`' || b == '\'' || b == '"' || b == ')' || b == ']' || b == '}' || b == '>' || b == ',' || b == ';' || b == '.' || b == ':' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    raw[start..end].clone()
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn looks_like_file_token(tok: str) -> bool {
+    if tok.is_empty() || tok.contains("://") { return false }
+    if tok.contains("/") { return true }
+    let dot = try { std.text.rfind(tok, ".")? } catch { std.NotFound => return false }
+    if dot == 0 || dot + 1 >= tok.len() { return false }
+    let ext = tok[dot + 1..tok.len()]
+    for i in 0..ext.len() {
+        let b = ext.byte(i)
+        if !is_ascii_alpha(b) && !(b >= '0' && b <= '9') { return false }
+    }
+    is_ascii_alpha(ext.byte(0))
+}
+
+priv fn extract_reader_path_tokens(workspace: str, task: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in std.text.split_whitespace(task) {
+        let cleaned = trim_task_token(raw)
+        if !looks_like_file_token(cleaned) { continue }
+        let norm = normalize_workspace_path(workspace, cleaned)
+        if !norm.is_empty() && !out.contains(norm) { out.push(norm) }
+    }
+    out
+}
+
+priv fn reader_conflicts_with_writer(workspace: str, reader_task: str, write_paths: [str]) -> bool {
+    if write_paths.is_empty() { return true }
+    let read_paths = extract_reader_path_tokens(workspace, reader_task)
+    if read_paths.is_empty() { return true }
+    for rp in read_paths {
+        let rp_lo = std.text.ascii_lower_str(rp)
+        for wp in write_paths {
+            if paths_overlap(rp, wp) { return true }
+            if !rp.contains("/") {
+                let base_lo = std.text.ascii_lower_str(path_basename(wp))
+                if rp_lo == base_lo { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn delegates_conflict_in(workspace: str, a: DelegateRequest, b: DelegateRequest) -> bool {
+    if a.read_only && b.read_only { return false }
+    if !a.read_only && !b.read_only {
+        if a.write_paths.is_empty() || b.write_paths.is_empty() { return true }
+        for pa in a.write_paths {
+            for pb in b.write_paths {
+                if paths_overlap(pa, pb) { return true }
+            }
+        }
+        return false
+    }
+    let reader = if a.read_only { a } else { b }
+    let writer = if a.read_only { b } else { a }
+    reader_conflicts_with_writer(workspace, reader.task, writer.write_paths)
+}
+
+pub fn delegates_conflict(a: DelegateRequest, b: DelegateRequest) -> bool {
+    delegates_conflict_in("", a, b)
 }
 
 pub fn parse_delegate_request(call: aether_core.ToolCall) -> Result<DelegateRequest, str> {
@@ -73,28 +199,37 @@ pub fn parse_delegate_request(call: aether_core.ToolCall) -> Result<DelegateRequ
 
 pub fn can_parallelize_delegates(batch: [DelegateRequest]) -> bool {
     if batch.len() <= 1 { return true }
-    let any_read = false
-    let any_write = false
-    for i in 0..batch.len() {
-        if batch[i].read_only {
-            any_read = true
-        } else {
-            any_write = true
-            if batch[i].write_paths.is_empty() { return false }
-        }
-    }
-    if any_read && any_write { return false }
-    if !any_write { return true }
     for i in 0..batch.len() {
         for j in (i + 1)..batch.len() {
-            for pa in batch[i].write_paths {
-                for pb in batch[j].write_paths {
-                    if paths_overlap(pa, pb) { return false }
-                }
-            }
+            if delegates_conflict(batch[i], batch[j]) { return false }
         }
     }
     true
+}
+
+pub fn partition_delegate_waves(workspace: str, requests: [DelegateRequest]) -> Vec<Vec<u64>> {
+    let norm: Vec<DelegateRequest> = []
+    for r in requests { norm.push(normalize_delegate_paths(workspace, r)) }
+    let wave_of: Vec<u64> = []
+    let max_wave: u64 = 0
+    for i in 0..norm.len() {
+        let w: u64 = 0
+        for j in 0..i {
+            if delegates_conflict_in(workspace, norm[j], norm[i]) {
+                let candidate = wave_of[j] + 1
+                if candidate > w { w = candidate }
+            }
+        }
+        wave_of.push(w)
+        if w > max_wave { max_wave = w }
+    }
+    let waves: Vec<Vec<u64>> = []
+    if norm.is_empty() { return waves }
+    for _ in 0..(max_wave + 1) { waves.push([]) }
+    for i in 0..wave_of.len() {
+        waves[wave_of[i]].push(i)
+    }
+    waves
 }
 
 pub fn build_subagent_prompt(req: DelegateRequest) -> str {

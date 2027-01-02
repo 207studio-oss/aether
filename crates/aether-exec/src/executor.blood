@@ -133,26 +133,33 @@ pub fn ExecSettings.with_supervisor(mut s: ExecSettings, supervisor: aether_exec
 pub linear struct ToolExecutor {
     pub settings: ExecSettings
     priv state: std.sync.Shared<std.sync.Mutex<MutableState>>
+    priv build_gate: std.sync.Shared<std.sync.Mutex<u64>>
 }
 
 pub fn ToolExecutor.new(move settings: ExecSettings, attempt_id: str) -> ToolExecutor {
+    ToolExecutor.new_with_build_gate(move settings, attempt_id, std.sync.Shared.new_mutex<u64>(0))
+}
+
+pub fn ToolExecutor.new_with_build_gate(move settings: ExecSettings, attempt_id: str, move build_gate: std.sync.Shared<std.sync.Mutex<u64>>) -> ToolExecutor {
     let initial = MutableState { turn_id: "turn_1", attempt_id: attempt_id.clone(), watch: aether_exec.workspace_watch.WorkspaceFileWatch.new(), session: aether_exec.shell.ShellSession.new() }
-    ToolExecutor { settings, state: std.sync.Shared.new_mutex<MutableState>(move initial) }
+    ToolExecutor { settings, state: std.sync.Shared.new_mutex<MutableState>(move initial), build_gate }
 }
 
 pub fn ToolExecutor.close(move e: ToolExecutor) needs { std.sys.Fs } {
-    let ToolExecutor { settings, state } = e
+    let ToolExecutor { settings, state, build_gate } = e
     std.sync.Shared.with_mutex(state, { mut s => s.session.close() })
     std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_mutex(move build_gate)
 }
 
 pub fn ToolExecutor.share(e: ToolExecutor) -> ToolExecutor {
-    ToolExecutor { settings: e.settings.clone(), state: std.sync.Shared.share(e.state) }
+    ToolExecutor { settings: e.settings.clone(), state: std.sync.Shared.share(e.state), build_gate: std.sync.Shared.share(e.build_gate) }
 }
 
 pub fn ToolExecutor.release(move e: ToolExecutor) {
-    let ToolExecutor { settings: _, state } = move e
+    let ToolExecutor { settings: _, state, build_gate } = move e
     std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_mutex(move build_gate)
 }
 
 pub fn ToolExecutor.set_turn_attempt(e: ToolExecutor, turn_id: str, attempt_id: str) {
@@ -209,7 +216,7 @@ priv fn next_seq(state: std.sync.Shared<std.sync.Mutex<MutableState>>, n: u64) -
 pub fn ToolExecutor.execute_one(e: ToolExecutor, call: aether_core.ToolCall) -> ExecOutcome needs { Services, aether_exec.win32.Kernel32 } {
     reap_runners(e.state)
     let seq = next_seq(e.state, 1)
-    let one = execute_cancellable(e.settings, e.state, call, seq)
+    let one = execute_cancellable(e.settings, e.state, e.build_gate, call, seq)
     ExecOutcome { result: move one.result, detached_job: move one.detached_job }
 }
 
@@ -291,11 +298,11 @@ priv fn record_receipt(settings: ExecSettings, state: std.sync.Shared<std.sync.M
     aether_exec.services.ReceiptLedger.record(key, attempt, result)
 }
 
-priv fn execute_cancellable(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall, seq: u64) -> OneOutcome needs { Services, aether_exec.win32.Kernel32 } {
-    execute_cancellable_in_parallel(settings, state, call, seq, .None)
+priv fn execute_cancellable(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, build_gate: std.sync.Shared<std.sync.Mutex<u64>>, call: aether_core.ToolCall, seq: u64) -> OneOutcome needs { Services, aether_exec.win32.Kernel32 } {
+    execute_cancellable_in_parallel(settings, state, build_gate, call, seq, .None)
 }
 
-priv fn execute_cancellable_in_parallel(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall, seq: u64, parallel_gen: Option<u64>) -> OneOutcome needs { Services, aether_exec.win32.Kernel32 } {
+priv fn execute_cancellable_in_parallel(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, build_gate: std.sync.Shared<std.sync.Mutex<u64>>, call: aether_core.ToolCall, seq: u64, parallel_gen: Option<u64>) -> OneOutcome needs { Services, aether_exec.win32.Kernel32 } {
     if aether_exec.shell.Cancellation.requested() {
         return cancelled_before(call, "tool execution cancelled before start", .NoSubprocess)
     }
@@ -328,7 +335,7 @@ priv fn execute_cancellable_in_parallel(settings: ExecSettings, state: std.sync.
         return cancelled_before(call, "tool execution cancelled before dispatch", .NoSubprocess)
     }
 
-    let outcome = dispatch(settings, state, call, parallel_gen)
+    let outcome = dispatch(settings, state, build_gate, call, parallel_gen)
     for item in outcome.result.media {
         if !item.receipt.is_empty() && !outcome.result.output.contains(item.receipt) {
             outcome.result.output.push("\n${item.receipt}")
@@ -413,7 +420,7 @@ pub fn ToolExecutor.execute_batch_cancellable(e: ToolExecutor, calls: Vec<aether
         while end < calls.len() && can_parallelize(e.settings.gate, calls[start..end + 1]) { end += 1 }
         let before_len = batch.results.len()
         let base = next_seq(e.state, end - start)
-        run_parallel(e.settings, e.state, calls[start..end], base, mut batch)
+        run_parallel(e.settings, e.state, e.build_gate, calls[start..end], base, mut batch)
         for idx in before_len..batch.results.len() {
             if batch.results[idx].name == "apply_patch" && batch.results[idx].is_error {
                 patch_failed = true
@@ -448,15 +455,15 @@ priv fn is_sibling_done(state: std.sync.Shared<std.sync.Mutex<MutableState>>, ge
     std.sync.Shared.with_mutex(state, { mut s => s.batch_generation == gen && s.batch_sibling_done })
 }
 
-priv fn run_parallel_call(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall, seq: u64, gen: u64) -> OneOutcome needs { Services, aether_exec.win32.Kernel32 } {
-    let out = execute_cancellable_in_parallel(settings, state, call, seq, .Some(gen))
+priv fn run_parallel_call(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, build_gate: std.sync.Shared<std.sync.Mutex<u64>>, call: aether_core.ToolCall, seq: u64, gen: u64) -> OneOutcome needs { Services, aether_exec.win32.Kernel32 } {
+    let out = execute_cancellable_in_parallel(settings, state, build_gate, call, seq, .Some(gen))
     if out.detached_job.is_none() { mark_sibling_done(state, gen) }
     out
 }
 
-priv fn run_parallel(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, calls: [aether_core.ToolCall], base: u64, mut batch: BatchOutcome) needs { Services, aether_exec.win32.Kernel32 } {
+priv fn run_parallel(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, build_gate: std.sync.Shared<std.sync.Mutex<u64>>, calls: [aether_core.ToolCall], base: u64, mut batch: BatchOutcome) needs { Services, aether_exec.win32.Kernel32 } {
     if calls.len() == 1 {
-        absorb(mut batch, execute_cancellable(settings, state, calls[0], base))
+        absorb(mut batch, execute_cancellable(settings, state, build_gate, calls[0], base))
         return
     }
     let gen = begin_parallel_batch(state)
@@ -464,16 +471,16 @@ priv fn run_parallel(settings: ExecSettings, state: std.sync.Shared<std.sync.Mut
         let tasks = Vec.new_linear<std.tasks.Task<OneOutcome, std.tasks.NoError>>()
         let last = calls.len() - 1
         for i in 0..last {
-            tasks.push_linear(fork { run_parallel_call(settings, state, calls[i], base + i, gen) })
+            tasks.push_linear(fork { run_parallel_call(settings, state, build_gate, calls[i], base + i, gen) })
         }
-        let tail = run_parallel_call(settings, state, calls[last], base + last, gen)
+        let tail = run_parallel_call(settings, state, build_gate, calls[last], base + last, gen)
         for task in move tasks { absorb(mut batch, std.tasks.Task.join_ok(move task)) }
         absorb(mut batch, move tail)
     }
 }
 
-priv fn dispatch(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall, parallel_gen: Option<u64>) -> OneOutcome needs { Services, aether_exec.win32.Kernel32 } {
-    if call.name == "exec" || call.name == "sh" || call.name == "apply_patch" { return exec_sh(settings, state, call, parallel_gen) }
+priv fn dispatch(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, build_gate: std.sync.Shared<std.sync.Mutex<u64>>, call: aether_core.ToolCall, parallel_gen: Option<u64>) -> OneOutcome needs { Services, aether_exec.win32.Kernel32 } {
+    if call.name == "exec" || call.name == "sh" || call.name == "apply_patch" { return exec_sh(settings, state, build_gate, call, parallel_gen) }
     if call.name == "patch" { return exec_patch(settings, state, call) }
     if call.name == "ctx" { return exec_ctx(settings, state, call) }
     failed(call, "unknown tool: ${call.name}")
@@ -755,7 +762,86 @@ priv fn settled_job_id_from_output(output: str) -> Option<str> {
     .Some(id)
 }
 
-priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall, parallel_gen: Option<u64>) -> OneOutcome needs { Services, aether_exec.win32.Kernel32 } {
+priv fn is_env_assign_token(tok: str) -> bool {
+    let eq = try { tok.find("=")? } catch { std.NotFound => return false }
+    if eq == 0 { return false }
+    for i in 0..eq {
+        let b = tok.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn command_segment_is_heavy_build(seg: str) -> bool {
+    let toks = std.text.split_whitespace(seg)
+    let i: u64 = 0
+    while i < toks.len() {
+        let t = std.text.ascii_lower_str(toks[i])
+        if is_env_assign_token(toks[i]) || t == "env" || t == "time" || t == "nice" {
+            i += 1
+            continue
+        }
+        if t == "timeout" {
+            i += 2
+            continue
+        }
+        break
+    }
+    if i >= toks.len() { return false }
+    let head = std.text.ascii_lower_str(toks[i])
+    if head == "bg" { return false }
+    if head == "pytest" || head == "vitest" || head == "jest" || head == "tsc" || head == "webpack" || head == "vite" {
+        return true
+    }
+    if i + 1 >= toks.len() { return false }
+    let arg1 = std.text.ascii_lower_str(toks[i + 1])
+    if head == "go" && (arg1 == "test" || arg1 == "build" || arg1 == "vet") { return true }
+    if head == "cargo" && (arg1 == "test" || arg1 == "check" || arg1 == "build" || arg1 == "clippy") { return true }
+    if head == "blood" && (arg1 == "test" || arg1 == "check" || arg1 == "build") { return true }
+    if head == "hstn" && arg1 == "cargo" { return true }
+    if head == "vein" && arg1 == "blood" { return true }
+    if (head == "npm" || head == "pnpm" || head == "yarn" || head == "bun") && (arg1 == "test" || arg1 == "build" || arg1 == "run") {
+        if arg1 != "run" { return true }
+        if i + 2 < toks.len() {
+            let arg2 = std.text.ascii_lower_str(toks[i + 2])
+            if arg2 == "test" || arg2 == "build" || arg2 == "typecheck" || arg2 == "lint" { return true }
+        }
+    }
+    if (head == "npx" || head == "uv" || head == "poetry") {
+        for j in (i + 1)..std.num.min(toks.len(), i + 4) {
+            let a = std.text.ascii_lower_str(toks[j])
+            if a == "pytest" || a == "vitest" || a == "jest" || a == "tsc" || a == "webpack" || a == "vite" { return true }
+        }
+    }
+    if head == "python" || head == "python3" {
+        if arg1 == "-m" && i + 2 < toks.len() {
+            let mod = std.text.ascii_lower_str(toks[i + 2])
+            if mod == "pytest" || mod == "unittest" { return true }
+        }
+    }
+    if head == "make" && (arg1 == "test" || arg1 == "build" || arg1 == "check") { return true }
+    false
+}
+
+pub fn is_heavy_build_cmd(cmd: str) -> bool {
+    let normalized = cmd.replace("&&", "\n").replace("||", "\n").replace(";", "\n")
+    for seg in normalized.lines() {
+        if command_segment_is_heavy_build(seg) { return true }
+    }
+    false
+}
+
+priv fn run_gated_shell(build_gate: std.sync.Shared<std.sync.Mutex<u64>>, request: aether_exec.shell.ShellRequest, gate: aether_policy.PolicyGate, mut session: aether_exec.shell.ShellSession, heavy: bool) -> Result<aether_exec.shell.ShellOutcome, aether_exec.shell.ShellError> needs { Services, aether_exec.win32.Kernel32 } {
+    if !heavy {
+        return try aether_exec.shell.run_shell_request(request, gate, mut session)
+    }
+    std.sync.Shared.with_mutex(build_gate, { mut _guard =>
+        try aether_exec.shell.run_shell_request(request, gate, mut session)
+    })
+}
+
+priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, build_gate: std.sync.Shared<std.sync.Mutex<u64>>, call: aether_core.ToolCall, parallel_gen: Option<u64>) -> OneOutcome needs { Services, aether_exec.win32.Kernel32 } {
     let args = try {
         shell_args(settings, state, call)?
     } catch {
@@ -802,8 +888,9 @@ priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mu
     lens.export_to(mut request)
     let session = std.sync.Shared.with_mutex(state, { mut s => borrow_session(mut s) })
 
+    let heavy_build = is_heavy_build_cmd(args.cmd)
     let result: OneOutcome = try {
-        let outcome = aether_exec.shell.run_shell_request(request, settings.gate, mut session)?
+        let outcome = run_gated_shell(build_gate, request, settings.gate, mut session, heavy_build)?
         if mutating {
             std.sync.Shared.with_mutex(state, { mut s => absorb_mutation(mut s, workspace, cmd_cwd, args.cmd) })
         }

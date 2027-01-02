@@ -362,6 +362,7 @@ priv fn run_one_delegate(
     client: aether_wire.WireClient,
     cfg: aether_agent.AgentConfig,
     effort_mode: aether_agent.EffortMode,
+    move build_gate: std.sync.Shared<std.sync.Mutex<u64>>,
 ) -> aether_agent.DelegateOutcome needs { DelegateEffects } {
     let started = std.sys.Clock.now()
     let sub_settings = base_settings.clone()
@@ -372,7 +373,7 @@ priv fn run_one_delegate(
         sub_settings.gate = aether_policy.PolicyGate.as_read_only(sub_settings.gate)
     }
     let sub_sid = "sub-${req.call_id}"
-    let sub_tools = aether_exec.executor.ToolExecutor.new(move sub_settings, sub_sid)
+    let sub_tools = aether_exec.executor.ToolExecutor.new_with_build_gate(move sub_settings, sub_sid, move build_gate)
     sub_tools.set_default_shell_timeout(default_timeout)
     let sub_executor = share_executor(move sub_tools)
     defer release_executor(move sub_executor)
@@ -414,6 +415,7 @@ priv fn run_one_delegate(
         compaction: cfg.compaction,
         cache_ttl: cfg.cache_ttl.clone(),
         cache_key_task_id: cfg.cache_key_task_id.clone(),
+        delegate_mode: .Force,
     }
     let sub_prompt = aether_agent.build_subagent_prompt(req)
     let outcome: Result<str, aether_agent.TurnError> = provide {
@@ -469,16 +471,24 @@ priv fn run_delegate_wave(
     mut outcomes: Vec<aether_agent.DelegateOutcome>,
 ) needs { DelegateEffects } {
     if wave.len() == 1 {
-        outcomes.push(run_one_delegate(wave[0], forked_base, base_settings, default_timeout, hub, client, cfg, effort_mode))
+        let gate = std.sync.Shared.new_mutex<u64>(0)
+        outcomes.push(run_one_delegate(wave[0], forked_base, base_settings, default_timeout, hub, client, cfg, effort_mode, move gate))
         return
     }
+    let single_cpu = aether_exec.shell.detect_linux_cgroup_cpus() == .Some(1)
+    let shared_gate = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move shared_gate)
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<aether_agent.DelegateOutcome, std.tasks.NoError>>()
         let last = wave.len() - 1
         for i in 0..last {
-            tasks.push_linear(fork { run_one_delegate(wave[i], forked_base, base_settings, default_timeout, hub, client, cfg, effort_mode) })
+            tasks.push_linear(fork {
+                let g = if single_cpu { std.sync.Shared.share(shared_gate) } else { std.sync.Shared.new_mutex<u64>(0) }
+                run_one_delegate(wave[i], forked_base, base_settings, default_timeout, hub, client, cfg, effort_mode, move g)
+            })
         }
-        let tail = run_one_delegate(wave[last], forked_base, base_settings, default_timeout, hub, client, cfg, effort_mode)
+        let tail_g = if single_cpu { std.sync.Shared.share(shared_gate) } else { std.sync.Shared.new_mutex<u64>(0) }
+        let tail = run_one_delegate(wave[last], forked_base, base_settings, default_timeout, hub, client, cfg, effort_mode, move tail_g)
         for task in move tasks { outcomes.push(std.tasks.Task.join_ok(move task)) }
         outcomes.push(move tail)
     }
@@ -494,37 +504,57 @@ priv fn execute_delegates(
     effort_mode: aether_agent.EffortMode,
 ) -> Vec<aether_agent.DelegateOutcome> needs { DelegateEffects } {
     let (base_settings, default_timeout) = std.sync.Shared.with_mutex(executor, { mut e => (e.settings.clone(), e.default_shell_timeout()) })
+    let workspace = base_settings.gate.workspace().clone()
     let forked_base = std.sync.Shared.with_mutex(parent_tree, { mut t => t.fork_in_memory("fork") })
-    let outcomes: Vec<aether_agent.DelegateOutcome> = []
-    let start: u64 = 0
-    while start < requests.len() {
+    let waves = aether_agent.partition_delegate_waves(workspace, requests)
+    let by_index: Map<u64, aether_agent.DelegateOutcome> = Map.new()
+    for wave_indices in waves {
         if aether_exec.shell.Cancellation.requested() {
-            outcomes.push(aether_agent.DelegateOutcome {
-                call_id: requests[start].call_id.clone(),
-                output: "delegate skipped: turn cancelled",
+            for idx in wave_indices {
+                by_index.insert(idx, aether_agent.DelegateOutcome {
+                    call_id: requests[idx].call_id.clone(),
+                    output: "delegate skipped: turn cancelled",
+                    is_error: true,
+                    usage: aether_core.Usage {},
+                    turns: 0,
+                    wall_s: 0.0,
+                    mutated: false,
+                })
+            }
+            continue
+        }
+        let wave_reqs: Vec<aether_agent.DelegateRequest> = []
+        for idx in wave_indices { wave_reqs.push(requests[idx].clone()) }
+        let wave_outcomes: Vec<aether_agent.DelegateOutcome> = []
+        run_delegate_wave(forked_base, base_settings, default_timeout, hub, client, wave_reqs, cfg, effort_mode, mut wave_outcomes)
+        let wave_mutated = false
+        for k in 0..wave_indices.len() {
+            if k < wave_outcomes.len() {
+                if wave_outcomes[k].mutated { wave_mutated = true }
+                by_index.insert(wave_indices[k], wave_outcomes[k].clone())
+            }
+        }
+        if wave_mutated {
+            std.sync.Shared.with_mutex(executor, { mut e => e.absorb_external_self_mutation() })
+        }
+    }
+    let ordered: Vec<aether_agent.DelegateOutcome> = []
+    for i in 0..requests.len() {
+        if by_index.lookup(i) is .Some(o) {
+            ordered.push(o.clone())
+        } else {
+            ordered.push(aether_agent.DelegateOutcome {
+                call_id: requests[i].call_id.clone(),
+                output: "delegate skipped: missing outcome",
                 is_error: true,
                 usage: aether_core.Usage {},
                 turns: 0,
                 wall_s: 0.0,
                 mutated: false,
             })
-            start += 1
-            continue
         }
-        let end = start + 1
-        while end < requests.len() && aether_agent.can_parallelize_delegates(requests[start..end + 1]) { end += 1 }
-        let before_len = outcomes.len()
-        run_delegate_wave(forked_base, base_settings, default_timeout, hub, client, requests[start..end], cfg, effort_mode, mut outcomes)
-        let wave_mutated = false
-        for i in before_len..outcomes.len() {
-            if outcomes[i].mutated { wave_mutated = true }
-        }
-        if wave_mutated {
-            std.sync.Shared.with_mutex(executor, { mut e => e.absorb_external_self_mutation() })
-        }
-        start = end
     }
-    outcomes
+    ordered
 }
 
 priv fn release_tree(move tree: std.sync.Shared<std.sync.Mutex<aether_core.SessionTree>>) {
@@ -656,6 +686,7 @@ pub struct HostedTurn {
     pub media: Vec<aether_agent.MediaBlock>
     pub receipt_cache: Option<aether_supervisor.ReceiptCacheClient> = .None
     pub enable_delegate: bool = false
+    pub delegate_mode: aether_agent.DelegateMode = .Off
 }
 
 pub bundle HostedEffects = {
@@ -688,31 +719,34 @@ pub fn run_hosted_turn(
 ) -> str needs { HostedEffects } fails { aether_agent.TurnError } {
     let hub = WireHub.new()
     defer release_wire_hub(move hub)
-    let outcome = if turn.enable_delegate {
+    let effective_mode = if turn.enable_delegate { aether_agent.DelegateMode.Force } else { turn.delegate_mode }
+    let hosted_turn = turn.clone()
+    hosted_turn.config.delegate_mode = effective_mode
+    let outcome = if effective_mode != .Off {
         provide {
-            Wire.Live(std.sync.Shared.share(hub), turn.client),
+            Wire.Live(std.sync.Shared.share(hub), hosted_turn.client),
             Session.Tree(std.sync.Shared.share(tree), std.sync.Shared.share(task_state)),
-            Tools.Hosted(std.sync.Shared.share(executor), std.sync.Shared.share(hub), std.sync.Shared.share(tree), turn.client),
-            Runner.Live(std.sync.Shared.share(executor), std.sync.Shared.share(task_state), turn.receipt_cache),
+            Tools.Hosted(std.sync.Shared.share(executor), std.sync.Shared.share(hub), std.sync.Shared.share(tree), hosted_turn.client),
+            Runner.Live(std.sync.Shared.share(executor), std.sync.Shared.share(task_state), hosted_turn.receipt_cache),
             aether_exec.services.SessionOps.Tree(std.sync.Shared.share(tree)),
             aether_exec.services.TaskJournal.Ledger(std.sync.Shared.share(task_state)),
             aether_exec.services.ReceiptLedger.Durable(std.sync.Shared.share(receipts)),
             aether_exec.services.Seatbelt.Live,
         } {
-            drive_wired(mut agent, turn, hub)
+            drive_wired(mut agent, hosted_turn, hub)
         }
     } else {
         provide {
-            Wire.Live(std.sync.Shared.share(hub), turn.client),
+            Wire.Live(std.sync.Shared.share(hub), hosted_turn.client),
             Session.Tree(std.sync.Shared.share(tree), std.sync.Shared.share(task_state)),
             Tools.Exec(std.sync.Shared.share(executor)),
-            Runner.Live(std.sync.Shared.share(executor), std.sync.Shared.share(task_state), turn.receipt_cache),
+            Runner.Live(std.sync.Shared.share(executor), std.sync.Shared.share(task_state), hosted_turn.receipt_cache),
             aether_exec.services.SessionOps.Tree(std.sync.Shared.share(tree)),
             aether_exec.services.TaskJournal.Ledger(std.sync.Shared.share(task_state)),
             aether_exec.services.ReceiptLedger.Durable(std.sync.Shared.share(receipts)),
             aether_exec.services.Seatbelt.Live,
         } {
-            drive_wired(mut agent, turn, hub)
+            drive_wired(mut agent, hosted_turn, hub)
         }
     }
     match outcome {
