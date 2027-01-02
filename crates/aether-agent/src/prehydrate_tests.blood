@@ -275,11 +275,19 @@ test "turn0 prehydrate orders index and symbol hits before excerpts and extracts
         assert aether_core.estimate_tokens(tight.context) <= 140
 
         std.sys.Fs.make_dir_all(std.path.join(root, ".github"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "test/__snapshots__"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "src/i18n/strings"))?
         std.sys.Fs.write(std.path.join(root, "CHANGELOG.md"), std.bytes.of_str("- Mention NewProvider in release notes\n"))?
         std.sys.Fs.write(std.path.join(root, ".github/FUNDING.yml"), std.bytes.of_str("custom: NewProvider\n"))?
+        std.sys.Fs.write(std.path.join(root, "test/__snapshots__/App.test.tsx.snap"), std.bytes.of_str("exports[`NewProvider`] = `ok`;\n"))?
+        std.sys.Fs.write(std.path.join(root, "src/i18n/strings/eo.json"), std.bytes.of_str("{\"msg\": \"NewProvider label\"}\n"))?
+        std.sys.Fs.write(std.path.join(root, "src/i18n/handler.ts"), std.bytes.of_str("export function useNewProvider() { return NewProvider; }\n"))?
         let filtered = analyze_turn0_context_with_budget(root, "Update `NewProvider` behavior.", 800)
         assert filtered.context.contains("pkg/tracing/provider.go")
+        assert filtered.context.contains("src/i18n/handler.ts")
         assert !filtered.context.contains("CHANGELOG.md:")
         assert !filtered.context.contains(".github/FUNDING.yml")
+        assert !filtered.context.contains("App.test.tsx.snap")
+        assert !filtered.context.contains("src/i18n/strings/eo.json")
     }
 }

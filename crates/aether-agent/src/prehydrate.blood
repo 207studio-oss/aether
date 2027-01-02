@@ -748,7 +748,7 @@ priv fn run_multi_symbol_grep(workspace: str, symbols: Vec<str>, has_git: bool) 
     let max_per_file = "${symbols.len() * 3}"
     let rg = std.sys.command("rg")
     rg.cwd = workspace.clone()
-    for arg in ["-n", "-H", "--no-heading", "--color", "never", "--fixed-strings", "--max-count", max_per_file.clone(), "--max-filesize", "256K", "--glob", "!.git", "--glob", "!.github", "--glob", "!*.md", "--glob", "!*.txt", "--glob", "!*.rst", "--glob", "!target", "--glob", "!node_modules", "--glob", "!vendor", "--glob", "!dist", "--glob", "!build"] {
+    for arg in ["-n", "-H", "--no-heading", "--color", "never", "--fixed-strings", "--max-count", max_per_file.clone(), "--max-filesize", "256K", "--glob", "!.git", "--glob", "!.github", "--glob", "!**/__snapshots__/**", "--glob", "!*.md", "--glob", "!*.txt", "--glob", "!*.rst", "--glob", "!*.snap", "--glob", "!*.po", "--glob", "!*.pot", "--glob", "!target", "--glob", "!node_modules", "--glob", "!vendor", "--glob", "!dist", "--glob", "!build"] {
         rg.args.push(arg.clone())
     }
     for sym in symbols {
@@ -776,7 +776,7 @@ priv fn run_multi_symbol_grep(workspace: str, symbols: Vec<str>, has_git: bool) 
             gg.args.push("-e")
             gg.args.push(sym.clone())
         }
-        for spec in ["--", ".", ":!*.md", ":!*.txt", ":!*.rst", ":!.github/**"] {
+        for spec in ["--", ".", ":!*.md", ":!*.txt", ":!*.rst", ":!*.snap", ":!*.po", ":!*.pot", ":!.github/**", ":!**/__snapshots__/**"] {
             gg.args.push(spec.clone())
         }
         let gg_out: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(gg)?) } catch { std.sys.IoError { .. } => .None }
@@ -788,7 +788,7 @@ priv fn run_multi_symbol_grep(workspace: str, symbols: Vec<str>, has_git: bool) 
     }
     let gr = std.sys.command("grep")
     gr.cwd = workspace.clone()
-    for arg in ["-rn", "-H", "-F", "-I", "-m", max_per_file, "--exclude-dir=.git", "--exclude-dir=.github", "--exclude-dir=target", "--exclude-dir=node_modules", "--exclude-dir=vendor", "--exclude-dir=dist", "--exclude-dir=build", "--exclude=*.md", "--exclude=*.txt", "--exclude=*.rst"] {
+    for arg in ["-rn", "-H", "-F", "-I", "-m", max_per_file, "--exclude-dir=.git", "--exclude-dir=.github", "--exclude-dir=__snapshots__", "--exclude-dir=target", "--exclude-dir=node_modules", "--exclude-dir=vendor", "--exclude-dir=dist", "--exclude-dir=build", "--exclude=*.md", "--exclude=*.txt", "--exclude=*.rst", "--exclude=*.snap", "--exclude=*.po", "--exclude=*.pot"] {
         gr.args.push(arg.clone())
     }
     for sym in symbols {
@@ -834,10 +834,20 @@ priv fn path_in_modules(rel_path: str, modules: [str]) -> bool {
     false
 }
 
+priv fn is_locale_asset_path(lower: str) -> bool {
+    if is_source_code_extension(lower) { return false }
+    for seg in ["i18n/", "locales/", "locale/", "translations/"] {
+        if lower.starts_with(seg) || lower.contains("/$seg") { return true }
+    }
+    false
+}
+
 priv fn is_non_code_doc_path(path: str) -> bool {
     let lower = std.text.ascii_lower_str(normalize_slashes(path))
     if lower.starts_with(".github/") || lower.contains("/.github/") { return true }
-    for ext in [".md", ".txt", ".rst", ".lock"] {
+    if lower.starts_with("__snapshots__/") || lower.contains("/__snapshots__/") { return true }
+    if is_locale_asset_path(lower) { return true }
+    for ext in [".md", ".txt", ".rst", ".lock", ".snap", ".po", ".pot"] {
         if lower.ends_with(ext) { return true }
     }
     lower.ends_with("changelog") || lower.ends_with("license")
