@@ -924,7 +924,7 @@ priv fn has_shell_operator_or_redirect(cmd: str) -> bool {
 
 priv fn split_shell_tokens(cmd: str) -> Option<Vec<str>> {
     let tokens: Vec<str> = []
-    let cur = ""
+    let cur = std.bytes.Bytes.new()
     let has_tok = false
     let in_single = false
     let in_double = false
@@ -954,8 +954,8 @@ priv fn split_shell_tokens(cmd: str) -> Option<Vec<str>> {
         }
         if !in_single && !in_double && (b == ' ' || b == '\t' || b == '\n' || b == '\r') {
             if has_tok {
-                tokens.push(cur.clone())
-                cur = ""
+                tokens.push(std.text.from_utf8_lossy(cur.view_of()))
+                cur.clear()
                 has_tok = false
             }
             continue
@@ -964,7 +964,7 @@ priv fn split_shell_tokens(cmd: str) -> Option<Vec<str>> {
         has_tok = true
     }
     if in_single || in_double || escaped { return .None }
-    if has_tok { tokens.push(cur.clone()) }
+    if has_tok { tokens.push(std.text.from_utf8_lossy(cur.view_of())) }
     .Some(tokens)
 }
 

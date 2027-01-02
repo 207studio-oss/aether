@@ -168,6 +168,8 @@ test "speculative verification classifier and bg start unwrap handle quotes and 
     assert unwrap_bg_start_cmd("bg start --timeout 30 --cwd sub -- 'go test ./pkg'") == .Some(("go test ./pkg", .Some("sub")))
     assert unwrap_bg_start_cmd("gofmt -w a.go; env bg start 'go test ./pkg'") == .None
     assert unwrap_bg_start_cmd("pytest -q tests/a.py") == .None
+    assert unwrap_bg_start_cmd("rg '^(  ✓|FAIL |PASS )' /tmp/out.log") == .None
+    assert unwrap_bg_start_cmd("env bg start 'pytest -k ✓'") == .Some(("pytest -k ✓", .None))
 }
 
 test "apply_patch kills stale bg verifications and speculatively re-runs failed verification for zero-wait dedup" {
