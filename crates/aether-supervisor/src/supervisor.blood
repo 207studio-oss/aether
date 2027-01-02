@@ -109,7 +109,7 @@ priv fn open_ctrl(fd: i32) -> Ctrl needs { std.sys.Poll } fails { aether_exec.su
             poller,
             events: Vec.new(),
             chunk: std.bytes.Bytes.with_capacity(4096),
-            framer: aether_exec.supervisor.LineFramer.new(aether_exec.supervisor.MAX_SUPERVISOR_IPC_LINE),
+            framer: aether_exec.supervisor.LineFramer.unbounded(),
             fd,
         }
     } catch {

@@ -1,9 +1,5 @@
 namespace aether_exec.compact
 
-const DEFAULT_FOLD_CHAR_LIMIT: u64 = 12000
-const DEFAULT_FOLD_LINE_LIMIT: u64 = 240
-const DEFAULT_FILE_READ_CHAR_LIMIT: u64 = 24000
-const DEFAULT_FILE_READ_LINE_LIMIT: u64 = 600
 const FOLD_RUN_MIN: u64 = 4
 const FOLD_CHAR_LIMIT_ENV: str = "AETHER_FOLD_MAX_CHARS"
 const FOLD_LINE_LIMIT_ENV: str = "AETHER_FOLD_MAX_LINES"
@@ -12,6 +8,10 @@ const TAIL_KEEP_DIVISOR: u64 = 4
 const LINE_CAP_DIVISOR: u64 = 4
 const CARGO_BLOCK_MAX: u64 = 40
 const DIET_RUN_MIN: u64 = 3
+
+priv fn default_fold_budget() -> FoldBudget {
+    FoldBudget { headroom_tokens: aether_core.model_context_window(""), batch_calls: 1 }
+}
 
 priv fn parse_positive_limit(raw: Option<str>, default: u64) -> u64 {
     let .Some(text) = raw else { return default }
@@ -29,22 +29,21 @@ pub fn dynamic_fold_limits(cmd: str, budget: FoldBudget) -> (u64, u64) {
     let divisor = std.num.max(budget.batch_calls, 1)
     let per_call_tokens = budget.headroom_tokens / divisor
     if is_file_read_command(cmd) {
-        let chars = std.num.min(std.num.max(per_call_tokens, 8000), 64000)
-        let lines = std.num.max(chars / 35, 220)
+        let chars = std.num.max(per_call_tokens / 2, 1)
+        let lines = std.num.max(chars / 4, 1)
         return (chars, lines)
     }
-    let target_chars = per_call_tokens / 4
-    let chars = std.num.min(std.num.max(target_chars, 6000), 15000)
-    let lines = std.num.max(chars / 50, 140)
+    let chars = std.num.max(per_call_tokens / 16, 1)
+    let lines = std.num.max(chars / 4, 1)
     (chars, lines)
 }
 
 pub fn fold_char_limit() -> u64 needs { std.sys.Env } {
-    parse_positive_limit(std.sys.Env.var(FOLD_CHAR_LIMIT_ENV), DEFAULT_FOLD_CHAR_LIMIT)
+    parse_positive_limit(std.sys.Env.var(FOLD_CHAR_LIMIT_ENV), dynamic_fold_limits("", default_fold_budget()).0)
 }
 
 pub fn fold_line_limit() -> u64 needs { std.sys.Env } {
-    parse_positive_limit(std.sys.Env.var(FOLD_LINE_LIMIT_ENV), DEFAULT_FOLD_LINE_LIMIT)
+    parse_positive_limit(std.sys.Env.var(FOLD_LINE_LIMIT_ENV), dynamic_fold_limits("", default_fold_budget()).1)
 }
 
 priv fn shell_safe_path_text(path: str, windows: bool) -> str {
@@ -364,10 +363,7 @@ pub fn compact_shell_output_with_budget(cmd: str, raw: [u8], exit_code: i32, cap
     }
     let has_char_env = std.sys.Env.var(FOLD_CHAR_LIMIT_ENV).is_some()
     let has_line_env = std.sys.Env.var(FOLD_LINE_LIMIT_ENV).is_some()
-    let (dyn_chars, dyn_lines) = match budget {
-        .Some(b) => dynamic_fold_limits(trimmed, b),
-        .None => if is_file_read_command(trimmed) { (DEFAULT_FILE_READ_CHAR_LIMIT, DEFAULT_FILE_READ_LINE_LIMIT) } else { (DEFAULT_FOLD_CHAR_LIMIT, DEFAULT_FOLD_LINE_LIMIT) },
-    }
+    let (dyn_chars, dyn_lines) = dynamic_fold_limits(trimmed, budget ?? default_fold_budget())
     let char_limit = if has_char_env { fold_char_limit() } else { dyn_chars }
     let line_limit = if has_line_env { fold_line_limit() } else { dyn_lines }
     let formatted = fold_output_with_limits(raw, is_exact_audit_command(trimmed), char_limit, line_limit, capped)

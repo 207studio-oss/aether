@@ -1,8 +1,5 @@
 namespace aether_exec.hook_runner
 
-const HOOK_TIMEOUT_SECS: u64 = 10
-const HOOK_MAX_STDERR_BYTES: u64 = 262144
-
 pub struct HookRunner {
     pub config: aether_policy.HooksConfig
     pub workspace: Option<str>
@@ -81,7 +78,7 @@ priv fn hook_spec(cmd: str, cwd: str) -> aether_exec.supervisor.SpawnSpec needs 
         if !replaced { env.push([entry.0.clone(), entry.1.clone()]) }
     }
     for extra in invocation.env { env.push(extra.clone()) }
-    aether_exec.supervisor.SpawnSpec { program: invocation.program.clone(), args: invocation.args.clone(), cwd: cwd.clone(), env, timeout_ms: HOOK_TIMEOUT_SECS * 1000, cancel_grace_ms: 1500, drain_grace_ms: 500 }
+    aether_exec.supervisor.SpawnSpec { program: invocation.program.clone(), args: invocation.args.clone(), cwd: cwd.clone(), env, timeout_ms: 0, cancel_grace_ms: 1500, drain_grace_ms: 500 }
 }
 
 priv fn run_one(launcher: aether_exec.supervisor.SupervisorLauncher, cmd: str, cwd: str, body: std.bytes.Bytes) -> HookExit needs { aether_exec.shell.Effects } fails { aether_policy.HookError } {
@@ -95,13 +92,12 @@ priv fn run_one(launcher: aether_exec.supervisor.SupervisorLauncher, cmd: str, c
     if sup.stdin_fd >= 0 { aether_exec.supervisor.set_fd_nonblocking(sup.stdin_fd) }
 
     let out = aether_exec.shell.ShellCapture.new()
-    out.limit = 0
+    out.limit = .Some(0)
     let err = aether_exec.shell.ShellCapture.new()
-    err.limit = HOOK_MAX_STDERR_BYTES
     let status: Option<aether_exec.status.ExecStatusFile> = .None
     match sup.run_to_terminal(body.view_of(), mut out, mut err, mut status) {
         .Exited { code, .. } => HookExit { code, stderr: std.text.from_utf8_lossy(err.data.view_of()) },
-        .TimedOut => fail aether_policy.HookError.Blocked("hook timed out after ${HOOK_TIMEOUT_SECS}s: $cmd"),
+        .TimedOut => fail aether_policy.HookError.Blocked("hook timed out: $cmd"),
         .Cancelled(scope) => fail aether_policy.HookError.Cancelled(scope),
         .Unconfirmed(reason) => fail aether_policy.HookError.CancelUnconfirmed("hook: $reason"),
     }

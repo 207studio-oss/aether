@@ -1,7 +1,5 @@
 namespace aether_exec.snapshot
 
-const SNAPSHOT_MAX_BYTES: u64 = 536870912
-
 pub enum SnapshotError {
     Missing(str)
     Untrusted(str)
@@ -41,8 +39,6 @@ pub fn WorkspaceSnapshotter.new(session_id: str) -> WorkspaceSnapshotter needs {
 pub fn WorkspaceSnapshotter.capture(mut s: WorkspaceSnapshotter, workspace: str, label: str) -> bool needs { std.sys.Fs, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } fails { SnapshotError } {
     if !aether_exec.private_dir(s.root) { fail SnapshotError.Untrusted(s.root.clone()) }
     try {
-        let total: u64 = 0
-        if !measure_tree(workspace, mut total, SNAPSHOT_MAX_BYTES)? { return false }
         let dest = std.path.join_in(std.path.host_flavor(), s.root, label)
         if lstat_kind(dest).is_some() { remove_any(dest) }
         copy_tree(workspace, dest, std.os.windows())?

@@ -219,6 +219,7 @@ test "apply_patch kills stale bg verifications and speculatively re-runs failed 
             let c1 = aether_core.ToolCall { id: "1", name: "apply_patch", arguments: std.json.Value.parse("{\"patch\":${std.json.encode(p1)}}")? }
             let r1 = exec.execute_one(c1)
             assert !r1.result.is_error
+            assert r1.result.output.contains("[cancelled superseded bg jobs: j-stale-run]")
 
             let stale_after = aether_exec.job_client.load_job(jobs, "j-stale-run")?
             assert stale_after.state == .Killed

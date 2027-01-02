@@ -173,16 +173,17 @@ test "patch hashlines read spill and hash replace work atomically" {
         let _ = aether_exec.patch.apply_patch(gate, .HashReplace { path: "src.rs", start_line: 2, start_hash: h2.clone(), end_line: 2, end_hash: h2.clone(), content: "    let x = 42;" }, blobs)?
         assert slurp(std.path.join(t.path(), "src.rs"))?.contains("let x = 42;")
 
+        let tight = aether_exec.compact.FoldBudget { headroom_tokens: 8000, batch_calls: 1 }
         let large = ""
         for i in 1..351 { large.push("pub fn generated_$i() -> usize { $i }\n") }
         let _ = aether_exec.patch.apply_patch(gate, .Write { path: "big.rs", content: large }, blobs)?
-        let spilled = patch_output(gate, .Read { path: "big.rs", start_line: .None, end_line: .None }, blobs)
+        let spilled = aether_exec.patch.apply_patch_with_budget(gate, .Read { path: "big.rs", start_line: .None, end_line: .None }, blobs, .Some(tight))?.output
         assert spilled.contains("compacted:")
         assert spilled.contains("blob://")
         assert spilled.contains("pub fn generated_1()")
 
         let _ = aether_exec.patch.apply_patch(gate, .Write { path: "min.json", content: "x".repeat(5000) }, blobs)?
-        let min_read = patch_output(gate, .Read { path: "min.json", start_line: .None, end_line: .None }, blobs)
+        let min_read = aether_exec.patch.apply_patch_with_budget(gate, .Read { path: "min.json", start_line: .None, end_line: .None }, blobs, .Some(tight))?.output
         assert min_read.contains("compacted:")
         assert min_read.len() < 1024
     }
@@ -977,8 +978,11 @@ test "a capped capture never claims to hold the full output" {
         defer exec.close()
         let res = exec.execute_one(sh("big", "head -c 5000000 /dev/zero | tr '\\0' x")?).result
         assert !res.is_error
-        assert res.output.contains("partial output at ")
-        assert !res.output.contains("full output")
+        assert res.output.contains("full output at ")
+        assert res.output.contains("raw 5000000B/")
+        let partial = aether_exec.compact.compact_shell_output("echo big", std.bytes.of_str("x".repeat(500)), 0, true)
+        assert partial.contains("partial output at ")
+        assert !partial.contains("full output")
     }
 }
 

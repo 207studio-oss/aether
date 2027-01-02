@@ -1,9 +1,6 @@
 namespace aether_exec.workspace_watch
 
-const MAX_TRACKED_FILES: u64 = 256
-const MAX_HASHED_FILE_BYTES: u64 = 4194304
 const RACY_MTIME_WINDOW_NS: i64 = 2000000000
-const MAX_CMD_PATH_CANDIDATES: u64 = 24
 
 @derive(Copy, Eq)
 pub enum ExternalConflictKind {
@@ -75,11 +72,11 @@ priv fn follow_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
 
 priv fn fingerprint_file(path: str) -> Option<FileFingerprint> needs { std.sys.Fs, std.sys.Clock } {
     let .Some(meta) = follow_stat(path) else { return .None }
-    if !(meta.kind is .File) || meta.len > MAX_HASHED_FILE_BYTES { return .None }
+    if !(meta.kind is .File) { return .None }
     let recorded_at_ns = std.time.wall_ns()
     try {
-        let bytes = std.sys.Fs.read(path)?
-        .Some(FileFingerprint { len: meta.len, modified_ns: meta.modified.ns, changed_ns: meta.changed.ns, file_id: meta.file_id(), recorded_at_ns, blake3: aether_exec.blake3_hex(bytes) })
+        let blake3 = aether_core.hash_file_hex(path)?
+        .Some(FileFingerprint { len: meta.len, modified_ns: meta.modified.ns, changed_ns: meta.changed.ns, file_id: meta.file_id(), recorded_at_ns, blake3 })
     } catch {
         std.sys.IoError { .. } => .None,
     }
@@ -119,7 +116,6 @@ pub fn WorkspaceFileWatch.record_file(mut w: WorkspaceFileWatch, workspace: str,
 pub fn WorkspaceFileWatch.record_files_from_cmd(mut w: WorkspaceFileWatch, workspace: str, cwd: str, cmd: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
     let recorded: Vec<str> = []
     for raw_tok in std.text.split_whitespace(cmd) {
-        if recorded.len() >= MAX_CMD_PATH_CANDIDATES { break }
         let tok = clean_shell_token(raw_tok)
         if tok.is_empty() || tok.starts_with("-") || tok.contains("://") || tok.contains("*") || tok.contains("?") || tok.contains("$") { continue }
         let abs = if std.path.is_abs_in(std.path.host_flavor(), tok) { tok } else { std.path.join_in(std.path.host_flavor(), cwd, tok) }
@@ -206,10 +202,6 @@ priv fn WorkspaceFileWatch.forget(mut w: WorkspaceFileWatch, key: str) {
 
 priv fn WorkspaceFileWatch.insert_fingerprint(mut w: WorkspaceFileWatch, key: str, move fp: FileFingerprint) {
     if !w.tracked.contains(key) {
-        while w.tracked.len() >= MAX_TRACKED_FILES && w.order.len() > 0 {
-            let oldest = w.order[0].clone()
-            w.forget(oldest)
-        }
         w.order.push(key.clone())
     }
     w.tracked.insert(key.clone(), move fp)
@@ -218,9 +210,8 @@ priv fn WorkspaceFileWatch.insert_fingerprint(mut w: WorkspaceFileWatch, key: st
 pub fn format_conflict_advisory(conflicts: [ExternalFileConflict]) -> Option<str> {
     if conflicts.len() == 0 { return .None }
     let summary: Vec<str> = []
-    for i in 0..std.num.min(conflicts.len(), 8) {
+    for i in 0..conflicts.len() {
         summary.push("${conflicts[i].rel_path} (${conflicts[i].kind.as_str()})")
     }
-    let suffix = if conflicts.len() > 8 { " +${conflicts.len() - 8} more" } else { "" }
-    .Some("[workspace-conflict] external change detected since last read: ${std.text.join(summary, ", ")}$suffix; re-read before editing")
+    .Some("[workspace-conflict] external change detected since last read: ${std.text.join(summary, ", ")}; re-read before editing")
 }

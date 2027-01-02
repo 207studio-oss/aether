@@ -1,6 +1,5 @@
 namespace aether_exec.shell
 
-const MAX_RAM_CAPTURE_BYTES: u64 = 4194304
 const TIMEOUT_EXIT_CODE: i32 = 124
 const ENV_PASSTHROUGH_VAR: str = "AETHER_ENV_PASSTHROUGH"
 const SHIM_DIR_PREFIX: str = "aether-red-bin-"
@@ -968,7 +967,7 @@ pub fn shell_invocation(cmd: str, policy: Option<aether_policy.SandboxPolicy>) -
 
 pub struct ShellCapture {
     pub data: std.bytes.Bytes
-    pub limit: u64 = MAX_RAM_CAPTURE_BYTES
+    pub limit: Option<u64> = .None
     pub capped: bool = false
     pub eof: bool = false
     pub failed: bool = false
@@ -998,10 +997,17 @@ pub fn pump_pipe(fd: i32, mut sink: ShellCapture) -> bool needs { std.os.Libc, a
             } else {
                 got = true
                 let count = n.to_u64()
-                let room = if sink.data.len() < sink.limit { sink.limit - sink.data.len() } else { 0 }
-                let take = std.num.min(room, count)
-                if take > 0 { sink.data.push_bytes(chunk[0..take]) }
-                if take < count { sink.capped = true }
+                match sink.limit {
+                    .Some(lim) => {
+                        let room = if sink.data.len() < lim { lim - sink.data.len() } else { 0 }
+                        let take = std.num.min(room, count)
+                        if take > 0 { sink.data.push_bytes(chunk[0..take]) }
+                        if take < count { sink.capped = true }
+                    },
+                    .None => {
+                        sink.data.push_bytes(chunk[0..count])
+                    },
+                }
             }
         } catch {
             std.os.Errno { code } => {

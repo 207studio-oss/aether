@@ -500,17 +500,20 @@ priv fn sample_job_activity(job_dir: str, job_id: str, root_pid: i32) -> Activit
 }
 
 pub fn wait_started_job(job_dir: str, move initial: AsyncJobRecord, timeout_ms: u64, mut pending: Option<i32>) -> AsyncJobRecord needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
-    wait_started_job_idle(job_dir, move initial, timeout_ms, timeout_ms, mut pending)
+    wait_started_job_idle(job_dir, move initial, timeout_ms, .Some(timeout_ms), mut pending)
 }
 
-pub fn wait_started_job_idle(job_dir: str, move initial: AsyncJobRecord, idle_timeout_ms: u64, hard_limit_ms: u64, mut pending: Option<i32>) -> AsyncJobRecord needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
-    wait_started_job_with_sibling(job_dir, move initial, idle_timeout_ms, hard_limit_ms, 0, { => false }, mut pending)
+pub fn wait_started_job_idle(job_dir: str, move initial: AsyncJobRecord, idle_timeout_ms: u64, hard_limit_ms: Option<u64>, mut pending: Option<i32>) -> AsyncJobRecord needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+    wait_started_job_with_sibling(job_dir, move initial, idle_timeout_ms, hard_limit_ms, .None, { => false }, mut pending)
 }
 
-pub fn wait_started_job_with_sibling(job_dir: str, move initial: AsyncJobRecord, idle_timeout_ms: u64, hard_limit_ms: u64, sibling_grace_ms: u64, sibling_ready: () -> bool, mut pending: Option<i32>) -> AsyncJobRecord needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+pub fn wait_started_job_with_sibling(job_dir: str, move initial: AsyncJobRecord, idle_timeout_ms: u64, hard_limit_ms: Option<u64>, sibling_grace_ms: Option<u64>, sibling_ready: () -> bool, mut pending: Option<i32>) -> AsyncJobRecord needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
     let job_id = initial.id.clone()
     let pid = (initial.pid ?? 0u32).to_i32()
-    let hard_ms = std.num.max(idle_timeout_ms, hard_limit_ms)
+    let hard_ms: Option<u64> = match hard_limit_ms {
+        .Some(limit) => .Some(std.num.max(idle_timeout_ms, limit)),
+        .None => .None,
+    }
     if std.os.windows() || pid <= 1 { return wait_job(job_dir, job_id, .Some(idle_timeout_ms)) ?? initial }
     let timer = std.time.Timer.start()
     let backoff: u64 = 1
@@ -530,17 +533,23 @@ pub fn wait_started_job_with_sibling(job_dir: str, move initial: AsyncJobRecord,
             pending = .Some(pid)
             return initial
         }
-        if sibling_grace_ms > 0 && sibling_seen_at_ms.is_none() && sibling_ready() {
-            sibling_seen_at_ms = .Some(elapsed)
-        }
-        if sibling_seen_at_ms is .Some(seen_at) {
-            let since_sibling = elapsed.saturating_sub(seen_at)
-            if since_sibling >= sibling_grace_ms {
-                pending = .Some(pid)
-                return initial
+        if sibling_grace_ms is .Some(grace) {
+            if sibling_seen_at_ms.is_none() && sibling_ready() {
+                sibling_seen_at_ms = .Some(elapsed)
+            }
+            if sibling_seen_at_ms is .Some(seen_at) {
+                let since_sibling = elapsed.saturating_sub(seen_at)
+                if since_sibling >= grace {
+                    pending = .Some(pid)
+                    return initial
+                }
             }
         }
-        if hard_ms > idle_timeout_ms && elapsed >= last_sample_ms + sample_interval_ms {
+        let track_activity = match hard_ms {
+            .Some(limit) => limit > idle_timeout_ms,
+            .None => true,
+        }
+        if track_activity && elapsed >= last_sample_ms + sample_interval_ms {
             last_sample_ms = elapsed
             let cur = sample_job_activity(job_dir, job_id, pid)
             let log_grew = cur.log_bytes > prev.log_bytes
@@ -554,13 +563,17 @@ pub fn wait_started_job_with_sibling(job_dir: str, move initial: AsyncJobRecord,
             sampled_once = true
         }
         let idle_elapsed = if elapsed > last_active_ms { elapsed - last_active_ms } else { 0 }
-        if elapsed >= hard_ms || idle_elapsed >= idle_timeout_ms {
+        let hard_hit = hard_ms is .Some(limit) && elapsed >= limit
+        if hard_hit || idle_elapsed >= idle_timeout_ms {
             pending = .Some(pid)
             return initial
         }
-        let remaining = std.num.min(hard_ms - elapsed, idle_timeout_ms - idle_elapsed)
-        if sibling_seen_at_ms is .Some(seen_at) {
-            let rem_sibling = sibling_grace_ms.saturating_sub(elapsed.saturating_sub(seen_at))
+        let remaining = idle_timeout_ms - idle_elapsed
+        if hard_ms is .Some(limit) {
+            remaining = std.num.min(remaining, limit - elapsed)
+        }
+        if sibling_grace_ms is .Some(grace) && sibling_seen_at_ms is .Some(seen_at) {
+            let rem_sibling = grace.saturating_sub(elapsed.saturating_sub(seen_at))
             remaining = std.num.min(remaining, rem_sibling)
         }
         if !aether_exec.spawn.wait_exit_event(pid, std.num.min(remaining, 50)) {

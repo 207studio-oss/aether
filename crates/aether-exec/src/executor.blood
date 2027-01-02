@@ -21,7 +21,6 @@ pub struct BatchOutcome {
 }
 
 const MAX_DURATION_S: u64 = 31536000
-const SIBLING_STRAGGLER_GRACE_MS: u64 = 8000
 
 @derive(Copy)
 priv struct Seconds {
@@ -86,7 +85,7 @@ priv struct MutableState {
     turn_id: str
     attempt_id: str
     call_seq: u64 = 0
-    shell_timeout_s: Option<Seconds> = .Some(Seconds { value: 60 })
+    shell_timeout_s: Option<Seconds> = .None
     detach_after_s: Option<Seconds> = .None
     context_headroom_tokens: Option<u64> = .None
     batch_calls: u64 = 1
@@ -651,7 +650,10 @@ priv fn detach(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mut
         std.sys.IoError { .. } => return .None,
     }
     let spec = job_spec(settings, args, current_fold_budget(state))
-    let hard_limit_s = std.num.max(secs.value, spec.timeout_s ?? 180)
+    let hard_limit_ms: Option<u64> = match spec.timeout_s {
+        .Some(limit_s) => .Some(std.num.max(secs.value, limit_s) * 1000),
+        .None => .None,
+    }
     spec.lens = .Some(lens_call(settings))
     try {
         let timer = std.time.Timer.start()
@@ -660,10 +662,9 @@ priv fn detach(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mut
         let waited = if wall_yield {
             aether_exec.job_client.wait_started_job(job_dir, move started, secs.value * 1000, mut pending)
         } else if parallel_gen is .Some(gen) && !is_read_only_inspection_cmd(args.cmd) {
-            let sibling_grace_ms = std.num.min(secs.value * 1000, SIBLING_STRAGGLER_GRACE_MS)
-            aether_exec.job_client.wait_started_job_with_sibling(job_dir, move started, secs.value * 1000, hard_limit_s * 1000, sibling_grace_ms, { => is_sibling_done(state, gen) }, mut pending)
+            aether_exec.job_client.wait_started_job_with_sibling(job_dir, move started, secs.value * 1000, hard_limit_ms, .Some(0), { => is_sibling_done(state, gen) }, mut pending)
         } else {
-            aether_exec.job_client.wait_started_job_idle(job_dir, move started, secs.value * 1000, hard_limit_s * 1000, mut pending)
+            aether_exec.job_client.wait_started_job_idle(job_dir, move started, secs.value * 1000, hard_limit_ms, mut pending)
         }
         if pending is .Some(pid) { std.sync.Shared.with_mutex(state, { mut s => s.pending_runners.push(pid) }) }
         if waited.state.is_terminal() {
@@ -1049,22 +1050,32 @@ priv fn record_verify_outcome(state: std.sync.Shared<std.sync.Mutex<MutableState
     })
 }
 
-priv fn kill_stale_verifications(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+priv fn kill_stale_verifications(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
     let spec_opt = std.sync.Shared.with_mutex(state, { mut s =>
         s.workspace_rev += 1
         let prev = s.speculative.clone()
         s.speculative = .None
         prev
     })
-    let .Some(job_dir) = settings.job_dir else { return }
+    let killed: Vec<str> = []
+    let .Some(job_dir) = settings.job_dir else { return killed }
     if spec_opt is .Some(spec) {
         let _ = try aether_exec.job_client.kill_job_record(job_dir, spec.job_id)
     }
     for rec in aether_exec.job_client.list_running_job_records(job_dir) {
         if !rec.speculative && aether_exec.job_client.is_verification_runner_cmd(rec.cmd) {
-            let _ = try aether_exec.job_client.kill_job_record(job_dir, rec.id)
+            let res = try aether_exec.job_client.kill_job_record(job_dir, rec.id)
+            if res.is_ok() { killed.push(rec.id.clone()) }
         }
     }
+    killed
+}
+
+priv fn append_cancelled_bg_note(text: str, killed: Vec<str>) -> str {
+    if killed.is_empty() { return text.clone() }
+    let note = "[cancelled superseded bg jobs: ${std.text.join(killed, ", ")}]"
+    if text.is_empty() { return note }
+    if text.ends_with("\n") { "$text$note" } else { "$text\n$note" }
 }
 
 priv fn launch_speculative_verify(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>) needs { Services, aether_exec.win32.Kernel32 } {
@@ -1198,12 +1209,13 @@ priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mu
             aether_exec.apply_patch_cli.ApplyPatchError { message } => return failed(call, "patch error: $message"),
         }
         std.sync.Shared.with_mutex(state, { mut s => absorb_mutation(mut s, workspace, cmd_cwd, "apply_patch") })
-        kill_stale_verifications(settings, state)
+        let cancelled = kill_stale_verifications(settings, state)
+        let applied_out = append_cancelled_bg_note(applied, cancelled)
         if args.cmd.trim().is_empty() {
             launch_speculative_verify(settings, state)
-            return finished(call, applied, false)
+            return finished(call, applied_out, false)
         }
-        patch_prefix = "$applied\n"
+        patch_prefix = "$applied_out\n"
     }
     let mutating = aether_policy.is_mutating_shell_cmd(args.cmd) || args.cmd.contains("apply_patch") || args.patch.is_some()
     let advisory = std.sync.Shared.with_mutex(state, { mut s => take_advisory(mut s, workspace, cmd_cwd, args.cmd, mutating, settings.job_dir) })
@@ -1242,15 +1254,16 @@ priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mu
     let heavy_build = is_heavy_build_cmd(args.cmd)
     let result: OneOutcome = try {
         let outcome = run_gated_shell(build_gate, request, settings.gate, mut session, heavy_build)?
+        let cancelled_after: Vec<str> = []
         if mutating {
             std.sync.Shared.with_mutex(state, { mut s => absorb_mutation(mut s, workspace, cmd_cwd, args.cmd) })
             if args.patch.is_none() && !aether_exec.job_client.is_verification_runner_cmd(args.cmd) && unwrap_bg_start_cmd(args.cmd).is_none() {
-                kill_stale_verifications(settings, state)
+                cancelled_after = kill_stale_verifications(settings, state)
             }
         }
         record_verify_outcome(state, args.cmd, cmd_cwd, outcome.exit_code == 0)
         capture_shell_ledger(settings, args, outcome)
-        finished(call, outcome.output, outcome.exit_code != 0)
+        finished(call, append_cancelled_bg_note(outcome.output, cancelled_after), outcome.exit_code != 0)
     } catch {
         aether_exec.shell.ShellError.Cancelled(scope) => cancelled_before(call, "tool execution cancelled ($scope)", scope),
         aether_exec.shell.ShellError.CancelUnconfirmed(reason) => unconfirmed_outcome(call, "tool cancellation unconfirmed: $reason", reason),
@@ -1441,20 +1454,22 @@ priv fn exec_patch(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex
     let is_read = op is .Read { .. }
     let advisory = std.sync.Shared.with_mutex(state, { mut s => patch_advisory(mut s, settings.gate, target, is_read) })
     try {
-        let outcome = aether_exec.patch.apply_patch(settings.gate, op, settings.blobs)?
+        let outcome = aether_exec.patch.apply_patch_with_budget(settings.gate, op, settings.blobs, current_fold_budget(state))?
         if resolve_quiet(settings.gate, target, false) is .Some(resolved) {
             std.sync.Shared.with_mutex(state, { mut s => remember_file(mut s, settings.gate.workspace(), resolved) })
         }
+        let cancelled: Vec<str> = []
         if outcome.changed_file is .Some(changed) {
             let recorded = workspace_relative(settings.gate.workspace(), changed.path)
             aether_exec.services.TaskJournal.changed_file(recorded, changed.hash)
             aether_exec.services.TaskJournal.working_target(recorded, .Some(changed.hash.clone()))
             if settings.ledger_path is .Some(path) { aether_exec.services.TaskJournal.persist(path) }
-            kill_stale_verifications(settings, state)
+            cancelled = kill_stale_verifications(settings, state)
         }
+        let body = append_cancelled_bg_note(outcome.output, cancelled)
         let text: str = match advisory {
-            .Some(note) => "$note\n${outcome.output}",
-            .None => outcome.output.clone(),
+            .Some(note) => "$note\n$body",
+            .None => body,
         }
         finished(call, text, false)
     } catch {

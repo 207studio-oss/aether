@@ -1,11 +1,5 @@
 namespace aether_exec.patch
 
-const READ_SPILL_BYTES: u64 = 12288
-const READ_SPILL_LINES: u64 = 300
-const READ_RANGE_SPILL_BYTES: u64 = 24576
-const READ_RANGE_SPILL_LINES: u64 = 450
-const READ_MAX_LINE_BYTES: u64 = 2048
-
 pub enum PatchError {
     Policy(aether_policy.PolicyError)
     Io(std.sys.IoError)
@@ -71,11 +65,15 @@ pub fn line_hash2(line: str) -> str {
     hex[0..2].clone()
 }
 
-priv fn push_row(mut out: str, idx: u64, line: str, shown: str, width: u64) {
-    out.push("${idx + 1}:${line_hash2(line)}|${aether_exec.truncate_chars(shown, width)}\n")
+priv fn push_row(mut out: str, idx: u64, line: str, shown: str) {
+    out.push("${idx + 1}:${line_hash2(line)}|$shown\n")
 }
 
 pub fn read_hashlines(path: str, display_path: str, start_line: Option<u64>, end_line: Option<u64>, blobs: aether_core.BlobStore) -> str needs { std.sys.Fs } fails { PatchError } {
+    read_hashlines_with_budget(path, display_path, start_line, end_line, blobs, .None)?
+}
+
+pub fn read_hashlines_with_budget(path: str, display_path: str, start_line: Option<u64>, end_line: Option<u64>, blobs: aether_core.BlobStore, budget: Option<aether_exec.compact.FoldBudget>) -> str needs { std.sys.Fs } fails { PatchError } {
     let raw = try {
         std.sys.Fs.read(path)?
     } catch {
@@ -94,29 +92,36 @@ pub fn read_hashlines(path: str, display_path: str, start_line: Option<u64>, end
 
     let slice_bytes: u64 = 0
     for i in s - 1..e { slice_bytes += lines[i].len() + 1 }
-    let max_line: u64 = 0
-    for i in 0..total { max_line = std.num.max(max_line, lines[i].len()) }
+    let eff_budget = budget ?? aether_exec.compact.FoldBudget { headroom_tokens: aether_core.model_context_window(""), batch_calls: 1 }
+    let char_budget = aether_exec.compact.dynamic_fold_limits("cat", eff_budget).0
 
-    if !is_bounded && (raw.len() > READ_SPILL_BYTES || total > READ_SPILL_LINES || max_line > READ_MAX_LINE_BYTES) {
+    if !is_bounded && raw.len() > char_budget {
         let handle = store_handle(blobs, raw)?
-        return format_read_outline(display_path, lines, raw.len(), handle)
+        return format_read_outline(display_path, lines, raw.len(), handle, char_budget)
     }
 
-    if is_bounded && (slice_bytes > READ_RANGE_SPILL_BYTES || e - (s - 1) > READ_RANGE_SPILL_LINES || max_line > READ_MAX_LINE_BYTES) {
+    if is_bounded && slice_bytes > char_budget {
         let handle = store_handle(blobs, raw)?
         let out = "[$display_path range $s..=$e (${slice_bytes}B) spilled -> $handle; showing head/tail]\n"
         let head_end = std.num.min(s - 1 + 20, e)
-        for i in s - 1..head_end { push_row(mut out, i, lines[i], lines[i], 240) }
+        let line_budget = std.num.max(char_budget / 35, 1)
+        for i in s - 1..head_end {
+            if out.len() >= char_budget { break }
+            push_row(mut out, i, lines[i], aether_exec.truncate_chars(lines[i], line_budget))
+        }
         if head_end < e {
             let tail_from = std.num.max(if e > 15 { e - 15 } else { 0 }, head_end)
             if tail_from > head_end { out.push("...\n") }
-            for i in tail_from..e { push_row(mut out, i, lines[i], lines[i], 240) }
+            for i in tail_from..e {
+                if out.len() >= char_budget { break }
+                push_row(mut out, i, lines[i], aether_exec.truncate_chars(lines[i], line_budget))
+            }
         }
         return out
     }
 
     let out = "[$display_path lines $s..=$e of $total]\n"
-    for i in s - 1..e { push_row(mut out, i, lines[i], lines[i], 512) }
+    for i in s - 1..e { push_row(mut out, i, lines[i], lines[i]) }
     out
 }
 
@@ -136,7 +141,7 @@ priv fn is_symbol_line(t: str) -> bool {
     false
 }
 
-priv fn format_read_outline(display_path: str, lines: Vec<str>, total_bytes: u64, handle: str) -> str {
+priv fn format_read_outline(display_path: str, lines: Vec<str>, total_bytes: u64, handle: str, char_budget: u64) -> str {
     let count = lines.len()
     let out = "[$display_path compacted: ${total_bytes}B / $count lines -> $handle]\n"
     out.push("Outline (use patch(op='read', start_line, end_line) or ctx(op='inspect_blob')):\n")
@@ -144,19 +149,26 @@ priv fn format_read_outline(display_path: str, lines: Vec<str>, total_bytes: u64
     for i in 0..count {
         let t = std.text.trim_start(lines[i])
         if is_symbol_line(t) {
+            if out.len() + t.len() + 16 > char_budget && symbols > 0 { break }
             out.push("  ")
-            push_row(mut out, i, lines[i], t, 200)
+            push_row(mut out, i, lines[i], t)
             symbols += 1
-            if symbols >= 45 { break }
         }
     }
     if symbols == 0 {
+        let line_budget = std.num.max(char_budget / 30, 1)
         let head_end = std.num.min(count, 20)
-        for i in 0..head_end { push_row(mut out, i, lines[i], lines[i], 240) }
+        for i in 0..head_end {
+            if out.len() >= char_budget { break }
+            push_row(mut out, i, lines[i], aether_exec.truncate_chars(lines[i], line_budget))
+        }
         if head_end < count {
             let tail_start = std.num.max(if count > 10 { count - 10 } else { 0 }, head_end)
             if tail_start > head_end { out.push("...\n") }
-            for i in tail_start..count { push_row(mut out, i, lines[i], lines[i], 240) }
+            for i in tail_start..count {
+                if out.len() >= char_budget { break }
+                push_row(mut out, i, lines[i], aether_exec.truncate_chars(lines[i], line_budget))
+            }
         }
     }
     out
@@ -249,10 +261,14 @@ priv fn count_matches(hay: str, needle: str) -> u64 {
 }
 
 pub fn apply_patch(gate: aether_policy.PolicyGate, op: PatchOp, blobs: aether_core.BlobStore) -> PatchOutcome needs { std.sys.Fs } fails { PatchError } {
+    apply_patch_with_budget(gate, op, blobs, .None)?
+}
+
+pub fn apply_patch_with_budget(gate: aether_policy.PolicyGate, op: PatchOp, blobs: aether_core.BlobStore, budget: Option<aether_exec.compact.FoldBudget>) -> PatchOutcome needs { std.sys.Fs } fails { PatchError } {
     match op {
         .Read { path, start_line, end_line } => {
             let resolved = resolve_checked(gate, path, false)?
-            let out = read_hashlines(resolved, path, start_line, end_line, blobs)?
+            let out = read_hashlines_with_budget(resolved, path, start_line, end_line, blobs, budget)?
             PatchOutcome { output: out, changed_file: .None }
         },
         .Write { path, content } => {

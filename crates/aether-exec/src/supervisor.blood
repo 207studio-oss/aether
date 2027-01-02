@@ -1,7 +1,6 @@
 namespace aether_exec.supervisor
 
 pub const SUPERVISOR_SUBCOMMAND: str = "__supervise-exec"
-pub const MAX_SUPERVISOR_IPC_LINE: u64 = 1048576
 pub const CTRL_FD: i32 = 3
 pub const STATUS_FD: i32 = 4
 const F_SETFL: i32 = 4
@@ -211,11 +210,15 @@ pub enum SupervisorEvent {
 
 pub struct LineFramer {
     priv buf: Vec<u8>
-    priv max_bytes: u64
+    priv max_bytes: Option<u64>
 }
 
 pub fn LineFramer.new(max_bytes: u64) -> LineFramer {
-    LineFramer { buf: [], max_bytes }
+    LineFramer { buf: [], max_bytes: .Some(max_bytes) }
+}
+
+pub fn LineFramer.unbounded() -> LineFramer {
+    LineFramer { buf: [], max_bytes: .None }
 }
 
 pub fn LineFramer.has_trailing_partial(f: LineFramer) -> bool {
@@ -223,28 +226,39 @@ pub fn LineFramer.has_trailing_partial(f: LineFramer) -> bool {
 }
 
 pub fn LineFramer.push(mut f: LineFramer, chunk: [u8]) -> Vec<str> fails { SupervisorError } {
-    if f.buf.len() + chunk.len() > f.max_bytes {
-        fail SupervisorError { reason: "IPC line exceeded maximum frame size" }
-    }
-    for b in chunk { f.buf.push(b) }
     let lines: Vec<str> = []
-    let start: u64 = 0
-    for i in 0..f.buf.len() {
-        if f.buf[i] == '\n' {
-            let text = try {
-                std.text.from_utf8_slice(f.buf[start..i])?
+    let pos: u64 = 0
+    for i in 0..chunk.len() {
+        if chunk[i] != '\n' { continue }
+        let line_len = std.u64.saturating_add(f.buf.len(), i - pos)
+        if f.max_bytes is .Some(max) && line_len > max {
+            fail SupervisorError { reason: "IPC line exceeded maximum frame size" }
+        }
+        let text: str = if f.buf.is_empty() {
+            try {
+                std.text.from_utf8_slice(chunk[pos..i])?
             } catch {
                 std.Malformed { .. } => fail SupervisorError { reason: "invalid UTF-8 in IPC frame" },
             }
-            let trimmed = text.trim()
-            if !trimmed.is_empty() { lines.push(trimmed.clone()) }
-            start = i + 1
+        } else {
+            for k in pos..i { f.buf.push(chunk[k]) }
+            let raw = std.mem.replace(mut f.buf, [])
+            try {
+                std.text.from_utf8_slice(raw.view_of())?
+            } catch {
+                std.Malformed { .. } => fail SupervisorError { reason: "invalid UTF-8 in IPC frame" },
+            }
         }
+        let trimmed = text.trim()
+        if !trimmed.is_empty() { lines.push(trimmed.clone()) }
+        pos = i + 1
     }
-    if start > 0 {
-        let rest: Vec<u8> = []
-        for i in start..f.buf.len() { rest.push(f.buf[i]) }
-        f.buf = rest
+    if pos < chunk.len() {
+        let rem = chunk.len() - pos
+        if f.max_bytes is .Some(max) && std.u64.saturating_add(f.buf.len(), rem) > max {
+            fail SupervisorError { reason: "IPC line exceeded maximum frame size" }
+        }
+        for k in pos..chunk.len() { f.buf.push(chunk[k]) }
     }
     lines
 }
@@ -292,7 +306,7 @@ priv fn nap(ms: i64) needs { std.sys.Clock } {
 }
 
 priv fn blank_process(inline: bool) -> SupervisedProcess {
-    SupervisedProcess { inline, pid: 0, ctrl_w: 0 - 1, status_r: 0 - 1, stdin_fd: 0 - 1, stdout_fd: 0 - 1, stderr_fd: 0 - 1, framer: LineFramer.new(MAX_SUPERVISOR_IPC_LINE), queued_lines: [], events: [], cancel_sent: false, started_ns: 0, timeout_ms: 0, cancel_grace_ms: 100, drain_grace_ms: 50, pgid_signaled: false, reaped: false, pre_exit_code: .None, child_exited: false, drain_deadline_ns: 0, lingering: 0, finished: false, helper_done: false, tree: aether_exec.win32.JobTree.empty(), next_track_ns: 0 }
+    SupervisedProcess { inline, pid: 0, ctrl_w: 0 - 1, status_r: 0 - 1, stdin_fd: 0 - 1, stdout_fd: 0 - 1, stderr_fd: 0 - 1, framer: LineFramer.unbounded(), queued_lines: [], events: [], cancel_sent: false, started_ns: 0, timeout_ms: 0, cancel_grace_ms: 100, drain_grace_ms: 50, pgid_signaled: false, reaped: false, pre_exit_code: .None, child_exited: false, drain_deadline_ns: 0, lingering: 0, finished: false, helper_done: false, tree: aether_exec.win32.JobTree.empty(), next_track_ns: 0 }
 }
 
 pub fn set_fd_nonblocking(fd: i32) needs { std.os.Libc } {

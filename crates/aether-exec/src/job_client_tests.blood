@@ -159,7 +159,7 @@ test "wait_started_job_with_sibling detaches promptly after sibling finishes" {
         let pid = started.pid ?? 0u32
         let timer = std.time.Timer.start()
         let pending: Option<i32> = .None
-        let waited = wait_started_job_with_sibling(dir, move started, 10000, 30000, 120, { => true }, mut pending)
+        let waited = wait_started_job_with_sibling(dir, move started, 10000, .None, .Some(0), { => true }, mut pending)
         let elapsed_ms = timer.elapsed_ms()
         if pid > 1 { let _ = try std.sys.Process.kill(pid.to_u64(), 9) }
         assert waited.state == .Running
