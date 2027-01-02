@@ -18,6 +18,7 @@ pub struct RigOptions {
     pub critic: Vec<ScriptItem> = []
     pub rollback: Rollback = .Clean
     pub persist_fails: bool = false
+    pub delayed_bg_job: Option<aether_exec.job_client.AsyncJobRecord> = .None
 }
 
 @derive(Copy, std.Eq)
@@ -48,6 +49,7 @@ pub struct RigState {
     pub events: Vec<AgentEvent>
     pub sleeps: Vec<u64>
     pub instruction: str
+    pub bg_polls: u64 = 0
 }
 
 pub service RigControl {
@@ -261,8 +263,35 @@ pub layer Wire.Rig(move state: std.sync.Shared<std.sync.Mutex<RigState>>): Wire,
     fn set_context_headroom(tokens: u64) {}
     fn mark_completed_jobs_seen() {}
     fn new_job_notices() -> Vec<str> { [] }
-    fn completed_jobs() -> Vec<aether_exec.job_client.AsyncJobRecord> { [] }
-    fn running_jobs() -> Vec<aether_exec.job_client.AsyncJobRecord> { [] }
+    fn completed_jobs() -> Vec<aether_exec.job_client.AsyncJobRecord> {
+        let out: Vec<aether_exec.job_client.AsyncJobRecord> = []
+        std.sync.Shared.with_mutex<RigState, ()>(state, { mut st =>
+            if st.options.delayed_bg_job is .Some(job) && st.bg_polls >= 1 {
+                let done = job.clone()
+                done.state = .Done
+                done.exit_code = .Some(0)
+                done.finished_unix_ms = .Some(done.started_unix_ms + 50)
+                done.elapsed_ms = .Some(50)
+                out.push(done)
+                st.options.delayed_bg_job = Option.None
+            }
+        })
+        out
+    }
+    fn running_jobs() -> Vec<aether_exec.job_client.AsyncJobRecord> {
+        let out: Vec<aether_exec.job_client.AsyncJobRecord> = []
+        std.sync.Shared.with_mutex<RigState, ()>(state, { mut st =>
+            if st.options.delayed_bg_job is .Some(job) {
+                if st.bg_polls == 0 {
+                    out.push(job.clone())
+                }
+                st.bg_polls += 1
+            }
+        })
+        out
+    }
+    fn observe_async_verification(cmd: str, cwd: str, ok: bool) {}
+    fn cleanup_speculative_jobs() {}
     fn is_mutating_shell_cmd(cmd: str) -> bool { cmd.contains(">") }
     fn workspace_digest() -> Option<str> { .None }
     fn capture_snapshot(task_id: str, label: str) -> bool {

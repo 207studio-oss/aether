@@ -721,3 +721,35 @@ test "ingest_completed_jobs collapses stale pre-mutation verification failures" 
     assert prompt_cache_key_for("sub-1", .Some("parent-task"), 2) == "aether:parent-task:e2"
     assert prompt_cache_key_for("parent-task", .None, 2) == "aether:parent-task:e2"
 }
+
+test "passive yield awaits running verification bg job without bouncing an env bg wait turn" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("passive-yield")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        let running = aether_exec.job_client.AsyncJobRecord {
+            id: "j-verify1",
+            cmd: "pytest -q tests/unit/test_app.py",
+            cwd: root.clone(),
+            state: .Running,
+            started_unix_ms: 1000,
+            log_path: "/tmp/j-verify1.log",
+            folded_summary: "12 passed",
+        }
+        let options = RigOptions { workspace: root.clone(), delayed_bg_job: .Some(running) }
+        let script: Vec<ScriptReply> = [
+            text_reply("Waiting for tests to finish."),
+            text_reply("All 12 tests passed."),
+        ]
+        provide { Wire.Rig(rig(options, move script)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let agent = new_agent("passive-1", std.path.join(root, "passive.task.json"))
+            assert turn_outcome(mut agent, agent_config("openai", .Some(4)), "run tests") == "All 12 tests passed."
+            assert RigControl.request_count() == 2
+            let second_req = RigControl.request_text(1)
+            assert second_req.contains("[async jobs completed]")
+            assert second_req.contains("12 passed")
+            assert !second_req.contains("[async verification still running]")
+            assert !second_req.contains("env bg wait")
+        }
+    }
+}

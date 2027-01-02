@@ -261,6 +261,7 @@ pub fn run_bg_runner_main(job_dir: str, job_id: str) -> u8
         pgid: if std.os.windows() { .None } else { .Some(runner.to_i32()) },
         started_unix_ms: aether_exec.status.unix_ms_now(),
         log_path: log.clone(),
+        speculative: spec.speculative,
     }
     save_quietly(job_dir, rec)
 
@@ -286,6 +287,7 @@ pub fn run_bg_runner_main(job_dir: str, job_id: str) -> u8
     let current: Result<aether_exec.job_client.AsyncJobRecord, aether_exec.job_client.JobError> = try aether_exec.job_client.load_job_raw(job_dir, job_id)
     if current is .Ok(found) {
         if found.state == .Killed { return 137 }
+        rec.speculative = found.speculative
     }
 
     rec.state = exit.state
@@ -315,7 +317,10 @@ priv fn unread_jobs(job_dir: str, seen: Set<str>) -> Vec<aether_exec.job_client.
         if !is_record_name(entry.name) { continue }
         let stem: view str = entry.name[0..entry.name.len() - 5]
         if seen.contains(stem) { continue }
-        try { out.push(aether_exec.job_client.load_job(job_dir, stem)?) } catch {
+        try {
+            let loaded = aether_exec.job_client.load_job(job_dir, stem)?
+            if !loaded.speculative { out.push(move loaded) }
+        } catch {
             aether_exec.job_client.JobError { .. } => continue
         }
     }

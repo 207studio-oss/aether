@@ -114,9 +114,9 @@ test "only clean unfolded exec completions omit the job header" {
     assert format_settled_exec(rec) == "[async job=j-short state=failed exit=1 7ms log=/jobs/j-short.log]\nerror"
     rec.state = .Running
     assert !format_exec_ticket(rec, 1).contains(" log=")
-    assert format_exec_ticket(rec, 1).contains("auto-notifies on next turn; keep working without polling")
+    assert format_exec_ticket(rec, 1).contains("auto-notifies on completion; stop without tool calls to await automatically")
     assert !format_job_ticket(rec, 1).contains(" log=")
-    assert format_job_ticket(rec, 1).contains("auto-notifies on next turn; keep working without polling")
+    assert format_job_ticket(rec, 1).contains("auto-notifies on completion; stop without tool calls to await automatically")
 }
 
 test "a folded job keeps the preview and points to the full job log only once" {

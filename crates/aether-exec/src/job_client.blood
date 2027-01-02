@@ -41,6 +41,7 @@ pub struct AsyncJobSpec {
     pub extra_write_dirs: Vec<str> = []
     pub lens: Option<aether_exec.shell.LensCall> = .None
     pub fold_budget: Option<aether_exec.compact.FoldBudget> = .None
+    pub speculative: bool = false
 }
 
 pub fn AsyncJobSpec.gate(s: AsyncJobSpec) -> aether_policy.PolicyGate needs { std.sys.Fs } fails { aether_policy.PolicyError } {
@@ -74,6 +75,7 @@ pub struct AsyncJobRecord {
     pub folded_summary: str = ""
     pub output_hash: Option<str> = .None
     pub media: Vec<aether_core.MediaRef> = []
+    pub speculative: bool = false
 }
 
 pub struct JobError {
@@ -152,7 +154,7 @@ pub fn start_detached_job(job_dir: str, spec: AsyncJobSpec, runner_exe: str) -> 
     touch_append(log)
     save_job_spec(job_dir, spec)?
 
-    let initial = AsyncJobRecord { id: spec.id.clone(), cmd: spec.cmd.clone(), cwd: spec.cwd.clone(), state: .Running, started_unix_ms: aether_exec.status.unix_ms_now(), log_path: log }
+    let initial = AsyncJobRecord { id: spec.id.clone(), cmd: spec.cmd.clone(), cwd: spec.cwd.clone(), state: .Running, started_unix_ms: aether_exec.status.unix_ms_now(), log_path: log, speculative: spec.speculative }
     save_job_record(job_dir, spec.id, initial)?
 
     let overrides: Vec<str> = ["AETHER_JOB_DIR=$job_dir", "AETHER_WORKSPACE=${spec.workspace}"]
@@ -618,12 +620,87 @@ pub fn format_yield_ticket(rec: AsyncJobRecord, elapsed_s: u64) -> str {
     ticket(rec, elapsed_s)
 }
 
+priv const KILL_SIGTERM: i32 = 15
+priv const KILL_SIGKILL: i32 = 9
+
+pub fn is_verification_runner_cmd(cmd: str) -> bool {
+    let lower = std.text.ascii_lower_str(cmd)
+    lower.contains("pytest")
+        || lower.contains("unittest")
+        || lower.contains("cargo test")
+        || lower.contains("cargo check")
+        || lower.contains("cargo clippy")
+        || lower.contains("go test")
+        || lower.contains("npm test")
+        || lower.contains("npm run build")
+        || lower.contains("npm run test")
+        || lower.contains("vitest")
+        || lower.contains("jest")
+        || lower.contains("tsc ")
+        || lower.contains("tsc\n")
+        || lower.ends_with("tsc")
+        || lower.contains("blood test")
+        || lower.contains("blood check")
+}
+
+pub fn kill_job_record(job_dir: str, job_id: str) -> AsyncJobRecord
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, aether_exec.win32.Kernel32 }
+    fails { JobError }
+{
+    let rec = load_job(job_dir, job_id)?
+    if rec.state.is_terminal() { return rec }
+    if std.os.target() is .Windows {
+        if rec.pid is .Some(pid) && !aether_exec.win32.terminate_process_tree(pid) {
+            fail JobError { message: "job `$job_id` still has live processes after termination" }
+        }
+    } else if rec.pgid is .Some(pgid) && pgid > 1i32 {
+        let _ = aether_exec.spawn.signal_group(pgid, KILL_SIGTERM)
+        std.time.sleep(std.time.millis(120))
+        let _ = aether_exec.spawn.signal_group(pgid, KILL_SIGKILL)
+    } else if rec.pid is .Some(pid) && pid.to_u64() <= std.i32.MAX.to_u64() {
+        let _ = try std.sys.Process.kill(pid.to_u64(), KILL_SIGKILL)
+    }
+    rec.state = .Killed
+    rec.exit_code = .Some(137i32)
+    let now = aether_exec.status.unix_ms_now()
+    rec.finished_unix_ms = .Some(now)
+    rec.elapsed_ms = .Some(if now > rec.started_unix_ms { now - rec.started_unix_ms } else { 0u64 })
+    save_job_record(job_dir, job_id, rec)?
+    rec
+}
+
+pub fn promote_speculative_job(job_dir: str, job_id: str) -> AsyncJobRecord
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { JobError }
+{
+    let rec = load_job(job_dir, job_id)?
+    if rec.speculative {
+        rec.speculative = false
+        save_job_record(job_dir, job_id, rec)?
+    }
+    rec
+}
+
+pub fn list_running_job_records(job_dir: str) -> Vec<AsyncJobRecord> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let out: Vec<AsyncJobRecord> = []
+    let entries = try { std.sys.Fs.list(job_dir)? } catch { std.sys.IoError { .. } => return out }
+    for entry in entries {
+        if !entry.name.ends_with(".json") || entry.name.ends_with(".spec.json") { continue }
+        let stem = entry.name[0..entry.name.len() - 5].clone()
+        let loaded = try load_job(job_dir, stem)
+        if loaded is .Ok(rec) && !rec.state.is_terminal() {
+            out.push(move rec)
+        }
+    }
+    out
+}
+
 priv fn ticket(rec: AsyncJobRecord, elapsed_s: u64) -> str {
     let lines = rec.cmd.lines()
     let first = if lines.len() > 0 { lines[0].clone() } else { "" }
     let preview = first[0..aether_exec.char_end(first, 100)].clone()
     let bg_cmd = if std.os.windows() { "bg" } else { "env bg" }
-    "[async job=${rec.id} state=${rec.state.as_str()} elapsed=${elapsed_s}s cmd=`$preview`]\nRunning in background (completion auto-notifies on next turn; keep working without polling). Await only if blocked: $bg_cmd wait ${rec.id} | $bg_cmd kill ${rec.id}"
+    "[async job=${rec.id} state=${rec.state.as_str()} elapsed=${elapsed_s}s cmd=`$preview`]\nRunning in background (auto-notifies on completion; stop without tool calls to await automatically, or cancel via $bg_cmd kill ${rec.id})."
 }
 
 pub fn format_job_completion(rec: AsyncJobRecord) -> str {

@@ -152,3 +152,82 @@ test "apply_patch executes trailing Run or then_exec on success and skips on pat
         }
     }
 }
+
+test "speculative verification classifier and bg start unwrap handle quotes and side effects" {
+    assert is_speculative_verify_candidate("pytest -q tests/unit/test_a.py")
+    assert is_speculative_verify_candidate("QT_QPA_PLATFORM=offscreen xvfb-run -a python -m pytest -q tests/a.py")
+    assert is_speculative_verify_candidate("go test -count=1 ./models ./scanner")
+    assert is_speculative_verify_candidate("node_modules/.bin/jest --ci --runInBand test/a.ts")
+    assert !is_speculative_verify_candidate("gofmt -w a.go; go test ./models")
+    assert !is_speculative_verify_candidate("pytest -q tests/a.py > /tmp/out.log")
+    assert !is_speculative_verify_candidate("jest -u test/a.ts")
+    assert !is_speculative_verify_candidate("env bg start 'pytest -q tests/a.py'")
+    assert !is_speculative_verify_candidate("git status --short")
+
+    assert unwrap_bg_start_cmd("env bg start 'pytest -q tests/a.py'") == .Some(("pytest -q tests/a.py", .None))
+    assert unwrap_bg_start_cmd("bg start --timeout 30 --cwd sub -- 'go test ./pkg'") == .Some(("go test ./pkg", .Some("sub")))
+    assert unwrap_bg_start_cmd("gofmt -w a.go; env bg start 'go test ./pkg'") == .None
+    assert unwrap_bg_start_cmd("pytest -q tests/a.py") == .None
+}
+
+test "apply_patch kills stale bg verifications and speculatively re-runs failed verification for zero-wait dedup" {
+    if std.os.windows() { return }
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, aether_exec.services.Seatbelt.Off, aether_exec.services.Approver.AllowAll, aether_exec.shell.Cancellation.Never, aether_exec.services.ReceiptLedger.Memory, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("spec-verify")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = std.path.join(t.path(), "ws")
+        let jobs = std.path.join(t.path(), "jobs")
+        let bin = std.path.join(t.path(), "fake-runner.sh")
+        let count_file = std.path.join(t.path(), "spec_runs.txt")
+        std.sys.Fs.make_dir_all(ws)?
+        std.sys.Fs.make_dir_all(jobs)?
+        std.sys.write_text(std.path.join(ws, "a.txt"), "bad\n")?
+        std.sys.write_text(bin, "#!/bin/sh\nset -eu\nshift\nJOB_DIR=\"$$1\"\nJOB_ID=\"$$2\"\nprintf '1\\n' >> \"$count_file\"\npython3 - \"$$JOB_DIR\" \"$$JOB_ID\" <<'PY'\nimport json, pathlib, sys\ndir_p, jid = pathlib.Path(sys.argv[1]), sys.argv[2]\nrec_p = dir_p / f'{jid}.json'\nrec = json.loads(rec_p.read_text())\nrec['state'] = 'done'\nrec['exit_code'] = 0\nrec['elapsed_ms'] = 7\nrec['finished_unix_ms'] = rec['started_unix_ms'] + 7\nrec['folded_summary'] = 'SPEC_HIT_PASS'\nrec_p.write_text(json.dumps(rec))\nPY\n")?
+        let chmod_cmd = std.sys.command("chmod")
+        chmod_cmd.args.push("+x")
+        chmod_cmd.args.push(bin.clone())
+        let _ = std.sys.Process.run_status(chmod_cmd)?
+
+        let stale_rec = aether_exec.job_client.AsyncJobRecord {
+            id: "j-stale-run",
+            cmd: "pytest -q tests/a.py",
+            cwd: ws.clone(),
+            state: .Running,
+            started_unix_ms: 1000,
+            log_path: std.path.join(jobs, "j-stale-run.log"),
+        }
+        aether_exec.job_client.save_job_record(jobs, "j-stale-run", stale_rec)?
+
+        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
+        let settings = ExecSettings.new(ws.clone(), .WorkspaceWrite, .None, aether_exec.hook_runner.HookRunner.disabled(), move blobs, .None)?
+        settings.with_supervisor(.InProcess)
+        settings.with_job_dir(.Some(jobs.clone()))
+        settings.bg_runner_exe = .Some(bin)
+        let exec = ToolExecutor.new(move settings, "attempt-1")
+        defer {
+            exec.cleanup_speculative()
+            ToolExecutor.close(move exec)
+        }
+
+        provide {
+            aether_exec.services.SessionOps.Tree(std.sync.Shared.new_mutex(aether_core.SessionTree.in_memory("s1"))),
+            aether_exec.services.TaskJournal.Ledger(std.sync.Shared.new_mutex(aether_core.TaskState.new("s1", "goal"))),
+        } {
+            let verify_cmd = "python3 -m pytest -q tests/unit/test_a.py"
+            exec.observe_async_verification(verify_cmd, ws, false)
+            let p1 = "*** Begin Patch\n*** Update File: a.txt\n@@\n-bad\n+good\n*** End Patch"
+            let c1 = aether_core.ToolCall { id: "1", name: "apply_patch", arguments: std.json.Value.parse("{\"patch\":${std.json.encode(p1)}}")? }
+            let r1 = exec.execute_one(c1)
+            assert !r1.result.is_error
+
+            let stale_after = aether_exec.job_client.load_job(jobs, "j-stale-run")?
+            assert stale_after.state == .Killed
+
+            let verify_call = aether_core.ToolCall { id: "2", name: "exec", arguments: std.json.Value.parse("{\"cmd\":${std.json.encode(verify_cmd)}}")? }
+            let r2 = exec.execute_one(verify_call)
+            assert !r2.result.is_error
+            assert r2.result.output.contains("SPEC_HIT_PASS")
+            assert std.sys.Fs.exists(count_file)?
+        }
+    }
+}

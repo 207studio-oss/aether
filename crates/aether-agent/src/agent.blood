@@ -67,6 +67,8 @@ pub service Tools {
     fn new_job_notices() -> Vec<str>;
     fn completed_jobs() -> Vec<aether_exec.job_client.AsyncJobRecord>;
     fn running_jobs() -> Vec<aether_exec.job_client.AsyncJobRecord>;
+    fn observe_async_verification(cmd: str, cwd: str, ok: bool);
+    fn cleanup_speculative_jobs();
     fn is_mutating_shell_cmd(cmd: str) -> bool;
     fn workspace_digest() -> Option<str>;
     fn capture_snapshot(task_id: str, label: str) -> bool;
@@ -448,10 +450,22 @@ priv fn ingest_completed_jobs(mut st: TurnState, jobs: Vec<aether_exec.job_clien
     (std.text.join(notices, "\n\n"), any_failed)
 }
 
+priv fn observe_completed_verifications(st: TurnState, jobs: Vec<aether_exec.job_client.AsyncJobRecord>) needs { Tools } {
+    for job in jobs {
+        let is_verify = is_verification_runner_cmd(job.cmd)
+        if !is_verify { continue }
+        let stale_verify = st.any_mutation && job.started_unix_ms < st.last_mutation_unix_ms
+        if stale_verify { continue }
+        let ok = job.state == .Done && job.exit_code == .Some(0)
+        Tools.observe_async_verification(job.cmd, job.cwd, ok)
+    }
+}
+
 priv fn run_step(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, user_prompt: str) -> Option<str> needs { Wire, Session, Tools, Frontend, aether_agent.exit_hook.Runner, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { TurnError } {
     if st.step > 1 {
         let done_jobs = Tools.completed_jobs()
         if !done_jobs.is_empty() {
+            observe_completed_verifications(st, done_jobs.clone())
             let (joined, _) = ingest_completed_jobs(mut st, done_jobs)
             append_message(aether_core.Message.user_text("[async jobs completed]\n$joined"))?
         }
@@ -954,29 +968,39 @@ priv fn finish_answer(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, use
         if below_limit {
             let done_jobs = Tools.completed_jobs()
             if !done_jobs.is_empty() {
+                observe_completed_verifications(st, done_jobs.clone())
                 let (joined, any_failed) = ingest_completed_jobs(mut st, done_jobs)
                 append_message(aether_core.Message.user_text("[async jobs completed]\n$joined"))?
                 persist_task_state(a)?
                 if any_failed { st.last_feedback = .Some(StepFeedback { has_error: true }) }
                 return .None
             }
-            if !st.pending_bg_warned {
-                let pending_verify: Vec<str> = []
-                for job in Tools.running_jobs() {
-                    if is_verification_runner_cmd(job.cmd) {
-                        let lines = job.cmd.lines()
-                        let first = if lines.len() > 0 { lines[0].clone() } else { "" }
-                        let preview = take_chars(first, 80)
-                        pending_verify.push("${job.id} (`$preview`)")
+            let has_running_verify = has_running_verification_job(Tools.running_jobs())
+            if has_running_verify {
+                let backoff: u64 = 25
+                while !Frontend.is_cancelled() && has_running_verification_job(Tools.running_jobs()) {
+                    let newly_done = Tools.completed_jobs()
+                    if !newly_done.is_empty() {
+                        observe_completed_verifications(st, newly_done.clone())
+                        let (joined, any_failed) = ingest_completed_jobs(mut st, newly_done)
+                        append_message(aether_core.Message.user_text("[async jobs completed]\n$joined"))?
+                        persist_task_state(a)?
+                        if any_failed { st.last_feedback = .Some(StepFeedback { has_error: true }) }
+                        return .None
                     }
+                    if !Frontend.sleep_unless_cancelled(backoff) { break }
+                    backoff = std.num.min(backoff * 2, 200)
                 }
-                if !pending_verify.is_empty() {
-                    st.pending_bg_warned = true
-                    let bg_cmd = if std.os.windows() { "bg" } else { "env bg" }
-                    let summary = std.text.join(pending_verify, ", ")
-                    append_message(aether_core.Message.user_text("[async verification still running] $summary. Wait for completion with `$bg_cmd wait <id>` before finishing."))?
-                    persist_task_state(a)?
-                    return .None
+                if !Frontend.is_cancelled() {
+                    let newly_done = Tools.completed_jobs()
+                    if !newly_done.is_empty() {
+                        observe_completed_verifications(st, newly_done.clone())
+                        let (joined, any_failed) = ingest_completed_jobs(mut st, newly_done)
+                        append_message(aether_core.Message.user_text("[async jobs completed]\n$joined"))?
+                        persist_task_state(a)?
+                        if any_failed { st.last_feedback = .Some(StepFeedback { has_error: true }) }
+                        return .None
+                    }
                 }
             }
         }
@@ -1018,6 +1042,7 @@ priv fn finish_answer(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, use
             }
         }
     }
+    Tools.cleanup_speculative_jobs()
     persist_task_state(a)?
     Frontend.emit(AgentEvent.TurnDone { final_text: streamed.text.clone(), turns: a.meter.turns, meter_line: a.meter.format_line() })
     .Some(streamed.text.clone())
@@ -1078,24 +1103,15 @@ priv fn batch_has_explicit_patch(calls: Vec<aether_core.ToolCall>) -> bool {
     false
 }
 
+priv fn has_running_verification_job(jobs: Vec<aether_exec.job_client.AsyncJobRecord>) -> bool {
+    for job in jobs {
+        if is_verification_runner_cmd(job.cmd) { return true }
+    }
+    false
+}
+
 priv fn is_verification_runner_cmd(cmd: str) -> bool {
-    let lower = std.text.ascii_lower_str(cmd)
-    lower.contains("pytest")
-        || lower.contains("unittest")
-        || lower.contains("cargo test")
-        || lower.contains("cargo check")
-        || lower.contains("cargo clippy")
-        || lower.contains("go test")
-        || lower.contains("npm test")
-        || lower.contains("npm run build")
-        || lower.contains("npm run test")
-        || lower.contains("vitest")
-        || lower.contains("jest")
-        || lower.contains("tsc ")
-        || lower.contains("tsc\n")
-        || lower.ends_with("tsc")
-        || lower.contains("blood test")
-        || lower.contains("blood check")
+    aether_exec.job_client.is_verification_runner_cmd(cmd)
 }
 
 priv fn batch_has_mutation(calls: Vec<aether_core.ToolCall>) -> bool needs { Tools } {

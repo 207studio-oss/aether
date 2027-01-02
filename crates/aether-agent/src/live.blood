@@ -206,6 +206,12 @@ pub layer Tools.Exec(move executor: std.sync.Shared<std.sync.Mutex<aether_exec.e
         let .Some(dir) = job_dir_of(executor) else { return [] }
         running_jobs_in(dir)
     }
+    fn observe_async_verification(cmd: str, cwd: str, ok: bool) {
+        std.sync.Shared.with_mutex(executor, { mut e => e.observe_async_verification(cmd, cwd, ok) })
+    }
+    fn cleanup_speculative_jobs() {
+        std.sync.Shared.with_mutex(executor, { mut e => e.cleanup_speculative() })
+    }
     fn is_mutating_shell_cmd(cmd: str) -> bool {
         aether_policy.is_mutating_shell_cmd(cmd)
     }
@@ -278,6 +284,12 @@ priv layer Tools.Subagent(move executor: std.sync.Shared<std.sync.Mutex<aether_e
     fn running_jobs() -> Vec<aether_exec.job_client.AsyncJobRecord> {
         let .Some(dir) = job_dir_of(executor) else { return [] }
         running_jobs_in(dir)
+    }
+    fn observe_async_verification(cmd: str, cwd: str, ok: bool) {
+        std.sync.Shared.with_mutex(executor, { mut e => e.observe_async_verification(cmd, cwd, ok) })
+    }
+    fn cleanup_speculative_jobs() {
+        std.sync.Shared.with_mutex(executor, { mut e => e.cleanup_speculative() })
     }
     fn is_mutating_shell_cmd(cmd: str) -> bool {
         aether_policy.is_mutating_shell_cmd(cmd)
@@ -602,6 +614,12 @@ pub layer Tools.Hosted(
     fn running_jobs() -> Vec<aether_exec.job_client.AsyncJobRecord> {
         let .Some(dir) = job_dir_of(executor) else { return [] }
         running_jobs_in(dir)
+    }
+    fn observe_async_verification(cmd: str, cwd: str, ok: bool) {
+        std.sync.Shared.with_mutex(executor, { mut e => e.observe_async_verification(cmd, cwd, ok) })
+    }
+    fn cleanup_speculative_jobs() {
+        std.sync.Shared.with_mutex(executor, { mut e => e.cleanup_speculative() })
     }
     fn is_mutating_shell_cmd(cmd: str) -> bool {
         aether_policy.is_mutating_shell_cmd(cmd)

@@ -455,3 +455,30 @@ test "gated build runner serializes on flock and honors timeout while queued" {
         assert std.sys.Fs.read_text(log_path)? == "LOCK_OK"
     }
 }
+
+test "speculative jobs stay hidden until promoted and preserve promotion across completion" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, aether_exec.services.Seatbelt.Off } {
+        let root = std.r#test.TempDir.with_prefix("aesup-spec")?
+        defer std.r#test.TempDir.close(move root)?
+        let ws = root.join("ws")?
+        let jobs = root.join("jobs")?
+        let ledger = root.join("ledger.json")?
+        std.sys.Fs.make_dir_all(ws)?
+        std.sys.Fs.make_dir_all(jobs)?
+        let spec = job_spec("j-spec1", "printf SPEC_OK", ws, ledger, .WorkspaceWrite, 10)
+        spec.speculative = true
+        aether_exec.job_client.save_job_spec(jobs, spec)?
+        assert run_bg_runner_main(jobs, "j-spec1") == 0u8
+        assert list_jobs(jobs).is_empty()
+        let seen: Set<str> = Set.new()
+        assert collect_newly_completed_jobs(jobs, mut seen).is_empty()
+
+        let promoted = aether_exec.job_client.promote_speculative_job(jobs, "j-spec1")?
+        assert !promoted.speculative
+        assert list_jobs(jobs).len() == 1
+        let ready = collect_newly_completed_jobs(jobs, mut seen)
+        assert ready.len() == 1
+        assert ready[0].id == "j-spec1"
+    }
+}

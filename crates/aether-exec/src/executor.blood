@@ -70,6 +70,18 @@ priv enum CtxOp {
     Status
 }
 
+priv struct FailedVerify {
+    cmd: str
+    cwd: str
+}
+
+priv struct SpeculativeJob {
+    job_id: str
+    cmd: str
+    cwd: str
+    workspace_rev: u64
+}
+
 priv struct MutableState {
     turn_id: str
     attempt_id: str
@@ -80,6 +92,9 @@ priv struct MutableState {
     batch_calls: u64 = 1
     batch_generation: u64 = 0
     batch_sibling_done: bool = false
+    workspace_rev: u64 = 0
+    last_failed_verify: Option<FailedVerify> = .None
+    speculative: Option<SpeculativeJob> = .None
     pending_runners: Vec<i32> = []
     mutating_detached_jobs: Vec<str> = []
     watch: aether_exec.workspace_watch.WorkspaceFileWatch
@@ -96,6 +111,7 @@ pub struct ExecSettings {
     pub ledger_path: Option<str> = .None
     pub lens_root: Option<str> = .None
     pub job_dir: Option<str> = .None
+    pub bg_runner_exe: Option<str> = .None
 }
 
 pub fn ExecSettings.new(workspace: str, policy: aether_policy.SandboxPolicy, sandbox: aether_policy.SandboxConfig, move hooks: aether_exec.hook_runner.HookRunner, move blobs: aether_core.BlobStore, vault_dir: Option<str>) -> ExecSettings needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } fails { aether_policy.PolicyError } {
@@ -191,6 +207,23 @@ pub fn ToolExecutor.set_context_headroom(e: ToolExecutor, tokens: Option<u64>) {
 pub fn ToolExecutor.absorb_external_self_mutation(e: ToolExecutor) needs { std.sys.Fs, std.sys.Clock } {
     let workspace = e.settings.gate.workspace().clone()
     std.sync.Shared.with_mutex(e.state, { mut s => s.watch.refresh_after_self_mutation(workspace) })
+}
+
+pub fn ToolExecutor.observe_async_verification(e: ToolExecutor, cmd: str, cwd: str, ok: bool) {
+    record_verify_outcome(e.state, cmd, cwd, ok)
+}
+
+pub fn ToolExecutor.cleanup_speculative(e: ToolExecutor) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+    let spec_opt = std.sync.Shared.with_mutex(e.state, { mut s =>
+        let found = s.speculative.clone()
+        s.speculative = .None
+        found
+    })
+    if spec_opt is .Some(spec) {
+        if e.settings.job_dir is .Some(job_dir) {
+            let _ = try aether_exec.job_client.kill_job_record(job_dir, spec.job_id)
+        }
+    }
 }
 
 pub fn ToolExecutor.detach_after_for(e: ToolExecutor, call: aether_core.ToolCall) -> Option<u64> {
@@ -851,6 +884,304 @@ priv fn run_gated_shell(build_gate: std.sync.Shared<std.sync.Mutex<u64>>, reques
     })
 }
 
+pub fn normalize_verify_cmd(cmd: str) -> str {
+    std.text.join(std.text.split_whitespace(cmd), " ")
+}
+
+priv fn has_shell_operator_or_redirect(cmd: str) -> bool {
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    for i in 0..cmd.len() {
+        let b = cmd.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if !in_single && b == '\\' {
+            escaped = true
+            continue
+        }
+        if !in_double && b == '\'' {
+            in_single = !in_single
+            continue
+        }
+        if !in_single && b == '"' {
+            in_double = !in_double
+            continue
+        }
+        if in_single || in_double { continue }
+        if b == ';' || b == '|' || b == '&' || b == '>' || b == '<' || b == '\n' || b == '\r' || b == '`' {
+            return true
+        }
+        if b == '$' && i + 1 < cmd.len() && cmd.byte(i + 1) == '(' {
+            return true
+        }
+    }
+    in_single || in_double
+}
+
+priv fn split_shell_tokens(cmd: str) -> Option<Vec<str>> {
+    let tokens: Vec<str> = []
+    let cur = ""
+    let has_tok = false
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    for i in 0..cmd.len() {
+        let b = cmd.byte(i)
+        if escaped {
+            cur.push_byte(b)
+            has_tok = true
+            escaped = false
+            continue
+        }
+        if !in_single && b == '\\' {
+            escaped = true
+            has_tok = true
+            continue
+        }
+        if !in_double && b == '\'' {
+            in_single = !in_single
+            has_tok = true
+            continue
+        }
+        if !in_single && b == '"' {
+            in_double = !in_double
+            has_tok = true
+            continue
+        }
+        if !in_single && !in_double && (b == ' ' || b == '\t' || b == '\n' || b == '\r') {
+            if has_tok {
+                tokens.push(cur.clone())
+                cur = ""
+                has_tok = false
+            }
+            continue
+        }
+        cur.push_byte(b)
+        has_tok = true
+    }
+    if in_single || in_double || escaped { return .None }
+    if has_tok { tokens.push(cur.clone()) }
+    .Some(tokens)
+}
+
+pub fn unwrap_bg_start_cmd(cmd: str) -> Option<(str, Option<str>)> {
+    let trimmed = cmd.trim()
+    if trimmed.is_empty() || has_shell_operator_or_redirect(trimmed) { return .None }
+    let .Some(tokens) = split_shell_tokens(trimmed) else { return .None }
+    let at: u64 = 0
+    while at < tokens.len() && (tokens[at] == "env" || tokens[at] == "command") {
+        if at + 1 < tokens.len() && tokens[at + 1] == "bg" {
+            at += 1
+            break
+        }
+        return .None
+    }
+    if at + 2 >= tokens.len() || tokens[at] != "bg" || tokens[at + 1] != "start" { return .None }
+    at += 2
+    let cwd_override: Option<str> = .None
+    while at < tokens.len() {
+        if tokens[at] == "--timeout" {
+            if at + 1 >= tokens.len() { return .None }
+            at += 2
+            continue
+        }
+        if tokens[at] == "--cwd" {
+            if at + 1 >= tokens.len() { return .None }
+            cwd_override = .Some(tokens[at + 1].clone())
+            at += 2
+            continue
+        }
+        if tokens[at] == "--" { at += 1 }
+        break
+    }
+    if at >= tokens.len() { return .None }
+    let inner = if tokens.len() - at == 1 {
+        tokens[at].trim().clone()
+    } else {
+        let rest: Vec<str> = []
+        for i in at..tokens.len() { rest.push(tokens[i].clone()) }
+        std.text.join(rest, " ").trim().clone()
+    }
+    if inner.is_empty() { return .None }
+    .Some((inner, cwd_override))
+}
+
+priv fn has_mutating_test_flag(cmd: str) -> bool {
+    for tok in std.text.split_whitespace(cmd) {
+        if tok == "-u" || tok == "--updateSnapshot" || tok == "--update-snapshots" || tok == "--write" || tok == "-w" || tok == "--fix" || tok == "--in-place" || tok == "-i" {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_speculative_verify_candidate(cmd: str) -> bool {
+    let trimmed = cmd.trim()
+    if trimmed.is_empty() || has_shell_operator_or_redirect(trimmed) || has_mutating_test_flag(trimmed) {
+        return false
+    }
+    if unwrap_bg_start_cmd(trimmed).is_some() { return false }
+    if !aether_exec.job_client.is_verification_runner_cmd(trimmed) { return false }
+    let words = std.text.split_whitespace(trimmed)
+    let at: u64 = 0
+    while at < words.len() && is_env_assign_token(words[at]) { at += 1 }
+    if at >= words.len() { return false }
+    if words[at] == "bg" { return false }
+    if (words[at] == "env" || words[at] == "command") && at + 1 < words.len() && words[at + 1] == "bg" {
+        return false
+    }
+    true
+}
+
+priv fn record_verify_outcome(state: std.sync.Shared<std.sync.Mutex<MutableState>>, cmd: str, cwd: str, ok: bool) {
+    if !is_speculative_verify_candidate(cmd) { return }
+    let clean_cmd = cmd.trim().clone()
+    let clean_cwd = cwd.clone()
+    std.sync.Shared.with_mutex(state, { mut s =>
+        if ok {
+            s.last_failed_verify = .None
+        } else {
+            s.last_failed_verify = .Some(FailedVerify { cmd: clean_cmd.clone(), cwd: clean_cwd.clone() })
+        }
+    })
+}
+
+priv fn kill_stale_verifications(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+    let spec_opt = std.sync.Shared.with_mutex(state, { mut s =>
+        s.workspace_rev += 1
+        let prev = s.speculative.clone()
+        s.speculative = .None
+        prev
+    })
+    let .Some(job_dir) = settings.job_dir else { return }
+    if spec_opt is .Some(spec) {
+        let _ = try aether_exec.job_client.kill_job_record(job_dir, spec.job_id)
+    }
+    for rec in aether_exec.job_client.list_running_job_records(job_dir) {
+        if !rec.speculative && aether_exec.job_client.is_verification_runner_cmd(rec.cmd) {
+            let _ = try aether_exec.job_client.kill_job_record(job_dir, rec.id)
+        }
+    }
+}
+
+priv fn launch_speculative_verify(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>) needs { Services, aether_exec.win32.Kernel32 } {
+    let .Some(job_dir) = settings.job_dir else { return }
+    let (fv_opt, rev, timeout_s, fold_budget) = std.sync.Shared.with_mutex(state, { mut s =>
+        let budget: Option<aether_exec.compact.FoldBudget> = match s.context_headroom_tokens {
+            .Some(headroom) => Option.Some(aether_exec.compact.FoldBudget { headroom_tokens: headroom, batch_calls: s.batch_calls }),
+            .None => Option.None,
+        }
+        (s.last_failed_verify.clone(), s.workspace_rev, raw_seconds(s.shell_timeout_s), budget)
+    })
+    let .Some(fv) = fv_opt else { return }
+    let exe = match settings.bg_runner_exe {
+        .Some(custom) => custom.clone(),
+        .None => try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => return },
+    }
+    let spec = aether_exec.job_client.AsyncJobSpec {
+        id: aether_exec.job_client.new_job_id(),
+        cmd: fv.cmd.clone(),
+        cwd: fv.cwd.clone(),
+        workspace: settings.gate.workspace(),
+        sandbox_policy: settings.gate.policy(),
+        sandbox: settings.sandbox,
+        timeout_s,
+        ledger_path: settings.ledger_path.clone(),
+        vault_dir: settings.gate.vault_dir(),
+        read_roots: settings.gate.read_roots(),
+        write_scratch: settings.gate.write_scratch(),
+        extra_write_dirs: harness_write_dirs(settings),
+        fold_budget,
+        speculative: true,
+    }
+    let started = try { aether_exec.job_client.start_detached_job(job_dir, spec, exe)? } catch {
+        aether_exec.job_client.JobError { .. } => return,
+    }
+    let job_id = started.id.clone()
+    let kept = std.sync.Shared.with_mutex(state, { mut s =>
+        if s.workspace_rev == rev {
+            s.speculative = .Some(SpeculativeJob { job_id: job_id.clone(), cmd: fv.cmd.clone(), cwd: fv.cwd.clone(), workspace_rev: rev })
+            true
+        } else {
+            false
+        }
+    })
+    if !kept {
+        let _ = try aether_exec.job_client.kill_job_record(job_dir, job_id)
+    }
+}
+
+priv fn try_consume_speculative(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall, args: ShellArgs, cmd_cwd: str) -> Option<OneOutcome> needs { Services, aether_exec.win32.Kernel32 } {
+    let .Some(job_dir) = settings.job_dir else { return .None }
+    let (target_cmd, target_cwd, is_bg_start) = match unwrap_bg_start_cmd(args.cmd) {
+        .Some((inner, cwd_opt)) => {
+            let resolved_cwd = match cwd_opt {
+                .Some(raw) => try { settings.gate.resolve_path(raw, false)? } catch { _ => cmd_cwd.clone() },
+                .None => cmd_cwd.clone(),
+            }
+            (inner, resolved_cwd, true)
+        },
+        .None => (args.cmd.clone(), cmd_cwd.clone(), false),
+    }
+    let want_cmd = normalize_verify_cmd(target_cmd)
+    let want_cwd = aether_exec.services.canonical_or_same(target_cwd)
+    let matched: Option<SpeculativeJob> = std.sync.Shared.with_mutex(state, { mut s =>
+        if s.speculative is .Some(spec) {
+            let same_rev = spec.workspace_rev == s.workspace_rev
+            let same_cmd = normalize_verify_cmd(spec.cmd) == want_cmd
+            let same_cwd = aether_exec.services.canonical_or_same(spec.cwd) == want_cwd
+            if same_rev && same_cmd && same_cwd {
+                let taken = spec.clone()
+                s.speculative = Option.None
+                return Option.Some(taken)
+            }
+        }
+        Option.None
+    })
+    let .Some(spec) = matched else { return .None }
+    if is_bg_start {
+        let promoted = try { aether_exec.job_client.promote_speculative_job(job_dir, spec.job_id)? } catch {
+            aether_exec.job_client.JobError { .. } => return .None,
+        }
+        if promoted.state == .Killed { return .None }
+        if promoted.state.is_terminal() {
+            let ok = promoted.state == .Done && promoted.exit_code == .Some(0)
+            record_verify_outcome(state, spec.cmd, spec.cwd, ok)
+            let out = finished(call, aether_exec.job_client.format_job_completion(promoted), !ok)
+            out.settled_job = .Some(promoted.id.clone())
+            return .Some(move out)
+        }
+        let now = aether_exec.status.unix_ms_now()
+        let elapsed_s = if now > promoted.started_unix_ms { (now - promoted.started_unix_ms) / 1000 } else { 0 }
+        let out = finished(call, aether_exec.job_client.format_job_ticket(promoted, elapsed_s), false)
+        out.detached_job = .Some(promoted.id.clone())
+        return .Some(move out)
+    }
+    let rec = try { aether_exec.job_client.load_job(job_dir, spec.job_id)? } catch {
+        aether_exec.job_client.JobError { .. } => return .None,
+    }
+    if rec.state == .Killed { return .None }
+    if !rec.state.is_terminal() {
+        let wait_ms: Option<u64> = match raw_seconds(args.timeout_s) {
+            .Some(secs) => .Some(secs * 1000),
+            .None => .None,
+        }
+        rec = try { aether_exec.job_client.wait_job(job_dir, spec.job_id, wait_ms)? } catch {
+            aether_exec.job_client.JobError { .. } => return .None,
+        }
+    }
+    if !rec.state.is_terminal() || rec.state == .Killed { return .None }
+    let ok = rec.state == .Done && rec.exit_code == .Some(0)
+    record_verify_outcome(state, spec.cmd, spec.cwd, ok)
+    let out = finished(call, aether_exec.job_client.format_settled_exec(rec), !ok)
+    out.result.media = rec.media.clone()
+    out.settled_job = .Some(rec.id.clone())
+    .Some(move out)
+}
+
 priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, build_gate: std.sync.Shared<std.sync.Mutex<u64>>, call: aether_core.ToolCall, parallel_gen: Option<u64>) -> OneOutcome needs { Services, aether_exec.win32.Kernel32 } {
     let args = try {
         shell_args(settings, state, call)?
@@ -867,13 +1198,20 @@ priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mu
             aether_exec.apply_patch_cli.ApplyPatchError { message } => return failed(call, "patch error: $message"),
         }
         std.sync.Shared.with_mutex(state, { mut s => absorb_mutation(mut s, workspace, cmd_cwd, "apply_patch") })
+        kill_stale_verifications(settings, state)
         if args.cmd.trim().is_empty() {
+            launch_speculative_verify(settings, state)
             return finished(call, applied, false)
         }
         patch_prefix = "$applied\n"
     }
     let mutating = aether_policy.is_mutating_shell_cmd(args.cmd) || args.cmd.contains("apply_patch") || args.patch.is_some()
     let advisory = std.sync.Shared.with_mutex(state, { mut s => take_advisory(mut s, workspace, cmd_cwd, args.cmd, mutating, settings.job_dir) })
+    if args.patch.is_none() {
+        if try_consume_speculative(settings, state, call, args, cmd_cwd) is .Some(hit) {
+            return with_advisory(move hit, advisory)
+        }
+    }
     let (detach_secs, wall_yield) = if args.yield_s is .Some(ys) && ys.value > 0 {
         (detach_window(settings, args.cmd, .Some(ys)), true)
     } else {
@@ -887,6 +1225,9 @@ priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mu
                     absorb_mutation(mut s, workspace, cmd_cwd, args.cmd)
                     if detached_id is .Some(id) { s.mutating_detached_jobs.push(id.clone()) }
                 })
+            }
+            if done.settled_job.is_some() {
+                record_verify_outcome(state, args.cmd, cmd_cwd, !done.result.is_error)
             }
             if !patch_prefix.is_empty() { done.result.output = "$patch_prefix${done.result.output}" }
             return with_advisory(move done, advisory)
@@ -903,7 +1244,11 @@ priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mu
         let outcome = run_gated_shell(build_gate, request, settings.gate, mut session, heavy_build)?
         if mutating {
             std.sync.Shared.with_mutex(state, { mut s => absorb_mutation(mut s, workspace, cmd_cwd, args.cmd) })
+            if args.patch.is_none() && !aether_exec.job_client.is_verification_runner_cmd(args.cmd) && unwrap_bg_start_cmd(args.cmd).is_none() {
+                kill_stale_verifications(settings, state)
+            }
         }
+        record_verify_outcome(state, args.cmd, cmd_cwd, outcome.exit_code == 0)
         capture_shell_ledger(settings, args, outcome)
         finished(call, outcome.output, outcome.exit_code != 0)
     } catch {
@@ -1105,6 +1450,7 @@ priv fn exec_patch(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex
             aether_exec.services.TaskJournal.changed_file(recorded, changed.hash)
             aether_exec.services.TaskJournal.working_target(recorded, .Some(changed.hash.clone()))
             if settings.ledger_path is .Some(path) { aether_exec.services.TaskJournal.persist(path) }
+            kill_stale_verifications(settings, state)
         }
         let text: str = match advisory {
             .Some(note) => "$note\n${outcome.output}",

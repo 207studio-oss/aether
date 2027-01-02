@@ -896,7 +896,7 @@ test "a detached call reports its job through the outcome and the resolver" {
             }
             assert out.result.output.starts_with("[async job=$job ")
             assert !out.result.output.contains(" log=")
-            assert out.result.output.contains("auto-notifies on next turn")
+            assert out.result.output.contains("auto-notifies on completion")
             assert exec.detach_after_for(call("d2", "sh", "{\"cmd\":\"bg status x\",\"detach_after_s\":1}")?) == .None
             assert exec.detach_after_for(sh("d3", "echo")?) == .None
             exec.set_default_detach_after(.Some(9))
