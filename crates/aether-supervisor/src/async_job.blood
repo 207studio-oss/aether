@@ -124,7 +124,44 @@ priv fn supervise_job(launch: aether_exec.supervisor.SpawnSpec, log_raw: i32, wa
     }
 }
 
-priv fn run_job_group(launch: aether_exec.supervisor.SpawnSpec, log_raw: i32) -> aether_exec.supervisor.Verdict
+priv fn release_build_lock(move fd: std.os.Fd) needs { std.sys.Fs } {
+    match try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn supervise_job_with_build_lock(lock_path: str, launch: aether_exec.supervisor.SpawnSpec, log_raw: i32, watch_fd: i32) -> aether_exec.supervisor.Verdict
+    needs { RunnerEffects }
+    fails { aether_exec.shell.ShellError }
+{
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreate)
+    let .Ok(fd) = move opened else {
+        return supervise_job(launch, log_raw, watch_fd)?
+    }
+    defer release_build_lock(move fd)
+    let started: u64 = std.sys.Clock.now()
+    loop {
+        let locked: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)
+        match locked {
+            .Ok(_) => break,
+            .Err(err) => {
+                if !(err.kind is std.sys.IoKind.WouldBlock) { break }
+            },
+        }
+        let cancelled: bool = try { std.os.Libc.poll(mut std.os.poll_batch(watch_fd, POLL_READABLE), std.ffi.CNfds.from_u64(1), 25)? > 0 } catch {
+            std.os.Errno { code } => code != std.os.EINTR,
+        }
+        if cancelled { return .Cancelled(.NoSubprocess) }
+        if launch.timeout_ms > 0 && elapsed_since(started) >= launch.timeout_ms {
+            return .TimedOut
+        }
+    }
+    supervise_job(launch, log_raw, watch_fd)?
+}
+
+priv fn run_job_group(job_dir: str, gate_build: bool, launch: aether_exec.supervisor.SpawnSpec, log_raw: i32) -> aether_exec.supervisor.Verdict
     needs { RunnerEffects }
     fails { aether_exec.shell.ShellError }
 {
@@ -133,7 +170,11 @@ priv fn run_job_group(launch: aether_exec.supervisor.SpawnSpec, log_raw: i32) ->
     }
     let watch_fd: Option<i32> = if std.sys.Signals.poll_fd(signals) is .Some(fd) { .Some(fd.raw_fd()) } else { .None }
     let ran: Result<aether_exec.supervisor.Verdict, aether_exec.shell.ShellError> = if watch_fd is .Some(fd) {
-        try supervise_job(launch, log_raw, fd)
+        if gate_build {
+            try supervise_job_with_build_lock(std.path.join(job_dir, ".build.lock"), launch, log_raw, fd)
+        } else {
+            try supervise_job(launch, log_raw, fd)
+        }
     } else {
         .Err(aether_exec.shell.ShellError.Io("signal watcher has no pollable descriptor"))
     }
@@ -164,7 +205,8 @@ priv fn run_planned_job(job_dir: str, spec: aether_exec.job_client.AsyncJobSpec,
     }
     let log_raw: i32 = std.os.into_raw(move log_fd)
     defer aether_exec.spawn.close_fd(log_raw)
-    run_job_group(plan.spec, log_raw)?
+    let gate_build = aether_exec.shell.detect_linux_cgroup_cpus() == .Some(1) && aether_exec.executor.is_heavy_build_cmd(spec.cmd)
+    run_job_group(job_dir, gate_build, plan.spec, log_raw)?
 }
 
 priv struct JobExit {

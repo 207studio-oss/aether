@@ -419,3 +419,39 @@ test "job retention tolerates concurrent pruners without counting a deletion twi
         }
     }
 }
+
+test "gated build runner serializes on flock and honors timeout while queued" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, aether_exec.services.Seatbelt.Off } {
+        let root = std.r#test.TempDir.with_prefix("aesup-lock")?
+        defer std.r#test.TempDir.close(move root)?
+        let ws = root.join("ws")?
+        let jobs = root.join("jobs")?
+        std.sys.Fs.make_dir_all(ws)?
+        std.sys.Fs.make_dir_all(jobs)?
+        let lock_path = std.path.join(jobs, ".build.lock")
+        let log_path = std.path.join(jobs, "j-lock.log")
+        let log_fd = std.sys.Fs.open(log_path, std.sys.OpenHow.ReadWriteCreateTrunc)?
+        let log_raw = std.os.into_raw(move log_fd)
+        defer aether_exec.spawn.close_fd(log_raw)
+        let spec = aether_exec.supervisor.SpawnSpec {
+            program: "/bin/sh",
+            args: ["-c", "printf LOCK_OK"],
+            cwd: ws.clone(),
+            env: [],
+            timeout_ms: 150,
+            cancel_grace_ms: 200,
+            drain_grace_ms: 200,
+        }
+        {
+            let holder = std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreate)?
+            defer release_build_lock(move holder)
+            std.sys.Fs.lock(holder, std.os.FlockMode.ExclusiveNonBlocking)?
+            let timed = run_job_group(jobs, true, spec.clone(), log_raw)?
+            assert timed is .TimedOut
+        }
+        let ok = run_job_group(jobs, true, spec, log_raw)?
+        assert ok is .Exited { code: 0, .. }
+        assert std.sys.Fs.read_text(log_path)? == "LOCK_OK"
+    }
+}
