@@ -505,5 +505,10 @@ test "git grep large output compacts by file and reports clean zero matches" {
         assert out_go.contains("# go.flipt.io/flipt/internal/tracing")
         assert out_go.contains("go: updates to go.mod needed")
         assert out_go.contains("missing go.sum entry")
+        let piped_grep_chars = dynamic_fold_limits("git grep -n foo | head -200", FoldBudget { headroom_tokens: 150000, batch_calls: 1 }).0
+        assert piped_grep_chars == 15000
+        let raw_grp = "internal/storage/sql/common/rule.go:10:func a()\ninternal/storage/sql/common/rule.go:20:func b()\ninternal/storage/sql/common/rule.go:30:func c()\nother/file.go:5:single"
+        let grouped = compact_shell_output("git grep -n func | head -20", std.bytes.of_str(raw_grp), 0)
+        assert grouped == "internal/storage/sql/common/rule.go:\n  10:func a()\n  20:func b()\n  30:func c()\nother/file.go:5:single"
     }
 }

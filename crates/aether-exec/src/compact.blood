@@ -34,7 +34,7 @@ pub fn dynamic_fold_limits(cmd: str, budget: FoldBudget) -> (u64, u64) {
         return (chars, lines)
     }
     let target_chars = per_call_tokens / 4
-    let chars = std.num.min(std.num.max(target_chars, 6000), 24000)
+    let chars = std.num.min(std.num.max(target_chars, 6000), 15000)
     let lines = std.num.max(chars / 50, 140)
     (chars, lines)
 }
@@ -143,9 +143,16 @@ priv fn is_noisy_bin(bin: str) -> bool {
 priv fn is_file_read_command(cmd: str) -> bool {
     let saw_read = false
     let segment_start = true
+    let in_pipe_tail = false
     for raw_tok in std.text.split_whitespace(cmd) {
+        if raw_tok == "|" {
+            segment_start = true
+            in_pipe_tail = true
+            continue
+        }
         if is_operator(raw_tok) {
             segment_start = true
+            in_pipe_tail = false
             continue
         }
         let bin = basename_token(strip_openers(raw_tok))
@@ -153,10 +160,16 @@ priv fn is_file_read_command(cmd: str) -> bool {
             if is_assignment(bin) { continue }
             if is_env_wrapper(bin) { continue }
             if is_noisy_bin(bin) { return false }
-            if is_file_read_bin(bin) { saw_read = true }
+            if !in_pipe_tail && is_file_read_bin(bin) { saw_read = true }
             segment_start = false
         }
-        if raw_tok.ends_with(";") || raw_tok.ends_with("|") { segment_start = true }
+        if raw_tok.ends_with("|") {
+            segment_start = true
+            in_pipe_tail = true
+        } else if raw_tok.ends_with(";") {
+            segment_start = true
+            in_pipe_tail = false
+        }
     }
     saw_read
 }
@@ -357,7 +370,63 @@ pub fn compact_shell_output_with_budget(cmd: str, raw: [u8], exit_code: i32, cap
     }
     let char_limit = if has_char_env { fold_char_limit() } else { dyn_chars }
     let line_limit = if has_line_env { fold_line_limit() } else { dyn_lines }
-    fold_output_with_limits(raw, is_exact_audit_command(trimmed), char_limit, line_limit, capped)
+    let formatted = fold_output_with_limits(raw, is_exact_audit_command(trimmed), char_limit, line_limit, capped)
+    if trimmed.contains("grep") || trimmed.contains("rg ") || trimmed.starts_with("rg ") {
+        return group_grep_headings(formatted)
+    }
+    formatted
+}
+
+priv fn grep_line_parts(line: str, mut file: str, mut rest: str) -> bool {
+    let first = line.find(":") catch { std.NotFound { .. } => return false }
+    if first == 0 { return false }
+    let head = line[0..first].clone()
+    if !looks_like_rel_path(head) { return false }
+    let second = line.find_from(":", first + 1) catch { std.NotFound { .. } => return false }
+    let lno = line[first + 1..second].clone()
+    if lno.is_empty() || !all_digits(lno) { return false }
+    file = head
+    rest = line[first + 1..].clone()
+    true
+}
+
+pub fn group_grep_headings(text: str) -> str {
+    let lines = text.lines()
+    if lines.len() < 3 { return text.clone() }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let grouped_any = false
+    while i < lines.len() {
+        let f0: str = ""
+        let r0: str = ""
+        if !grep_line_parts(lines[i], mut f0, mut r0) {
+            out.push(lines[i].clone())
+            i += 1
+            continue
+        }
+        let j = i + 1
+        let rests: Vec<str> = [r0]
+        while j < lines.len() {
+            let fj: str = ""
+            let rj: str = ""
+            if grep_line_parts(lines[j], mut fj, mut rj) && fj == f0 {
+                rests.push(rj)
+                j += 1
+            } else {
+                break
+            }
+        }
+        if rests.len() >= 3 {
+            grouped_any = true
+            out.push("$f0:")
+            for r in rests { out.push("  $r") }
+        } else {
+            for k in i..j { out.push(lines[k].clone()) }
+        }
+        i = j
+    }
+    if !grouped_any { return text.clone() }
+    std.text.join(out, "\n")
 }
 
 pub fn fold_output_lossless(raw: [u8]) -> str needs { aether_exec.PrivateTemp } {
