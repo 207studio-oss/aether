@@ -1,9 +1,6 @@
 namespace aether_wire
 
 priv const MAX_RETRY_WAIT_SECS: i64 = 600
-priv const DEFAULT_STREAM_IDLE_SECS: i64 = 300
-priv const MAX_ERROR_BODY_BYTES: u64 = 65_536
-priv const MAX_RESPONSE_BYTES: u64 = 268_435_456
 priv const STREAM_READ_BYTES: u64 = 16_384
 priv const DEFAULT_CONNECT_SECS: i64 = 30
 priv const AUTH_QUARANTINE_SECS: i64 = 900
@@ -16,7 +13,7 @@ pub struct WireTimeouts {
 
 pub fn WireTimeouts.default() -> WireTimeouts {
     WireTimeouts {
-        stream_idle_timeout: .Some(std.time.seconds(DEFAULT_STREAM_IDLE_SECS)),
+        stream_idle_timeout: .None,
         connect_timeout: .Some(std.time.seconds(DEFAULT_CONNECT_SECS)),
     }
 }
@@ -355,7 +352,7 @@ priv fn build_request(
     try {
         let request = http.ClientRequest.post(endpoint)
             .with_timeout(timeout)
-            .with_max_response_bytes(MAX_RESPONSE_BYTES)
+            .with_max_response_bytes(std.u64.MAX)
             .with_json_body(encoded)
         request = request.with_header("content-type", "application/json")?
         request = request.with_header(auth.header_name, auth.header_value.expose())?
@@ -464,10 +461,8 @@ priv fn read_error_body(mut handle: http.BodyHandle, idle: Option<std.time.Durat
         }
         match read {
             .Ok(chunk) => {
-                let room = MAX_ERROR_BODY_BYTES - collected.len()
-                let take = if chunk.data.len() < room { chunk.data.len() } else { room }
-                collected.push_bytes(chunk.data.view_of()[0..take])
-                if chunk.done || collected.len() >= MAX_ERROR_BODY_BYTES { break }
+                collected.push_bytes(chunk.data.view_of())
+                if chunk.done { break }
             },
             .Err(error) => {
                 if transport_failure(error, idle) is .Some(terminal) { fail terminal }

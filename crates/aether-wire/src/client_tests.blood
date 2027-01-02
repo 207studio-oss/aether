@@ -466,7 +466,8 @@ test "wire_client_ttfb_hang_times_out_or_cancels_and_anthropic_default_tracks_mo
             provide { TestAccounts(.OpenAiChat, base, move pool), http.Client.Reactor(test_local_config()) } {
                 assert aether_wire.anthropic.anthropic_default_max_tokens("claude-3-haiku-20240307") == 4_096
                 assert aether_wire.anthropic.anthropic_default_max_tokens("claude-3-5-haiku-20241022") == 8_192
-                assert aether_wire.anthropic.anthropic_default_max_tokens("claude-sonnet-5-5") == 16_384
+                assert aether_wire.anthropic.anthropic_default_max_tokens("claude-opus-4-20250514") == 32_000
+                assert aether_wire.anthropic.anthropic_default_max_tokens("claude-sonnet-5-5") == 64_000
                 assert test_at(aether_wire.anthropic.build_body(test_req(.Some(64_000))), "max_tokens").as_u64() == .Some(64_000)
 
                 let messages: Vec<aether_core.Message> = [aether_core.Message.user_text("hi")]

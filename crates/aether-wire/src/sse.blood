@@ -1,8 +1,5 @@
 namespace aether_wire
 
-priv const MAX_SSE_LINE_BYTES: u64 = 2 * 1024 * 1024
-priv const MAX_SSE_FRAME_BYTES: u64 = 4 * 1024 * 1024
-
 @derive(Eq)
 pub struct SseFrame {
     pub event: Option<str> = .None,
@@ -15,32 +12,62 @@ pub struct SseDecoder {
     pending_event: Option<str>,
     pending_data: Vec<str>,
     pending_bytes: u64,
+    max_line_bytes: Option<u64>,
+    max_frame_bytes: Option<u64>,
 }
 
 pub fn SseDecoder.new() -> SseDecoder {
-    SseDecoder { buf: std.bytes.Bytes.new(), scan_offset: 0, pending_event: .None, pending_data: [], pending_bytes: 0 }
+    SseDecoder.with_limits(.None, .None)
+}
+
+pub fn SseDecoder.with_limits(max_line_bytes: Option<u64>, max_frame_bytes: Option<u64>) -> SseDecoder {
+    SseDecoder {
+        buf: std.bytes.Bytes.new(),
+        scan_offset: 0,
+        pending_event: .None,
+        pending_data: [],
+        pending_bytes: 0,
+        max_line_bytes,
+        max_frame_bytes,
+    }
+}
+
+priv fn check_line_limit(limit: Option<u64>, len: u64) fails { WireError } {
+    if limit is .Some(max) && len > max { fail WireError.FrameTooLarge }
 }
 
 pub fn SseDecoder.push(mut d: SseDecoder, chunk: [u8]) -> Vec<SseFrame> fails { WireError } {
-    if std.u64.saturating_add(d.buf.len(), chunk.len()) > MAX_SSE_LINE_BYTES { fail WireError.FrameTooLarge }
-    d.buf.push_bytes(chunk)
-    let data = std.mem.replace(mut d.buf, std.bytes.Bytes.new())
-    let view = data.view_of()
     let out: Vec<SseFrame> = []
-    let start: u64 = 0
-    for i in d.scan_offset..view.len() {
-        if view[i] != '\n' { continue }
-        let end = if i > start && view[i - 1] == '\r' { i - 1 } else { i }
-        let line = decode_line(view[start..end])?
-        start = i + 1
+    let pos: u64 = 0
+    for i in 0..chunk.len() {
+        if chunk[i] != '\n' { continue }
+        let piece_len = i - pos
+        let line_len = std.u64.saturating_add(d.buf.len(), piece_len)
+        check_line_limit(d.max_line_bytes, line_len)?
+        let line: str = if d.buf.is_empty() {
+            let end = if i > pos && chunk[i - 1] == '\r' { i - 1 } else { i }
+            decode_line(chunk[pos..end])?
+        } else {
+            d.buf.push_bytes(chunk[pos..i])
+            let data = std.mem.replace(mut d.buf, std.bytes.Bytes.new())
+            d.scan_offset = 0
+            let view = data.view_of()
+            let end = if !view.is_empty() && view[view.len() - 1] == '\r' { view.len() - 1 } else { view.len() }
+            decode_line(view[0..end])?
+        }
+        pos = i + 1
         if line.is_empty() {
             if flush_sse_frame(mut d) is .Some(frame) { out.push(frame) }
             continue
         }
         accept_sse_line(mut d, line)?
     }
-    d.buf.push_bytes(view[start..view.len()])
-    d.scan_offset = d.buf.len()
+    if pos < chunk.len() {
+        let rem = chunk.len() - pos
+        check_line_limit(d.max_line_bytes, std.u64.saturating_add(d.buf.len(), rem))?
+        d.buf.push_bytes(chunk[pos..chunk.len()])
+        d.scan_offset = d.buf.len()
+    }
     out
 }
 
@@ -76,7 +103,7 @@ priv fn accept_sse_line(mut d: SseDecoder, line: str) fails { WireError } {
         let from: u64 = if line.starts_with("data: ") { 6 } else { 5 }
         let value = line[from..line.len()]
         d.pending_bytes = std.u64.saturating_add(d.pending_bytes, value.len())
-        if d.pending_bytes > MAX_SSE_FRAME_BYTES { fail WireError.FrameTooLarge }
+        if d.max_frame_bytes is .Some(max) && d.pending_bytes > max { fail WireError.FrameTooLarge }
         d.pending_data.push(value.clone())
     }
 }

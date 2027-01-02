@@ -22,7 +22,7 @@ test "sse_decoder_handles_split_chunks_crlf_and_multiline_data" {
     assert frames[1].data == "[DONE]"
 }
 
-test "sse_decoder_rejects_invalid_utf8_and_oversized_lines" {
+test "sse_decoder_handles_large_lines_by_default_and_enforces_explicit_limits" {
     let dec = SseDecoder.new()
     let bad = std.bytes.Bytes.new()
     bad.push_str("data: ")
@@ -31,8 +31,26 @@ test "sse_decoder_rejects_invalid_utf8_and_oversized_lines" {
     let first = try dec.push(bad.view_of())
     assert first is .Err(WireError.InvalidUtf8)
 
-    let dec2 = SseDecoder.new()
-    let big: Vec<u8> = Vec.filled(3 * 1024 * 1024, 'a')
-    let second = try dec2.push(big.view_of())
-    assert second is .Err(WireError.FrameTooLarge)
+    let unbounded = SseDecoder.new()
+    let large = std.bytes.Bytes.new()
+    large.push_str("data: ")
+    let payload: Vec<u8> = Vec.filled(3 * 1024 * 1024, 'a')
+    large.push_bytes(payload.view_of())
+    large.push_str("\n\n")
+    let frames = unbounded.push(large.view_of())?
+    assert frames.len() == 1
+    assert frames[0].data.len() == 3 * 1024 * 1024
+
+    let bounded = SseDecoder.with_limits(.Some(32), .Some(48))
+    let multi = std.bytes.of_str("data: short1\n\ndata: short2\n\ndata: short3\n\n")
+    let ok_frames = bounded.push(multi.view_of())?
+    assert ok_frames.len() == 3
+
+    let too_long: Vec<u8> = Vec.filled(40, 'a')
+    let over_line = try bounded.push(too_long.view_of())
+    assert over_line is .Err(WireError.FrameTooLarge)
+
+    let bounded_frame = SseDecoder.with_limits(.Some(64), .Some(16))
+    let over_frame = try bounded_frame.push(std.bytes.of_str("data: 1234567890\ndata: 1234567890\n\n").view_of())
+    assert over_frame is .Err(WireError.FrameTooLarge)
 }

@@ -1,6 +1,6 @@
 namespace aether_wire.anthropic
 
-pub const ANTHROPIC_REQUIRED_DEFAULT_MAX_TOKENS: u32 = 16_384
+pub const ANTHROPIC_REQUIRED_DEFAULT_MAX_TOKENS: u32 = 64_000
 
 pub fn anthropic_default_max_tokens(model: str) -> u32 {
     let lower = std.text.ascii_lower_str(model)
@@ -10,6 +10,11 @@ pub fn anthropic_default_max_tokens(model: str) -> u32 {
         || lower.contains("claude-3-opus")
         || lower.contains("claude-3-sonnet") {
         4_096
+    } else if lower.contains("claude-opus-4-20250514")
+        || lower.contains("claude-opus-4-1")
+        || lower.contains("claude-opus-4.1")
+        || lower == "claude-opus-4-0" {
+        32_000
     } else {
         aether_wire.anthropic.ANTHROPIC_REQUIRED_DEFAULT_MAX_TOKENS
     }
