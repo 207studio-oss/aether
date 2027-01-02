@@ -731,7 +731,25 @@ priv fn finished_job(jobs: str, id: str) needs { std.sys.Fs } fails { aether_exe
     aether_exec.job_client.save_job_record(jobs, id, record)?
 }
 
-test "hosted delegate enforces read-only policy hides delegate in subagent and rolls up usage" {
+priv fn json_field_encoded(raw_http: str, key: str) -> str {
+    let body = if (try raw_http.find("\r\n\r\n")) is .Ok(pos) { raw_http[pos + 4..raw_http.len()].clone() } else { raw_http.clone() }
+    let parsed = try std.json.Value.parse(body)
+    let .Ok(obj) = parsed else { return "" }
+    let .Some(val) = obj.get_view(key) else { return "" }
+    val.encode()
+}
+
+priv fn json_message_encoded(raw_http: str, idx: u64) -> str {
+    let body = if (try raw_http.find("\r\n\r\n")) is .Ok(pos) { raw_http[pos + 4..raw_http.len()].clone() } else { raw_http.clone() }
+    let parsed = try std.json.Value.parse(body)
+    let .Ok(obj) = parsed else { return "" }
+    let .Some(msgs) = obj.get_view("messages") else { return "" }
+    let .List { items } = msgs else { return "" }
+    if idx >= items.len() { return "" }
+    items[idx].encode()
+}
+
+test "hosted delegate forks warm prefix enforces read-only blocks nested delegate and rolls up usage" {
     provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
         let temp = std.r#test.TempDir.with_prefix("agent-live-delegate-ro")?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -739,11 +757,14 @@ test "hosted delegate enforces read-only policy hides delegate in subagent and r
         std.sys.write_text(std.path.join(fx.workspace, "note.txt"), "secret-value")?
         let replies: Vec<Reply> = [
             calls("d1", "delegate", "{\"task\":\"INSPECT_RO read note.txt and try writing\",\"read_only\":true}"),
-            when_req("INSPECT_RO", calls("s1", "patch", "{\"op\":\"write\",\"path\":\"blocked.txt\",\"content\":\"nope\"}")),
+            when_req("INSPECT_RO", two_calls(
+                "s1", "patch", "{\"op\":\"write\",\"path\":\"blocked.txt\",\"content\":\"nope\"}",
+                "s2", "delegate", "{\"task\":\"nested\"}",
+            )),
             when_req("INSPECT_RO", says_with_usage("ro-findings", 1000, 200, 600, 80)),
             says_with_usage("coord-done", 500, 100, 200, 30),
         ]
-        let .Some(seen) = run_plan(fx, Plan { prompt: "explore", replies, keys: ["key-a"], checks: [], enable_delegate: true })? else {
+        let .Some(seen) = run_plan(fx, Plan { prompt: "explore-parent-prefix", replies, keys: ["key-a"], checks: [], enable_delegate: true })? else {
             assert false
             return
         }
@@ -753,9 +774,12 @@ test "hosted delegate enforces read-only policy hides delegate in subagent and r
         assert seen.requests.len() == 4
         assert seen.requests[0].contains("\"name\":\"delegate\"")
         assert seen.requests[0].contains("Parallel subagents:")
-        assert !seen.requests[1].contains("\"name\":\"delegate\"")
-        assert !seen.requests[1].contains("Parallel subagents:")
+        assert json_field_encoded(seen.requests[1], "tools") == json_field_encoded(seen.requests[0], "tools")
+        assert json_message_encoded(seen.requests[1], 0) == json_message_encoded(seen.requests[0], 0)
+        assert json_message_encoded(seen.requests[1], 1) == json_message_encoded(seen.requests[0], 1)
+        assert seen.requests[1].contains("explore-parent-prefix")
         assert seen.requests[2].contains("read-only mutation denied")
+        assert seen.requests[2].contains("delegate unavailable inside subagent")
         assert seen.requests[3].contains("[delegate ok turns=2")
         assert seen.requests[3].contains("ro-findings")
         assert seen.usage.input_tokens == 700
@@ -793,6 +817,14 @@ test "hosted parallel delegates write disjoint files concurrently without false 
         assert std.sys.Fs.read_text(std.path.join(fx.workspace, "a.txt"))? == "alpha"
         assert std.sys.Fs.read_text(std.path.join(fx.workspace, "b.txt"))? == "beta"
         assert seen.requests.len() == 6
+        let p_tools = json_field_encoded(seen.requests[0], "tools")
+        let p_sys = json_message_encoded(seen.requests[0], 0)
+        let p_usr = json_message_encoded(seen.requests[0], 1)
+        for r_idx in 1..5 {
+            assert json_field_encoded(seen.requests[r_idx], "tools") == p_tools
+            assert json_message_encoded(seen.requests[r_idx], 0) == p_sys
+            assert json_message_encoded(seen.requests[r_idx], 1) == p_usr
+        }
         assert seen.requests[5].contains("wrote-a")
         assert seen.requests[5].contains("wrote-b")
         assert seen.usage.output_tokens == 200

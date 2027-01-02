@@ -96,6 +96,7 @@ pub struct AgentConfig {
     pub compaction_threshold_tokens: Option<u64> = .None
     pub compaction: aether_core.CompactionPolicy = aether_core.CompactionPolicy {}
     pub cache_ttl: Option<str> = .None
+    pub cache_key_task_id: Option<str> = .None
 }
 
 @derive(std.Eq)
@@ -706,6 +707,11 @@ priv fn drain_stream(stream: u64, model: str, mut out: StreamedStep) -> StreamEn
     }
 }
 
+pub fn prompt_cache_key_for(task_id: str, override_task_id: Option<str>, epoch: u64) -> str {
+    let task = override_task_id ?? task_id.clone()
+    "aether:$task:e$epoch"
+}
+
 priv fn stream_step(mut a: AgentLoop, st: TurnState, cfg: AgentConfig, step: StepContext, move initial: aether_core.AssembledContext) -> StreamedStep needs { Wire, Session, Tools, Frontend, std.sys.Random } fails { TurnError } {
     let assembled = initial
     let emergency_compacted = false
@@ -721,9 +727,7 @@ priv fn stream_step(mut a: AgentLoop, st: TurnState, cfg: AgentConfig, step: Ste
             fail TurnError { message: TURN_CANCELLED_ERR }
         }
         let out = empty_step(assembled.estimated_tokens)
-        let task = a.identity.task_id.clone()
-        let epoch = assembled.compact_epoch
-        let cache_key = "aether:$task:e$epoch"
+        let cache_key = prompt_cache_key_for(a.identity.task_id, cfg.cache_key_task_id, assembled.compact_epoch)
         a.kv_cache_monitor.begin_request(aether_agent.kv_cache.PromptShape.from_request(step.provider, step.model, .Some(cache_key.clone()), assembled.system_prompt, st.tools, assembled.messages))
         let request = aether_wire.CompletionRequest {
             model: step.model.clone(),
@@ -1136,7 +1140,11 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streame
                     .Err(msg) => parse_errs.push(.Some(msg)),
                 }
             }
-            let outcomes: Vec<DelegateOutcome> = if valid_reqs.is_empty() { [] } else { Tools.run_delegates(move valid_reqs, cfg, a.effort_mode) }
+            let delegate_cfg = cfg.clone()
+            if delegate_cfg.cache_key_task_id.is_none() {
+                delegate_cfg.cache_key_task_id = .Some(a.identity.task_id.clone())
+            }
+            let outcomes: Vec<DelegateOutcome> = if valid_reqs.is_empty() { [] } else { Tools.run_delegates(move valid_reqs, delegate_cfg, a.effort_mode) }
             let out_at: u64 = 0
             for k in idx..end {
                 let call = streamed.tool_calls[k]

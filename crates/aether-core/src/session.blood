@@ -340,6 +340,23 @@ pub fn SessionTree.in_memory(session_id: str) -> SessionTree {
     }
 }
 
+pub fn SessionTree.fork_in_memory(t: SessionTree, new_id: str) -> SessionTree {
+    SessionTree {
+        id: new_id.clone(),
+        journal: Journal.at(""),
+        read_only: false,
+        nodes: t.nodes.clone(),
+        index: t.index.clone(),
+        order: t.order.clone(),
+        children: t.children.clone(),
+        labels: t.labels.clone(),
+        head: t.head.clone(),
+        epoch: t.epoch,
+        epoch_masks: t.epoch_masks.clone(),
+        pending_mask_indices: t.pending_mask_indices.clone(),
+    }
+}
+
 priv fn session_file(sessions_dir: str, session_id: str) -> str {
     std.path.join_in(std.path.host_flavor(), sessions_dir, "$session_id.jsonl")
 }

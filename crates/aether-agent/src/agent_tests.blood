@@ -718,4 +718,6 @@ test "ingest_completed_jobs collapses stale pre-mutation verification failures" 
     assert fresh_failed
     assert st.last_verify_failed
     assert fresh_msg.contains("real failure detail")
+    assert prompt_cache_key_for("sub-1", .Some("parent-task"), 2) == "aether:parent-task:e2"
+    assert prompt_cache_key_for("parent-task", .None, 2) == "aether:parent-task:e2"
 }

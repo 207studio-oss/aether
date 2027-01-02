@@ -274,3 +274,24 @@ test "journals and ledgers carrying removed keys still load" {
         assert state.next_action == "n" && state.revision == 4
     }
 }
+
+test "fork_in_memory clones exact prefix without touching parent journal" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("fork-tree")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (parent, lock) = SessionTree.open_or_create(dir.path(), "parent")?
+        defer SessionWriteLock.release(move lock)
+        let _ = parent.append_message(Message.user_text("parent-prompt"))?
+        let _ = parent.append_message(Message.assistant_text("parent-reply"))?
+        let journal_before: str = std.sys.Fs.read_text(dir.join("parent.jsonl")?)?
+
+        let forked: SessionTree = parent.fork_in_memory("sub-1")
+        assert forked.node_count() == parent.node_count()
+        assert assembled(forked).messages == assembled(parent).messages
+        let _ = forked.append_message(Message.user_text("worker-only"))?
+        assert forked.node_count() == parent.node_count() + 1
+        assert parent.node_count() == 2
+        let journal_after: str = std.sys.Fs.read_text(dir.join("parent.jsonl")?)?
+        assert journal_after == journal_before
+    }
+}
