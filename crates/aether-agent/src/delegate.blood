@@ -103,7 +103,7 @@ pub fn build_subagent_prompt(req: DelegateRequest) -> str {
     }
     if !req.write_paths.is_empty() {
         let owned = std.text.join(req.write_paths, ", ")
-        return "[subagent: scoped writer | owned write_paths: $owned]\nYou inherit the conversation above (do not re-read files already shown; do not call delegate). Edit ONLY the owned paths above (you may read other files and run targeted checks/tests). Return a concise summary of exact edits and observed test results.\n\nTask:\n${req.task}"
+        return "[subagent: scoped writer | owned write_paths: $owned]\nYou inherit the conversation above (do not re-read files already shown; do not call delegate). Edit ONLY the owned paths above and format modified files; skip slow/shared test builds unless Task explicitly asks (the coordinator runs integrated verification after the wave). Return a concise summary of exact edits.\n\nTask:\n${req.task}"
     }
     "[subagent: worker]\nYou inherit the conversation above (do not re-read files already shown; do not call delegate). Complete the task directly and return a concise summary of exact edits and observed test results.\n\nTask:\n${req.task}"
 }
