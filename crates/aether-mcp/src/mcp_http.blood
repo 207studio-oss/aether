@@ -1,8 +1,6 @@
 namespace aether_mcp.mcp_bridge;
 
 pub const CONNECT_TIMEOUT_MS: u64 = 15000
-pub const REQUEST_TIMEOUT_MS: u64 = 300000
-pub const MAX_BODY_BYTES: u64 = 33554432
 
 pub struct McpPost {
     pub url: str,
@@ -49,11 +47,11 @@ priv fn live_request(post: McpPost) -> http.ClientRequest fails { McpTransportEr
         .with_json_body(post.body)
         .with_timeout(http.ClientTimeout {
             connect_ms: CONNECT_TIMEOUT_MS,
-            headers_ms: REQUEST_TIMEOUT_MS,
-            total_ms: REQUEST_TIMEOUT_MS,
-            idle_ms: REQUEST_TIMEOUT_MS,
+            headers_ms: 0,
+            total_ms: 0,
+            idle_ms: 0,
         })
-        .with_max_response_bytes(MAX_BODY_BYTES + 1)
+        .with_max_response_bytes(std.u64.MAX)
     for pair in post.headers {
         request = try {
             request.with_header(pair.0, pair.1)?
@@ -97,7 +95,7 @@ priv fn live_exchange(post: McpPost) -> McpReply needs { http.Client } fails { M
         for b in chunk.data {
             body.push(b)
         }
-        if body.len() > MAX_BODY_BYTES || chunk.done {
+        if chunk.done {
             break
         }
         if is_stream && post.want_id is .Some(id) && sse_reply_complete(body, id) {

@@ -7,7 +7,6 @@ priv const PROTOCOL_VERSION: str = "2025-06-18"
 priv const CLIENT_VERSION: str = "0.1.0"
 priv const SESSION_HEADER: str = "mcp-session-id"
 priv const PROTOCOL_HEADER: str = "mcp-protocol-version"
-priv const MAX_LIST_PAGES: u64 = 64
 priv const MAX_ERROR_CHARS: u64 = 1024
 priv const REDACTED: str = "[REDACTED]"
 
@@ -340,15 +339,11 @@ priv fn post_for(client: McpClient, body: str, want_id: Option<u64>) -> McpPost 
 }
 
 priv fn send(post: McpPost) -> McpReply needs { McpHttp } fails { Fail } {
-    let reply = try {
+    try {
         McpHttp.exchange(post)?
     } catch {
         McpTransportError { detail } => fail Fail.Failed { message: "transport error: $detail" },
     }
-    if reply.body.len() > MAX_BODY_BYTES {
-        fail Fail.Failed { message: "response body too large" }
-    }
-    reply
 }
 
 priv fn check_status(reply: McpReply) fails { Fail } {
@@ -405,7 +400,8 @@ priv fn connect(settings: Settings) -> McpClient needs { McpHttp } fails { Fail 
 priv fn client_tools(mut client: McpClient) -> Vec<std.json.Value> needs { McpHttp } fails { Fail } {
     let tools: Vec<std.json.Value> = []
     let cursor: Option<str> = .None
-    for _ in 0..MAX_LIST_PAGES {
+    let seen_cursors: Set<str> = Set.new()
+    loop {
         let params = match cursor {
             .Some(c) => "{\"cursor\":${aether_core.encode_str(c)}}",
             .None => "{}",
@@ -424,6 +420,7 @@ priv fn client_tools(mut client: McpClient) -> Vec<std.json.Value> needs { McpHt
         }
         cursor = .None
         if aether_mcp.str_member(result, "nextCursor") is .Some(next) && !next.is_empty() {
+            if !seen_cursors.insert(next.clone()) { break }
             cursor = .Some(next.clone())
         }
         if cursor.is_none() {

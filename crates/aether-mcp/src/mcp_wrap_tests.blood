@@ -217,8 +217,10 @@ test "mcp_config_always_loads_and_sets_fold_env" {
         let server = server_of(build_mcp_config(config_spec("auto", "workspace-write", 0))?)
         assert str_at(server, "command") == "/bin/aether"
         assert at_path(server, "alwaysLoad").as_bool() ?? false
-        assert str_at(server, "env.AETHER_FOLD_MAX_LINES") == "240"
-        assert str_at(server, "env.AETHER_FOLD_MAX_CHARS") == "16384"
+        assert server.get_view("env").is_some()
+        let env_obj = field(server, "env")
+        assert env_obj.get_view("AETHER_FOLD_MAX_LINES").is_none()
+        assert env_obj.get_view("AETHER_FOLD_MAX_CHARS").is_none()
         assert field(field(server, "env"), aether_supervisor.EXEC_STATUS_DIR_ENV).is_null()
         assert std.text.join(server_args(server), " ") == "mcp-tools --workspace /ws --sandbox auto --sandbox-policy workspace-write --sh-timeout 0"
         let timed = server_args(server_of(build_mcp_config(config_spec("none", "read-only", 90))?))
@@ -289,11 +291,9 @@ test "fold_env_respects_parent_values" {
     assert resolve_fold_env(.Some("250"), "1000") == "250"
 }
 
-test "wrap_claude_starts_mcp_tools_with_the_lean_diet_budget" {
-    assert FOLD_MAX_LINES_DEFAULT == "240"
-    assert FOLD_MAX_CHARS_DEFAULT == "16384"
-    assert resolve_fold_env(.None, FOLD_MAX_CHARS_DEFAULT) == "16384"
-    assert resolve_fold_env(.Some("49152"), FOLD_MAX_CHARS_DEFAULT) == "49152"
+test "wrap_claude_forwards_explicit_fold_env_only" {
+    assert resolve_fold_env(.None, "16384") == "16384"
+    assert resolve_fold_env(.Some("49152"), "16384") == "49152"
 }
 
 priv fn ev_init() -> str {
@@ -1323,7 +1323,6 @@ test "baton_switches_and_lines_are_bounded_and_exact" {
     assert exit_label("tool execution cancelled", true) == "error"
     assert bounded_lines("", 3) == "(none)"
     assert bounded_lines("a\nb\n\nc\nd\n", 3) == "a\nb\nc\n[... 1 more lines]"
-    assert tail_chars("abcdef", 3) == "...def"
     assert std.text.join(edited_paths("*** Add File: a.rs\n*** Move to: b.rs\n+++ b/c.rs\n+++ /dev/null\n+ plain"), ",") == "a.rs,b.rs,c.rs"
 }
 
@@ -1366,10 +1365,9 @@ test "baton_capsule_is_deterministic_bounded_and_carries_continuity" {
         assert first.contains("## WORKSPACE (git)\n$$ git status --short\n M src/parser.rs\n")
         assert first.contains("## FILES EDITED VIA EXEC PATCHES\n- src/parser.rs\n")
         assert first.contains("## LAST FAILURES (error lines)\n$$ cargo test -p demo  [exit=101]\nerror[E0425]")
+        assert first.contains("- [exit=0] ls dir_0\n")
         assert first.contains("- [exit=0] ls dir_29\n")
-        assert !first.contains("dir_17\n")
-        assert first.contains("## LAST ASSISTANT NOTE\n...")
-        assert first.len() < 7000
+        assert first.contains("## LAST ASSISTANT NOTE\nlong note ")
         assert !CLAUDE_WRAP_SYSTEM_PROMPT.contains("baton")
     }
 }

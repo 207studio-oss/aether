@@ -548,16 +548,6 @@ priv const EXEC_HEARTBEAT_MS: u64 = 15000
 priv const CMD_DISPLAY_MAX: u64 = 80
 priv const FAILURE_REASON_MAX: u64 = 300
 priv const BATON_GIT_TIMEOUT_NS: u64 = 10000000000
-priv const CAPSULE_COMMANDS_MAX: u64 = 12
-priv const CAPSULE_FILES_MAX: u64 = 40
-priv const CAPSULE_FAILURES_MAX: u64 = 3
-priv const CAPSULE_ERROR_LINES_MAX: u64 = 12
-priv const CAPSULE_GIT_LINES_MAX: u64 = 40
-priv const CAPSULE_CMD_MAX: u64 = 160
-priv const CAPSULE_LINE_MAX: u64 = 300
-priv const CAPSULE_NOTE_MAX: u64 = 1500
-priv const FOLD_MAX_LINES_DEFAULT: str = "240"
-priv const FOLD_MAX_CHARS_DEFAULT: str = "16384"
 priv const WINDOWS_CMDLINE_LIMIT: u64 = 32767
 priv const WINDOWS_CMD_SHIM_LIMIT: u64 = 8191
 
@@ -695,14 +685,12 @@ priv struct ProjectMcpConfig {
     servers: Map<str, std.json.Value>,
 }
 
-priv const MAX_PROJECT_MCP_BYTES: u64 = 1048576
-
 priv fn write_project_servers(mut w: std.json.Writer, workspace: str) -> bool needs { std.sys.Fs, WrapOutput } {
     let path = std.path.join_in(std.path.host_flavor(), workspace, ".mcp.json")
-    let data = std.sys.Fs.read_regular_bounded(path, MAX_PROJECT_MCP_BYTES) catch {
+    let data = std.sys.Fs.read(path) catch {
         std.sys.IoError { kind: .NotFound, .. } => return false,
         std.sys.IoError { kind, .. } => {
-            WrapOutput.err("[aether wrap-claude] warning: cannot read .mcp.json ($kind, limit 1 MiB), using Aether alone")
+            WrapOutput.err("[aether wrap-claude] warning: cannot read .mcp.json ($kind), using Aether alone")
             return false
         },
     }
@@ -752,8 +740,12 @@ priv fn build_mcp_config(spec: McpConfigSpec) -> str needs { std.sys.Env, std.sy
     if spec.status_dir is .Some(dir) {
         w.field_str(aether_supervisor.EXEC_STATUS_DIR_ENV, dir)
     }
-    w.field_str("AETHER_FOLD_MAX_CHARS", resolve_fold_env(std.sys.Env.var("AETHER_FOLD_MAX_CHARS"), FOLD_MAX_CHARS_DEFAULT))
-    w.field_str("AETHER_FOLD_MAX_LINES", resolve_fold_env(std.sys.Env.var("AETHER_FOLD_MAX_LINES"), FOLD_MAX_LINES_DEFAULT))
+    if std.sys.Env.var("AETHER_FOLD_MAX_CHARS") is .Some(v) && !v.trim().is_empty() {
+        w.field_str("AETHER_FOLD_MAX_CHARS", v.trim())
+    }
+    if std.sys.Env.var("AETHER_FOLD_MAX_LINES") is .Some(v) && !v.trim().is_empty() {
+        w.field_str("AETHER_FOLD_MAX_LINES", v.trim())
+    }
     if spec.job_dir is .Some(dir) {
         w.field_str(aether_exec.shell.AETHER_JOB_DIR_ENV, dir)
     }
@@ -871,13 +863,6 @@ priv fn progress_new(baton_threshold: Option<u64>) -> StreamProgress {
     }
 }
 
-priv fn push_bounded(mut queue: Vec<str>, move item: str, max: u64) {
-    queue.push(move item)
-    while queue.len() > max {
-        let _: Option<str> = try queue.remove(0)
-    }
-}
-
 priv fn exit_label(text: str, failed: bool) -> str {
     if text.starts_with("[exit=") {
         let end: u64 = 6
@@ -922,17 +907,8 @@ priv fn truncate_chars(text: str, max: u64) -> str {
     "$kept..."
 }
 
-priv fn tail_chars(text: str, max: u64) -> str {
-    let count = char_count(text)
-    if count <= max {
-        return text.clone()
-    }
-    let kept = text[byte_of_char(text, count - max)..].clone()
-    "...$kept"
-}
-
 priv fn capsule_command(raw: str) -> str {
-    truncate_chars(aether_mcp.collapse_whitespace(aether_core.redact_secrets(raw)), CAPSULE_CMD_MAX)
+    aether_mcp.collapse_whitespace(aether_core.redact_secrets(raw))
 }
 
 priv fn one_line_command(cmd: str) -> str {
@@ -980,19 +956,15 @@ priv fn failure_lines(text: str) -> Vec<str> {
         }
     }
     let out: Vec<str> = []
-    let total = picked.len()
-    for i in 0..total {
-        if total > CAPSULE_ERROR_LINES_MAX && i >= CAPSULE_ERROR_LINES_MAX - 1 && i + 1 != total {
-            continue
-        }
-        out.push(truncate_chars(aether_core.redact_secrets(picked[i].trim_end()), CAPSULE_LINE_MAX))
+    for line in picked {
+        out.push(aether_core.redact_secrets(line.trim_end()))
     }
     out
 }
 
 priv fn note_tool_use(mut notes: BatonNotes, id: str, raw_cmd: str) {
     for path in edited_paths(raw_cmd) {
-        if !notes.edited.contains(path) && notes.edited.len() < CAPSULE_FILES_MAX {
+        if !notes.edited.contains(path) {
             notes.edited.push(path.clone())
         }
     }
@@ -1006,7 +978,7 @@ priv fn note_result(mut notes: BatonNotes, id: Option<str>, text: str, failed: b
     let .Some(raw) = notes.pending.shift_remove(key) else { return }
     let label = exit_label(text, failed)
     let shown = capsule_command(raw)
-    push_bounded(mut notes.commands, "[$label] $shown", CAPSULE_COMMANDS_MAX)
+    notes.commands.push("[$label] $shown")
     if label == "exit=0" {
         return
     }
@@ -1015,7 +987,7 @@ priv fn note_result(mut notes: BatonNotes, id: Option<str>, text: str, failed: b
         block.push("\n")
         block.push(line)
     }
-    push_bounded(mut notes.failures, move block, CAPSULE_FAILURES_MAX)
+    notes.failures.push(move block)
 }
 
 priv fn note_text(mut notes: BatonNotes, text: str) {
@@ -2247,9 +2219,9 @@ priv fn git_snapshot(workspace: str) -> Option<str> needs { std.sys.Process } {
     let .Some(status) = git_output(workspace, owned_strs(["status", "--short"])) else { return .None }
     let stat = git_output(workspace, owned_strs(["diff", "--stat"])) ?? ""
     let log = git_output(workspace, owned_strs(["log", "-n", "3", "--oneline"])) ?? ""
-    let first = bounded_lines(status, CAPSULE_GIT_LINES_MAX)
-    let second = bounded_lines(stat, CAPSULE_GIT_LINES_MAX)
-    let third = bounded_lines(log, CAPSULE_GIT_LINES_MAX)
+    let first = if status.trim().is_empty() { "(none)" } else { status.trim().clone() }
+    let second = if stat.trim().is_empty() { "(none)" } else { stat.trim().clone() }
+    let third = if log.trim().is_empty() { "(none)" } else { log.trim().clone() }
     .Some("$$ git status --short\n$first\n$$ git diff --stat\n$second\n$$ git log -n 3 --oneline\n$third\n")
 }
 
@@ -2291,7 +2263,7 @@ priv fn render_baton_capsule(capsule: BatonCapsule, notes: BatonNotes) -> str {
         }
     }
     if !notes.last_text.is_empty() {
-        out.push("\n## LAST ASSISTANT NOTE\n${tail_chars(notes.last_text, CAPSULE_NOTE_MAX)}\n")
+        out.push("\n## LAST ASSISTANT NOTE\n${notes.last_text}\n")
     }
     out
 }
