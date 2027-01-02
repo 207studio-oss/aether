@@ -681,7 +681,7 @@ test "rpc_serve_handles_initialize_session_and_turn_over_piped_stdio" {
                 let r1: str = next_line(lines)
                 assert json_at(r1, "result.protocol") == quoted("ndjson-rpc-2.0")
                 assert json_at(r1, "result.limits.stream_idle_timeout_s") == "1"
-                assert json_at(r1, "result.limits.max_rpc_line_bytes") == "8388608"
+                assert json_at(r1, "result.limits.max_rpc_line_bytes") == "null"
                 assert json_at(next_line(lines), "error.code") == "-32700"
                 assert json_at(next_line(lines), "error.code") == "-32602"
                 assert json_at(next_line(lines), "result.session_id") == quoted("rpc-s1")

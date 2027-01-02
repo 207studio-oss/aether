@@ -27,7 +27,7 @@ pub fn RpcLimits.default() -> RpcLimits {
         default_max_turns: .None,
         default_max_tokens: .None,
         default_shell_timeout_s: .None,
-        max_rpc_line_bytes: .Some(MAX_RPC_LINE_BYTES),
+        max_rpc_line_bytes: .None,
         effort_mode: .Fixed,
         cleanup_on_eof: false,
     }
@@ -1199,7 +1199,7 @@ priv fn start_turn(
     }
     let turn_id: Option<str> = non_empty_param(params, "turn_id")?
     let turn_system_prompt: Option<str> = non_empty_param(params, "system_prompt")?
-    let threshold: u64 = param_u64(params, "compaction_threshold_tokens")? ?? 80000
+    let threshold: u64 = param_u64(params, "compaction_threshold_tokens")? ?? aether_core.default_compaction_threshold(model)
     let policy: Option<aether_policy.SandboxPolicy> = parse_sandbox_policy(params)?
     let approval: Option<bool> = param_bool(params, "require_approval")?
     let (media, prompt) = parse_turn_media(params, raw_prompt, provider)?

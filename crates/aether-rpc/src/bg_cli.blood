@@ -258,7 +258,7 @@ pub fn run_bg_cli_with_runner(args: Vec<str>, explicit_dir: Option<str>, runner_
             },
             "wait" => {
                 if tail.is_empty() { cli_fail("usage: bg wait (<job-id> | --any) [--timeout SECS]")? }
-                let timeout_ms: Option<u64> = .Some(300000)
+                let timeout_ms: Option<u64> = .None
                 loop (i: u64 = 1) {
                     if i >= tail.len() { break }
                     if tail[i] != "--timeout" { continue(i + 1) }
