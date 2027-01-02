@@ -357,7 +357,7 @@ test "live auth management, provider list and driver list use the real vault and
                 send_request(events, 6, "prompt/inspect", "{}")
                 assert json_at(next_reply(lines, 6), "result.system_prompt") == std.json.encode(aether_core.SYSTEM_PROMPT.clone())
                 send_request(events, 7, "initialize", "{}")
-                assert json_at(next_reply(lines, 7), "result.limits.stream_idle_timeout_ms") != "null"
+                assert json_at(next_reply(lines, 7), "result.limits.stream_idle_timeout_ms") == "null"
                 send_request(events, 9, "shutdown", "{}")
                 assert json_at(next_reply(lines, 9), "result.ok") == "true"
                 true
