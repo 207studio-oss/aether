@@ -37,6 +37,12 @@ test "turn0 symbol search extracts identifiers and locates definitions via rg" {
         assert syms.contains("run_critic_check")
         assert !syms.contains("without")
 
+        let prioritized = extract_symbol_candidates("Support multi-segment backward-compatible single-segment read-write handling for `OR_SEGMENT_OPERATOR` and `model.ArtworkID` in `file.go`.")
+        assert prioritized.contains("OR_SEGMENT_OPERATOR")
+        assert prioritized.contains("ArtworkID")
+        assert !prioritized.contains("multi-segment")
+        assert !prioritized.contains("backward-compatible")
+
         let dir = std.r#test.TempDir.with_prefix("prehydrate-rg")?
         let root = dir.path().clone()
         defer close_temp_dir(move dir)

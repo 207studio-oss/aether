@@ -233,16 +233,16 @@ priv fn list_small_src_files(workspace: str, top_names: Vec<str>) -> str needs {
         let subdirs: Vec<str> = []
         for e in entries {
             if is_ignored_top_entry(e.name) { continue }
-            if names.len() < 12 {
-                names.push(if e.kind == .Dir { "${e.name}/" } else { e.name.clone() })
-            }
+            names.push(if e.kind == .Dir { "${e.name}/" } else { e.name.clone() })
             if e.kind == .Dir && sub == "src" && subdirs.len() < 6 {
                 subdirs.push(e.name.clone())
             }
         }
         names.sort()
-        if !names.is_empty() {
-            extras.push("$sub/: ${std.text.join(names, ", ")}")
+        let shown: Vec<str> = []
+        for i in 0..std.num.min(names.len(), 24) { shown.push(names[i].clone()) }
+        if !shown.is_empty() {
+            extras.push("$sub/: ${std.text.join(shown, ", ")}")
         }
         subdirs.sort()
         for child in subdirs {
@@ -324,22 +324,36 @@ priv fn is_strong_symbol(tok: str, backticked: bool) -> bool {
     if !has_alpha { return false }
     if has_underscore { return true }
     if has_lower && has_inner_upper { return true }
-    if has_dash && tok.len() >= 6 && !tok.starts_with("-") && !tok.ends_with("-") { return true }
+    if backticked && has_dash && tok.len() >= 6 && !tok.starts_with("-") && !tok.ends_with("-") { return true }
     if backticked && has_upper && has_lower && tok.len() >= 5 { return true }
     false
 }
 
+priv fn candidate_from_token(move cleaned: str, backticked: bool) -> str {
+    if !cleaned.contains(".") || has_code_extension(cleaned) || cleaned.contains("/") || cleaned.contains("\\") {
+        return cleaned
+    }
+    let dot = try { std.text.rfind(cleaned, ".")? } catch { std.NotFound => return cleaned }
+    if dot + 1 >= cleaned.len() { return cleaned }
+    let tail = cleaned[dot + 1..cleaned.len()].clone()
+    if backticked { tail } else { cleaned }
+}
+
 pub fn extract_symbol_candidates(user_prompt: str) -> Vec<str> {
     let out: Vec<str> = []
-    for raw_tok in std.text.split_whitespace(user_prompt) {
-        if out.len() >= MAX_SYMBOL_CANDIDATES { break }
-        let backticked = raw_tok.starts_with("`") || raw_tok.ends_with("`")
-        let cleaned = trim_path_token(raw_tok)
-        if !is_strong_symbol(cleaned, backticked) { continue }
-        let lower = std.text.ascii_lower_str(cleaned)
-        let noisy = lower == "non-empty" || lower == "read-only" || lower == "utf-8" || lower == "gpt-6"
-        if noisy || out.contains(cleaned) { continue }
-        out.push(cleaned)
+    let tokens = std.text.split_whitespace(user_prompt)
+    for want_backtick in [true, false] {
+        for raw_tok in tokens {
+            if out.len() >= MAX_SYMBOL_CANDIDATES { break }
+            let backticked = raw_tok.starts_with("`") || raw_tok.ends_with("`")
+            if backticked != want_backtick { continue }
+            let cleaned = candidate_from_token(move trim_path_token(raw_tok), backticked)
+            if !is_strong_symbol(cleaned, backticked) { continue }
+            let lower = std.text.ascii_lower_str(cleaned)
+            let noisy = lower == "non-empty" || lower == "read-only" || lower == "utf-8" || lower == "gpt-6"
+            if noisy || out.contains(cleaned) { continue }
+            out.push(cleaned)
+        }
     }
     out
 }

@@ -10,7 +10,7 @@ pub const BG_USAGE: str = "Usage: bg [--job-dir DIR] <subcommand> ...
 
 priv const SANDBOX_POLICY_ENV: str = "AETHER_SANDBOX_POLICY"
 priv const BG_START_USAGE: str = "usage: bg start [--timeout SECS] [--cwd DIR] <cmd...>"
-priv const BG_START_FAST_WAIT_MS: u64 = 5000
+priv const BG_START_FAST_WAIT_MS: u64 = 1500
 
 pub fn is_bg_shim_name(arg0: str) -> bool {
     is_shim_name(arg0, "bg")
