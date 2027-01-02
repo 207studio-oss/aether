@@ -184,7 +184,7 @@ pub fn ContentBlock.estimated_tokens(b: ContentBlock) -> u64 {
             for v in reasoning.summary {
                 summary_toks += estimate_json_bytes(v) / 4
             }
-            std.u64.saturating_add(64, summary_toks)
+            summary_toks
         },
     }
 }

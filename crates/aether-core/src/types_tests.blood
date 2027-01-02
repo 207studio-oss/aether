@@ -36,3 +36,17 @@ test "tool call signature round trips and only a present signature changes hashe
     assert prefix_hash_of([0u8; 32], NodeKind.Message(carried.clone())) != node
     assert hash_emitted_message([0u8; 32], carried) != wire
 }
+
+test "encrypted reasoning blocks without summaries do not inflate estimated context tokens" {
+    let blocks: Vec<ContentBlock> = []
+    for i in 0..4048u64 {
+        blocks.push(ContentBlock.Reasoning(ReasoningBlock {
+            id: .Some("rs_$i"),
+            encrypted_content: .Some("opaque_base64_blob_payload"),
+            summary: [],
+            model: .Some("gpt-6.3-astra"),
+        }))
+    }
+    let msg: Message = Message.assistant_blocks(blocks)
+    assert msg.estimated_tokens() == 6
+}
