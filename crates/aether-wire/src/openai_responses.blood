@@ -39,6 +39,22 @@ pub fn supports_custom_apply_patch(model: str) -> bool {
     base.starts_with("gpt-5") || base.starts_with("gpt-6") || base.starts_with("codex")
 }
 
+priv fn tool_is_single_patch_schema(t: aether_core.ToolSpec) -> bool {
+    let .Some(props) = t.parameters.get_view("properties") else { return true }
+    let .Object { keys, .. } = props else { return true }
+    keys.len() == 1 && keys[0] == "patch"
+}
+
+priv fn req_uses_custom_apply_patch(req: aether_wire.CompletionRequest) -> bool {
+    if !supports_custom_apply_patch(req.model) { return false }
+    for t in req.tools {
+        if t.name == "apply_patch" {
+            return tool_is_single_patch_schema(t)
+        }
+    }
+    true
+}
+
 priv fn push_assistant_items(mut input: Vec<std.json.Value>, m: aether_core.Message, model: str, use_custom_patch: bool, mut custom_call_ids: Set<str>) {
     for idx in 0..m.blocks.len() {
         match m.blocks[idx] {
@@ -53,7 +69,7 @@ priv fn push_assistant_items(mut input: Vec<std.json.Value>, m: aether_core.Mess
                 }
             },
             .ToolUse { call } => {
-                let custom_input: Option<str> = if use_custom_patch && call.name == "apply_patch" {
+                let custom_input: Option<str> = if use_custom_patch && call.name == "apply_patch" && call.arguments.get_view("then_exec").is_none() {
                     if call.arguments.get_view("patch") is .Some(pv) { pv.as_str() } else { .None }
                 } else {
                     .None
@@ -81,7 +97,7 @@ priv fn push_assistant_items(mut input: Vec<std.json.Value>, m: aether_core.Mess
 }
 
 pub fn build_body_with_files(req: aether_wire.CompletionRequest, files: aether_wire.files.RemoteFileMap) -> std.json.Value needs { std.sys.Fs } {
-    let use_custom_patch = supports_custom_apply_patch(req.model)
+    let use_custom_patch = req_uses_custom_apply_patch(req)
     let custom_call_ids: Set<str> = Set.new()
     let input: Vec<std.json.Value> = []
     if !req.system_prompt.is_empty() {

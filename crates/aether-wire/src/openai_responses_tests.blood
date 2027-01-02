@@ -140,6 +140,7 @@ test "openai_responses_serializes_and_decodes_custom_freeform_apply_patch_for_gp
     let raw_patch = "*** Begin Patch\n*** Update File: a.rs\n@@\n-let x = 1;\n+let x = 2;\n*** End Patch"
     let raw_cmd = "printf 'hi'\nwc -l a.rs"
     let call_args = aether_wire.jv.object([("patch", aether_wire.jv.string(raw_patch))])
+    let structured_args = aether_wire.jv.object([("patch", aether_wire.jv.string(raw_patch)), ("then_exec", aether_wire.jv.string("cargo test"))])
     let exec_args = aether_wire.jv.object([("cmd", aether_wire.jv.string(raw_cmd))])
     let messages: Vec<aether_core.Message> = [
         aether_core.Message.user_text("edit a.rs"),
@@ -152,12 +153,44 @@ test "openai_responses_serializes_and_decodes_custom_freeform_apply_patch_for_gp
             aether_core.ToolResult { tool_call_id: "call_e1", name: "exec", output: "hi", is_error: false },
         ]),
     ]
+    let structured_messages: Vec<aether_core.Message> = [
+        aether_core.Message.user_text("edit a.rs"),
+        aether_core.Message.assistant_blocks([
+            aether_core.ContentBlock.ToolUse { call: aether_core.ToolCall { id: "call_p2", name: "apply_patch", arguments: structured_args } },
+        ]),
+        aether_core.Message.tool_results([
+            aether_core.ToolResult { tool_call_id: "call_p2", name: "apply_patch", output: "Success", is_error: false },
+        ]),
+    ]
     let tools = aether_core.builtin_tools()
+    let body6_fn = test_wire_body(.OpenAiResponses, CompletionRequest {
+        model: "gpt-6.3-astra",
+        system_prompt: "sys",
+        messages: structured_messages,
+        tools: tools.clone(),
+    })?
+    assert test_str(body6_fn, "tools.0.type") == "function"
+    assert test_str(body6_fn, "tools.0.name") == "exec"
+    assert test_str(body6_fn, "tools.1.type") == "function"
+    assert test_str(body6_fn, "tools.1.name") == "apply_patch"
+    assert test_str(body6_fn, "tools.1.parameters.properties.then_exec.type") == "string"
+    assert test_at(body6_fn, "parallel_tool_calls").as_bool() == .Some(true)
+    assert test_str(body6_fn, "input.2.type") == "function_call"
+    assert test_str(body6_fn, "input.2.call_id") == "call_p2"
+    assert test_str(body6_fn, "input.2.arguments").contains("then_exec")
+    assert test_str(body6_fn, "input.3.type") == "function_call_output"
+    assert test_str(body6_fn, "input.3.call_id") == "call_p2"
+
+    let single_patch_params = std.json.Value.parse("{\"properties\":{\"patch\":{\"type\":\"string\"}},\"required\":[\"patch\"],\"type\":\"object\"}")?
+    let custom_tools: Vec<aether_core.ToolSpec> = [
+        tools[0].clone(),
+        aether_core.ToolSpec { name: "apply_patch", description: "Apply patch", parameters: single_patch_params },
+    ]
     let body6 = test_wire_body(.OpenAiResponses, CompletionRequest {
         model: "gpt-6.3-astra",
         system_prompt: "sys",
         messages: messages.clone(),
-        tools: tools.clone(),
+        tools: custom_tools.clone(),
     })?
     assert test_str(body6, "tools.0.type") == "function"
     assert test_str(body6, "tools.0.name") == "exec"
@@ -179,7 +212,7 @@ test "openai_responses_serializes_and_decodes_custom_freeform_apply_patch_for_gp
         model: "gpt-4.1",
         system_prompt: "sys",
         messages,
-        tools,
+        tools: custom_tools,
     })?
     assert test_str(body4, "tools.0.type") == "function"
     assert test_str(body4, "tools.1.type") == "function"
