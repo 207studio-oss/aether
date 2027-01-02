@@ -119,44 +119,10 @@ test "bg_cli_kill_stops_a_running_job" {
         let t = std.r#test.TempDir.with_prefix("bg-kill-")?
         defer std.r#test.TempDir.close_quiet(move t)
         let dir: str = t.path()
-        let id: str = ticket_id(bg(["start", "--nowait", "sleep", "30"], dir, "/usr/bin/yes"))
+        let id: str = ticket_id(bg(["start", "sleep", "30"], dir, "/usr/bin/yes"))
         assert bg(["wait", "--any", "--timeout", "1"], dir, "/usr/bin/yes") == "timeout: background jobs still running"
         assert bg(["wait", id.clone(), "--timeout", "1"], dir, "/usr/bin/yes").starts_with("[async job=$id state=running elapsed=")
         assert bg(["kill", id.clone()], dir, "/usr/bin/yes") == "killed $id (state=killed)"
         assert bg(["status", id.clone()], dir, "/usr/bin/yes").starts_with("[async job=$id state=killed exit=137 ")
-    }
-}
-
-test "bg_cli_start_returns_fast_terminal_job_inline" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
-        let t = std.r#test.TempDir.with_prefix("bg-fast-")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let dir: str = std.path.join(t.path(), "jobs")
-        std.sys.Fs.make_dir_all(dir)?
-        let done_rec = aether_exec.job_client.AsyncJobRecord {
-            id: "j-fast0001",
-            cmd: "echo fast",
-            cwd: t.path(),
-            state: .Done,
-            started_unix_ms: 1000,
-            finished_unix_ms: .Some(1200),
-            exit_code: .Some(0),
-            elapsed_ms: .Some(200),
-            log_path: std.path.join(dir, "j-fast0001.log"),
-            folded_summary: "fast",
-        }
-        aether_exec.job_client.save_job_record(dir, "j-fast0001", done_rec)?
-        let running = aether_exec.job_client.AsyncJobRecord {
-            id: "j-fast0001",
-            cmd: "echo fast",
-            cwd: t.path(),
-            state: .Running,
-            started_unix_ms: 1000,
-            log_path: std.path.join(dir, "j-fast0001.log"),
-        }
-        let waited = wait_started_fast(dir, move running, 500)
-        assert waited.state == .Done
-        assert waited.exit_code == .Some(0)
-        assert waited.folded_summary == "fast"
     }
 }

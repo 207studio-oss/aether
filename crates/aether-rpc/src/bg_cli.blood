@@ -10,7 +10,6 @@ pub const BG_USAGE: str = "Usage: bg [--job-dir DIR] <subcommand> ...
 
 priv const SANDBOX_POLICY_ENV: str = "AETHER_SANDBOX_POLICY"
 priv const BG_START_USAGE: str = "usage: bg start [--timeout SECS] [--cwd DIR] <cmd...>"
-priv const BG_START_FAST_WAIT_MS: u64 = 1500
 
 pub fn is_bg_shim_name(arg0: str) -> bool {
     is_shim_name(arg0, "bg")
@@ -110,45 +109,15 @@ priv fn join_shell_words(words: Vec<str>, from: u64) -> str {
     std.text.join(out, " ")
 }
 
-priv fn wait_started_fast(job_dir: str, move initial: aether_exec.job_client.AsyncJobRecord, wait_ms: u64) -> aether_exec.job_client.AsyncJobRecord
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys }
-{
-    if initial.state.is_terminal() || wait_ms == 0 { return initial }
-    let timer = std.time.Timer.start()
-    let pid = (initial.pid ?? 0u32).to_i32()
-    let backoff: u64 = 10
-    loop {
-        let latest = try aether_exec.job_client.load_job_raw(job_dir, initial.id)
-        if move latest is .Ok(rec) && rec.state.is_terminal() { return rec }
-        if !std.os.windows() && pid > 1 && aether_exec.spawn.try_reap(pid).is_some() {
-            let after = try aether_exec.job_client.load_job_raw(job_dir, initial.id)
-            if move after is .Ok(rec) && rec.state.is_terminal() { return rec }
-            return initial
-        }
-        let elapsed = timer.elapsed_ms()
-        if elapsed >= wait_ms { return initial }
-        let delay = std.num.min(wait_ms - elapsed, backoff)
-        std.time.sleep(std.time.millis(delay.to_i64()))
-        backoff = std.num.min(backoff * 2, 50)
-        continue
-    }
-}
-
 priv fn start_job(job_dir: str, tail: Vec<str>, runner_exe: str) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 }
     fails { CliError, aether_exec.job_client.JobError }
 {
     let timeout_s: Option<u64> = .None
     let cwd: Option<str> = .None
-    let nowait: bool = false
     let at: u64 = 0
     loop {
         if at >= tail.len() { break }
-        if tail[at] == "--nowait" {
-            nowait = true
-            at += 1
-            continue
-        }
         if tail[at] == "--timeout" {
             if at + 1 >= tail.len() { cli_fail("missing value for --timeout")? }
             timeout_s = .Some(parse_secs(tail[at + 1])?)
@@ -179,14 +148,9 @@ priv fn start_job(job_dir: str, tail: Vec<str>, runner_exe: str) -> str
         ledger_path: if ledger.is_empty() { .None } else { .Some(ledger) },
         vault_dir: std.sys.Env.var(aether_exec.shell.AETHER_VAULT_DIR_ENV),
     }
-    let started: aether_exec.job_client.AsyncJobRecord =
+    let rec: aether_exec.job_client.AsyncJobRecord =
         aether_exec.job_client.start_detached_job(job_dir, spec, runner_exe)?
-    let wait_ms: u64 = if nowait { 0 } else { BG_START_FAST_WAIT_MS }
-    let rec: aether_exec.job_client.AsyncJobRecord = wait_started_fast(job_dir, move started, wait_ms)
-    if rec.state.is_terminal() {
-        return aether_exec.job_client.format_job_completion(rec)
-    }
-    let out: str = aether_exec.job_client.format_job_ticket(rec, job_elapsed_s(rec.started_unix_ms))
+    let out: str = aether_exec.job_client.format_job_ticket(rec, 0)
     let others: Vec<str> = []
     for j in aether_supervisor.list_jobs(job_dir) {
         if j.id != rec.id && !j.state.is_terminal() {
