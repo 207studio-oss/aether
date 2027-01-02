@@ -3,7 +3,6 @@ namespace aether_agent.substrate
 pub const AETHER_CLAUDE_ACCOUNT_DIRS_ENV: str = "AETHER_CLAUDE_ACCOUNT_DIRS"
 const OSC_7501_PREFIX: str = "\x1b]7501;"
 const OSC_DETAIL_MAX_CHARS: u64 = 120
-const FINAL_TEXT_MAX_CHARS: u64 = 8000
 
 pub struct SubstrateError {
     pub message: str
@@ -291,9 +290,7 @@ pub fn now_ms() -> u64 needs { std.sys.Clock } {
 pub fn bounded_final_text(text: str) -> Option<str> {
     let trimmed = text.trim()
     if trimmed.is_empty() { return .None }
-    let kept = aether_agent.take_chars(trimmed, FINAL_TEXT_MAX_CHARS)
-    if kept.len() == trimmed.len() { return .Some(kept) }
-    .Some("$kept\n[truncated]")
+    .Some(trimmed.clone())
 }
 
 pub struct BlockerWatch {

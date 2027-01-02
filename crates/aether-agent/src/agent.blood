@@ -5,8 +5,6 @@ pub const TURN_CANCEL_UNCONFIRMED_PREFIX: str = "turn cancellation unconfirmed: 
 pub const TURN_LOOP_DETECTED_PREFIX: str = "loop_detected"
 pub const MAX_STREAM_RETRY_WAIT_MS: u64 = 600000
 
-const CRITIC_TIMEOUT_S: u64 = 90
-const CRITIC_LIMIT_BYTES: u64 = 1500
 const CRITIC_SYSTEM_PROMPT: str = "You are a strict verification critic. Reply with PASS if the agent completed the goal and observed verification, or FAIL: <concise reason>."
 
 pub struct TurnError {
@@ -322,7 +320,7 @@ priv fn begin_turn(mut a: AgentLoop, cfg: AgentConfig, user_prompt: str, media: 
     let prompt_text: str = user_prompt.clone()
     let turn0_parallelizable: bool = true
     if initial_nodes == 0 {
-        let budget = turn0_token_budget(cfg.compaction_threshold_tokens)
+        let budget = turn0_token_budget_for_model(cfg.model, cfg.compaction_threshold_tokens)
         let analysis = analyze_turn0_context_with_budget(Tools.workspace(), user_prompt, budget)
         turn0_parallelizable = analysis.parallelizable
         if !analysis.context.is_empty() {
@@ -556,49 +554,44 @@ priv fn collect_critic_evidence(workspace: str, st: TurnState) -> str needs { st
     }
     let status_short = run_git_capture(workspace, ["status", "--short"])
     if !status_short.is_empty() {
-        parts.push("git status --short:\n${take_chars(status_short, 600)}")
+        parts.push("git status --short:\n$status_short")
     }
     let stat = run_git_capture(workspace, ["diff", "--stat"])
     if !stat.is_empty() {
-        parts.push("git diff --stat:\n${take_chars(stat, 800)}")
+        parts.push("git diff --stat:\n$stat")
     }
     let diff = run_git_capture(workspace, ["diff", "--no-color"])
     if !diff.is_empty() {
-        parts.push("git diff:\n${take_chars(diff, 3600)}")
+        parts.push("git diff:\n$diff")
     }
     std.text.join(parts, "\n\n")
 }
 
 priv fn run_critic_check(route: CriticRoute, cfg: AgentConfig, user_prompt: str, final_answer: str, evidence: str) -> CriticVerdict needs { Wire, std.sys.Clock } {
-    let goal = take_chars(user_prompt, 4000)
-    let answer = take_chars(final_answer, 4000)
-    let ev = take_chars(evidence, 4500)
     let tools: Vec<aether_core.ToolSpec> = []
-    let body = if ev.is_empty() {
-        "Goal:\n$goal\n\nAgent answer:\n$answer"
+    let body = if evidence.is_empty() {
+        "Goal:\n$user_prompt\n\nAgent answer:\n$final_answer"
     } else {
-        "Goal:\n$goal\n\nWorkspace evidence:\n$ev\n\nAgent answer:\n$answer"
+        "Goal:\n$user_prompt\n\nWorkspace evidence:\n$evidence\n\nAgent answer:\n$final_answer"
     }
     let request = aether_wire.CompletionRequest {
         model: route.model.clone(),
         system_prompt: CRITIC_SYSTEM_PROMPT.clone(),
         messages: [aether_core.Message.user_text(body)],
         tools,
-        max_tokens: .Some(1200),
+        max_tokens: cfg.max_tokens,
         cache_ttl: cfg.cache_ttl.clone(),
         service_tier: cfg.service_tier.clone(),
     }
-    let idle: Option<Option<u64>> = .Some(Option.Some(CRITIC_TIMEOUT_S))
-    let opened = try Wire.open(route.provider, move request, cfg.billing_policy, idle)
+    let opened = try Wire.open(route.provider, move request, cfg.billing_policy, cfg.stream_idle_timeout_s)
     match opened {
         .Ok(stream) => read_critic_reply(stream),
         .Err(error) => .Unavailable { error: "$error" },
     }
 }
 
-priv fn read_critic_reply(stream: u64) -> CriticVerdict needs { Wire, std.sys.Clock } {
+priv fn read_critic_reply(stream: u64) -> CriticVerdict needs { Wire } {
     defer Wire.close(stream)
-    let deadline = std.sys.Clock.now() + CRITIC_TIMEOUT_S * 1000000000
     let collected = std.bytes.Bytes.new()
     loop (more: bool = true) {
         if !more { break () }
@@ -608,12 +601,10 @@ priv fn read_critic_reply(stream: u64) -> CriticVerdict needs { Wire, std.sys.Cl
             .Ok(item) => { event = item.clone() }
             .Err(error) => return .Unavailable { error: "$error" },
         }
-        if std.sys.Clock.now() > deadline { return .Unavailable { error: "timed out" } }
         let keep_going = true
         if event is .Some(item) {
             if item is .TextDelta { text } {
                 collected.push_str(text)
-                if collected.len() >= CRITIC_LIMIT_BYTES { keep_going = false }
             } else if item is .Done { reason } {
                 if reason == .Filtered || reason == .Other { return .Unavailable { error: "reply was filtered or stopped early" } }
                 keep_going = false
@@ -745,7 +736,7 @@ priv fn stream_step(mut a: AgentLoop, st: TurnState, cfg: AgentConfig, step: Ste
     let emergency_compacted = false
     let account_count = Wire.account_count(step.provider, cfg.billing_policy)
     if account_count < 1 { account_count = 1 }
-    let max_retries = std.num.clamp(account_count.saturating_add(4), 5, 8)
+    let max_retries = account_count.saturating_add(4)
 
     let stream_try: u64 = 0
     let auth_retries: u64 = 0
@@ -1139,8 +1130,8 @@ priv fn merge_agent_cancel_scope(cur: aether_policy.CancelScope, next: aether_po
 
 priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streamed: StreamedStep) needs { Session, Tools, Frontend, std.sys.Fs, std.sys.Clock } fails { TurnError } {
     let budget_ceiling = match cfg.compaction_threshold_tokens {
-        .Some(t) => if t > 0 { t } else { 160000 },
-        .None => 160000,
+        .Some(t) => if t > 0 { t } else { aether_core.model_context_window(cfg.model) },
+        .None => aether_core.model_context_window(cfg.model),
     }
     Tools.set_context_headroom(budget_ceiling.saturating_sub(a.meter.active_context_tokens))
     for call in streamed.tool_calls {

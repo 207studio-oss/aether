@@ -45,8 +45,6 @@ struct LoopHit {
     summary: str
 }
 
-const HISTORY_CAP: u64 = 12
-
 pub struct LoopGuard {
     priv history: Vec<StepFingerprint>
     priv streaks: Vec<ErrorStreak>
@@ -129,9 +127,6 @@ pub fn LoopGuard.record_progress(mut g: LoopGuard, obs: ProgressObservation) {
 }
 
 pub fn LoopGuard.record_step(mut g: LoopGuard, calls: Vec<aether_core.ToolCall>, results: Vec<aether_core.ToolResult>) -> LoopDecision {
-    if g.history.len() >= HISTORY_CAP {
-        g.history = g.history.slice(1, g.history.len())
-    }
     let tool_names: Vec<str> = []
     for call in calls { tool_names.push(call.name.clone()) }
     let visual_sig: str = ""

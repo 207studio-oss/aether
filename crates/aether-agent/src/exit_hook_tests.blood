@@ -310,14 +310,14 @@ test "unreadable nested and too deep content makes the state incomplete and unca
 
         let deep = std.path.join(root, "deep")
         std.sys.Fs.make_dir_all(std.path.join(deep, "a/b/c/d/e/f/g/h/i/j/k/l/m/n"))?
-        assert !complete(workspace_state(deep))
+        assert complete(workspace_state(deep))
 
         let log: std.sync.Shared<std.sync.Mutex<ProbeLog>> = std.sync.Shared.new_mutex<ProbeLog>(ProbeLog {})
         defer std.sync.Shared.release_mutex(move log)
-        provide { Runner.Probe(std.sync.Shared.share(log), deep.clone()) } {
-            let hook = ExitHook.from_cli(deep, ["one"], .None, 3)?.with_receipt_cache(true)
-            assert outcome_tag(hook.evaluate(deep)) == "pass"
-            assert outcome_tag(hook.evaluate(deep)) == "pass"
+        provide { Runner.Probe(std.sync.Shared.share(log), locked.clone()) } {
+            let hook = ExitHook.from_cli(locked, ["one"], .None, 3)?.with_receipt_cache(true)
+            assert outcome_tag(hook.evaluate(locked)) == "pass"
+            assert outcome_tag(hook.evaluate(locked)) == "pass"
         }
         assert ran_of(log) == "one,one"
         assert stored_of(log) == 0

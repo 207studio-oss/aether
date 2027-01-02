@@ -1,14 +1,15 @@
 namespace aether_agent
 
-pub const DEFAULT_CONTEXT_BUDGET_TOKENS: u64 = 160_000
-priv const MAX_TOP_ENTRIES: u64 = 16
-priv const MAX_SYMBOL_CANDIDATES: u64 = 24
-priv const MAX_SYMBOL_NOISE_LINES: u64 = 25
-priv const MAX_READ_FILE_BYTES: u64 = 524_288
+pub const DEFAULT_CONTEXT_BUDGET_TOKENS: u64 = 200_000
 
 pub fn turn0_token_budget(compaction_threshold_tokens: Option<u64>) -> u64 {
-    let ctx = compaction_threshold_tokens ?? DEFAULT_CONTEXT_BUDGET_TOKENS
-    let effective = if ctx == 0 { DEFAULT_CONTEXT_BUDGET_TOKENS } else { ctx }
+    turn0_token_budget_for_model("", compaction_threshold_tokens)
+}
+
+pub fn turn0_token_budget_for_model(model: str, compaction_threshold_tokens: Option<u64>) -> u64 {
+    let fallback = aether_core.model_context_window(model)
+    let ctx = compaction_threshold_tokens ?? fallback
+    let effective = if ctx == 0 { fallback } else { ctx }
     effective / 64
 }
 
@@ -509,7 +510,7 @@ priv fn collect_excerpt_targets(workspace: str, user_prompt: str, raw_names: Vec
         if !is_safe_rel_path(rel) || seen.contains(rel) { continue }
         let full = std.path.join_in(std.path.host_flavor(), workspace, rel)
         let meta = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => continue }
-        if meta.kind != .File || meta.len == 0 || meta.len > MAX_READ_FILE_BYTES { continue }
+        if meta.kind != .File || meta.len == 0 { continue }
         seen.push(rel.clone())
         targets.push(FileTarget { rel, focus_line, whole_only: false })
     }
@@ -517,7 +518,7 @@ priv fn collect_excerpt_targets(workspace: str, user_prompt: str, raw_names: Vec
         if seen.contains(test_rel) { continue }
         let full = std.path.join_in(std.path.host_flavor(), workspace, test_rel)
         let meta = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => continue }
-        if meta.kind != .File || meta.len == 0 || meta.len > MAX_READ_FILE_BYTES { continue }
+        if meta.kind != .File || meta.len == 0 { continue }
         seen.push(test_rel.clone())
         targets.push(FileTarget { rel: test_rel.clone(), focus_line: .None, whole_only: true })
     }
@@ -680,7 +681,6 @@ pub fn extract_symbol_candidates(user_prompt: str) -> Vec<str> {
     let tokens = std.text.split_whitespace(user_prompt)
     for want_backtick in [true, false] {
         for raw_tok in tokens {
-            if out.len() >= MAX_SYMBOL_CANDIDATES { break }
             let backticked = raw_tok.starts_with("`") || raw_tok.ends_with("`")
             if backticked != want_backtick { continue }
             let cleaned = candidate_from_token(move trim_path_token(raw_tok), backticked)
@@ -748,7 +748,7 @@ priv fn run_multi_symbol_grep(workspace: str, symbols: Vec<str>, has_git: bool) 
     let max_per_file = "${symbols.len() * 3}"
     let rg = std.sys.command("rg")
     rg.cwd = workspace.clone()
-    for arg in ["-n", "-H", "--no-heading", "--color", "never", "--fixed-strings", "--max-count", max_per_file.clone(), "--max-filesize", "256K", "--glob", "!.git", "--glob", "!.github", "--glob", "!**/__snapshots__/**", "--glob", "!*.md", "--glob", "!*.txt", "--glob", "!*.rst", "--glob", "!*.snap", "--glob", "!*.po", "--glob", "!*.pot", "--glob", "!target", "--glob", "!node_modules", "--glob", "!vendor", "--glob", "!dist", "--glob", "!build"] {
+    for arg in ["-n", "-H", "--no-heading", "--color", "never", "--fixed-strings", "--max-count", max_per_file.clone(), "--glob", "!.git", "--glob", "!.github", "--glob", "!**/__snapshots__/**", "--glob", "!*.md", "--glob", "!*.txt", "--glob", "!*.rst", "--glob", "!*.snap", "--glob", "!*.po", "--glob", "!*.pot", "--glob", "!target", "--glob", "!node_modules", "--glob", "!vendor", "--glob", "!dist", "--glob", "!build"] {
         rg.args.push(arg.clone())
     }
     for sym in symbols {
@@ -864,13 +864,13 @@ priv fn search_workspace_symbols(workspace: str, symbols: Vec<str>, has_git: boo
     let def_files: Vec<str> = []
     let code_files: Vec<str> = []
     let used_tokens: u64 = aether_core.estimate_tokens("[symbol hits]")
-    for sym in symbols {
+    for sym_idx in 0..symbols.len() {
+        let sym = symbols[sym_idx]
         let matched: Vec<str> = []
         for l in all_lines {
             if l.contains(sym) { matched.push(l.clone()) }
         }
         if matched.is_empty() { continue }
-        let noisy = matched.len() > MAX_SYMBOL_NOISE_LINES
         let sym_has_upper = has_ascii_upper(sym)
         let local_defs: Vec<str> = []
         let local_def_files: Vec<str> = []
@@ -878,7 +878,7 @@ priv fn search_workspace_symbols(workspace: str, symbols: Vec<str>, has_git: boo
         let other_def_files: Vec<str> = []
         let refs: Vec<str> = []
         for l in matched {
-            let rel = take_chars(strip_workspace_prefix(l, workspace), 140)
+            let rel = strip_workspace_prefix(l, workspace)
             if path_of_grep_line(rel) is .Some(gp) && is_non_code_doc_path(gp) { continue }
             if is_symbol_def_line(rel, sym) {
                 if path_of_grep_line(rel) is .Some(p) {
@@ -890,7 +890,7 @@ priv fn search_workspace_symbols(workspace: str, symbols: Vec<str>, has_git: boo
                         if is_source_code_extension(p) && !other_def_files.contains(p) { other_def_files.push(p) }
                     }
                 }
-            } else if !noisy {
+            } else {
                 refs.push(rel.clone())
                 if path_of_grep_line(rel) is .Some(p) && is_source_code_extension(p) && !code_files.contains(p) {
                     code_files.push(p)
@@ -903,15 +903,19 @@ priv fn search_workspace_symbols(workspace: str, symbols: Vec<str>, has_git: boo
             if !def_files.contains(df) { def_files.push(df.clone()) }
         }
         if used_tokens >= budget_tokens { continue }
-        let added: u64 = 0
+        let rem_syms = std.num.max(symbols.len() - sym_idx, 1)
+        let rem_budget = std.u64.saturating_sub(budget_tokens, used_tokens)
+        let sym_cap = used_tokens + std.num.max(rem_budget / rem_syms, 1)
+        let emitted_for_sym: u64 = 0
         for group in [defs, refs] {
             for hit in group {
                 let hit_tok = aether_core.estimate_tokens(hit) + 1
-                if added >= 4 || used_tokens + hit_tok > budget_tokens { break }
+                if used_tokens + hit_tok > budget_tokens { break }
+                if emitted_for_sym > 0 && used_tokens + hit_tok > sym_cap { break }
                 if !kept.contains(hit) {
                     kept.push(hit.clone())
                     used_tokens += hit_tok
-                    added += 1
+                    emitted_for_sym += 1
                 }
             }
         }
@@ -1015,11 +1019,16 @@ pub fn analyze_turn0_context_with_budget(workspace: str, user_prompt: str, budge
     for f in vis_files { display.push(f.clone()) }
     for h in dotfiles { display.push(h.clone()) }
     if display.is_empty() { return empty }
+    let root_budget = std.num.max(budget_tokens / 16, 1)
     let capped_display: Vec<str> = []
-    for i in 0..std.num.min(display.len(), MAX_TOP_ENTRIES) {
-        capped_display.push(display[i].clone())
+    let root_tokens: u64 = aether_core.estimate_tokens("root: ")
+    for item in display {
+        let item_tok = aether_core.estimate_tokens(item) + 1
+        if !capped_display.is_empty() && root_tokens + item_tok > root_budget { break }
+        capped_display.push(item.clone())
+        root_tokens += item_tok
     }
-    let more_note = if display.len() > MAX_TOP_ENTRIES { " (+${display.len() - MAX_TOP_ENTRIES} more)" } else { "" }
+    let more_note = if display.len() > capped_display.len() { " (+${display.len() - capped_display.len()} more)" } else { "" }
 
     let stack = detect_stack(raw_names)
     let branch = read_git_branch(workspace)
@@ -1093,8 +1102,6 @@ pub fn build_turn0_context(workspace: str, user_prompt: str) -> str needs { std.
     analyze_turn0_context(workspace, user_prompt).context
 }
 
-priv const MAX_DIRTY_INLINE_HASH_BYTES: u64 = 1048576
-
 priv fn nth_space_tail(line: str, spaces: u64) -> Option<str> {
     let seen: u64 = 0
     for i in 0..line.len() {
@@ -1135,12 +1142,10 @@ priv fn hash_path_state(mut hasher: std.hash.Blake3, full: str) needs { std.sys.
     match meta.kind {
         .File => {
             hasher.update(std.bytes.of_str(":f:${meta.len}:${meta.modified.ns}:${meta.changed.ns}"))
-            if meta.len <= MAX_DIRTY_INLINE_HASH_BYTES {
-                let bytes: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(full)?) } catch { std.sys.IoError { .. } => .None }
-                if bytes is .Some(raw) {
-                    hasher.update(std.bytes.of_str(":"))
-                    hasher.update(std.hash.blake3(raw))
-                }
+            let hex: Option<str> = try { .Some(aether_core.hash_file_hex(full)?) } catch { std.sys.IoError { .. } => .None }
+            if hex is .Some(h) {
+                hasher.update(std.bytes.of_str(":"))
+                hasher.update(std.bytes.of_str(h))
             }
             hasher.update(std.bytes.of_str("\n"))
         },
