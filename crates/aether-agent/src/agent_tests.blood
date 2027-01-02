@@ -667,3 +667,55 @@ test "persistent open auth failure stops after two retries" {
         }
     }
 }
+
+test "ingest_completed_jobs collapses stale pre-mutation verification failures" {
+    let st = TurnState {
+        step: 5,
+        loop_guard: LoopGuard.standard(),
+        gearshift: GearshiftController.new(.None, .Fixed),
+        last_feedback: .None,
+        last_clean_checkpoint: .None,
+        mutations_since_checkpoint: true,
+        any_mutation: true,
+        critic_ran: false,
+        snapshots_enabled: false,
+        effective_system: "",
+        tools: [],
+        max_turns: .None,
+        last_mutation_unix_ms: 2000,
+    }
+    let stale_fail = aether_exec.job_client.AsyncJobRecord {
+        id: "j-stale01",
+        cmd: "go test ./internal/config",
+        cwd: "/app",
+        state: .Failed,
+        started_unix_ms: 1000,
+        finished_unix_ms: .Some(3000),
+        exit_code: .Some(1),
+        elapsed_ms: .Some(2000),
+        log_path: "/tmp/j-stale01.log",
+        folded_summary: "HUGE STALE TRACEBACK THAT MUST NOT BE INJECTED",
+    }
+    let (stale_msg, stale_failed) = ingest_completed_jobs(mut st, [stale_fail])
+    assert !stale_failed
+    assert !st.last_verify_failed
+    assert stale_msg.contains("superseded by later edits")
+    assert !stale_msg.contains("HUGE STALE TRACEBACK")
+
+    let fresh_fail = aether_exec.job_client.AsyncJobRecord {
+        id: "j-fresh02",
+        cmd: "go test ./internal/config",
+        cwd: "/app",
+        state: .Failed,
+        started_unix_ms: 2500,
+        finished_unix_ms: .Some(3500),
+        exit_code: .Some(1),
+        elapsed_ms: .Some(1000),
+        log_path: "/tmp/j-fresh02.log",
+        folded_summary: "real failure detail",
+    }
+    let (fresh_msg, fresh_failed) = ingest_completed_jobs(mut st, [fresh_fail])
+    assert fresh_failed
+    assert st.last_verify_failed
+    assert fresh_msg.contains("real failure detail")
+}

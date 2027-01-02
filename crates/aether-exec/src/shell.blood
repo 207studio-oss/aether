@@ -281,7 +281,7 @@ priv fn read_optional_sys_text(path: str) -> Option<str> needs { std.sys.Fs } {
     try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
 }
 
-priv fn detect_linux_cgroup_cpus() -> Option<u64> needs { std.sys.Fs } {
+pub fn detect_linux_cgroup_cpus() -> Option<u64> needs { std.sys.Fs } {
     if !std.os.linux() { return .None }
     if read_optional_sys_text("/sys/fs/cgroup/cpu.max") is .Some(v2) {
         if parse_cgroup_v2_cpu_max(v2) is .Some(n) { return .Some(n) }

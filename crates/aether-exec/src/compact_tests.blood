@@ -510,5 +510,7 @@ test "git grep large output compacts by file and reports clean zero matches" {
         let raw_grp = "internal/storage/sql/common/rule.go:10:func a()\ninternal/storage/sql/common/rule.go:20:func b()\ninternal/storage/sql/common/rule.go:30:func c()\nother/file.go:5:single"
         let grouped = compact_shell_output("git grep -n func | head -20", std.bytes.of_str(raw_grp), 0)
         assert grouped == "internal/storage/sql/common/rule.go:\n  10:func a()\n  20:func b()\n  30:func c()\nother/file.go:5:single"
+        let raw_pair = "internal/storage/sql/common/rule.go:10:a\ninternal/storage/sql/common/rule.go:20:b\na.go:1:x\na.go:2:y"
+        assert group_grep_headings(raw_pair) == "internal/storage/sql/common/rule.go:\n  10:a\n  20:b\na.go:1:x\na.go:2:y"
     }
 }

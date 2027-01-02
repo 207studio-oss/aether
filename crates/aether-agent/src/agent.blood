@@ -398,14 +398,26 @@ priv fn is_async_running_ticket(output: str) -> bool {
     output.starts_with("[async job=") && output.contains(" state=running ")
 }
 
+priv fn format_stale_job_notice(job: aether_exec.job_client.AsyncJobRecord) -> str {
+    let exit = job.exit_code ?? (0 - 1)
+    let ms = job.elapsed_ms ?? 0
+    "[async job=${job.id} state=${job.state.as_str()} exit=$exit ${ms}ms (stale: superseded by later edits; log=${job.log_path})]"
+}
+
 priv fn ingest_completed_jobs(mut st: TurnState, jobs: Vec<aether_exec.job_client.AsyncJobRecord>) -> (str, bool) {
     let notices: Vec<str> = []
     let any_failed = false
     for job in jobs {
-        notices.push(aether_exec.job_client.format_job_completion(job))
         let ok = job.state == .Done && job.exit_code == .Some(0)
+        let is_verify = is_verification_runner_cmd(job.cmd)
+        let stale_verify = st.any_mutation && is_verify && job.started_unix_ms < st.last_mutation_unix_ms
+        if stale_verify && !ok {
+            notices.push(format_stale_job_notice(job))
+            continue
+        }
+        notices.push(aether_exec.job_client.format_job_completion(job))
         if !ok { any_failed = true }
-        if st.any_mutation && is_verification_runner_cmd(job.cmd) && job.started_unix_ms >= st.last_mutation_unix_ms {
+        if st.any_mutation && is_verify && job.started_unix_ms >= st.last_mutation_unix_ms {
             if ok {
                 st.last_verify_passed = true
                 st.last_verify_failed = false

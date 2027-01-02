@@ -89,8 +89,8 @@ test "tmp log redirects parallelize with unrelated reads but serialize on shared
         assert can_parallelize(gate, [suite.clone(), read_src.clone()])
         assert !can_parallelize(gate, [suite, read_log])
         assert !can_parallelize(gate, [write_ws, read_src])
-        assert settled_job_id_from_output("[async job=j-54c4c27d state=failed exit=1 48627ms log=/tmp/j.log]\nfail") == .Some("j-54c4c27d")
-        assert settled_job_id_from_output("[async job=j-a8db3453 state=done exit=0 13875ms log=/tmp/j.log]\nok") == .Some("j-a8db3453")
+        assert settled_job_from_output("[async job=j-54c4c27d state=failed exit=1 48627ms log=/tmp/j.log]\nfail") == .Some(("j-54c4c27d", true))
+        assert settled_job_from_output("M foo.go\n[async job=j-a8db3453 state=done exit=0 13875ms log=/tmp/j.log]\nok") == .Some(("j-a8db3453", false))
         assert settled_job_id_from_output("[async job=j-running1 state=running elapsed=0s cmd=`go test`]\nRunning").is_none()
     }
 }

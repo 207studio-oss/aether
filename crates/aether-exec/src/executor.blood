@@ -736,17 +736,23 @@ priv fn job_spec(settings: ExecSettings, args: ShellArgs, fold_budget: Option<ae
     }
 }
 
-priv fn settled_job_id_from_output(output: str) -> Option<str> {
-    let trimmed = std.text.trim_start(output)
-    let rest = std.text.strip_prefix(trimmed, "[async job=") catch { std.NotFound { .. } => return .None }
-    let sp = rest.find(" ") catch { std.NotFound { .. } => return .None }
-    let id = rest[0..sp].clone()
-    if id.is_empty() { return .None }
-    let tail = rest[sp..].clone()
-    if tail.starts_with(" state=done ") || tail.starts_with(" state=failed ") || tail.starts_with(" state=killed ") {
-        return .Some(id)
+priv fn settled_job_from_output(output: str) -> Option<(str, bool)> {
+    for line in output.lines() {
+        let trimmed = std.text.trim_start(line)
+        let rest = std.text.strip_prefix(trimmed, "[async job=") catch { std.NotFound { .. } => continue }
+        let sp = rest.find(" ") catch { std.NotFound { .. } => continue }
+        let id = rest[0..sp].clone()
+        if id.is_empty() { continue }
+        let tail = rest[sp..].clone()
+        if tail.starts_with(" state=failed ") { return .Some((id, true)) }
+        if tail.starts_with(" state=done ") || tail.starts_with(" state=killed ") { return .Some((id, false)) }
     }
     .None
+}
+
+priv fn settled_job_id_from_output(output: str) -> Option<str> {
+    let .Some((id, _)) = settled_job_from_output(output) else { return .None }
+    .Some(id)
 }
 
 priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall, parallel_gen: Option<u64>) -> OneOutcome needs { Services, aether_exec.win32.Kernel32 } {
@@ -810,8 +816,9 @@ priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mu
     }
     std.sync.Shared.with_mutex(state, { mut s => return_session(mut s, session) })
     if result.settled_job.is_none() {
-        if settled_job_id_from_output(result.result.output) is .Some(id) {
+        if settled_job_from_output(result.result.output) is .Some((id, failed_job)) {
             result.settled_job = .Some(id)
+            if failed_job { result.result.is_error = true }
         }
     }
     result.result.media = lens.collect()

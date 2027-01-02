@@ -392,7 +392,7 @@ priv fn grep_line_parts(line: str, mut file: str, mut rest: str) -> bool {
 
 pub fn group_grep_headings(text: str) -> str {
     let lines = text.lines()
-    if lines.len() < 3 { return text.clone() }
+    if lines.len() < 2 { return text.clone() }
     let out: Vec<str> = []
     let i: u64 = 0
     let grouped_any = false
@@ -416,7 +416,8 @@ pub fn group_grep_headings(text: str) -> str {
                 break
             }
         }
-        if rests.len() >= 3 {
+        let n = rests.len()
+        if n >= 2 && (n - 1) * f0.len() > n + 2 {
             grouped_any = true
             out.push("$f0:")
             for r in rests { out.push("  $r") }

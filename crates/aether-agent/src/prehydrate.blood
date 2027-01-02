@@ -512,6 +512,9 @@ pub fn build_turn0_context(workspace: str, user_prompt: str) -> str needs { std.
     if !has_rg {
         header.push(if !branch.is_empty() { " search=git-grep (no rg)" } else { " search=grep (no rg)" })
     }
+    if aether_exec.shell.detect_linux_cgroup_cpus() is .Some(cpus) {
+        header.push(" cpus=$cpus")
+    }
     lines.push(header)
     lines.push("root: ${std.text.join(capped_display, ", ")}$more_note")
 
