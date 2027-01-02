@@ -172,14 +172,18 @@ test "turn0 analysis classifies single-module vs multi-module tasks deterministi
         let root = dir.path().clone()
         defer close_temp_dir(move dir)
         std.sys.Fs.make_dir_all(std.path.join(root, "openlibrary/plugins/worksearch/tests"))?
-        std.sys.Fs.make_dir_all(std.path.join(root, "openlibrary/solr"))?
-        std.sys.Fs.write(std.path.join(root, "openlibrary/plugins/worksearch/code.py"), std.bytes.of_str("def get_doc(doc):\n    return doc.get('id_openstax')\n"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "openlibrary/plugins/admin"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "openlibrary/core"))?
+        std.sys.Fs.write(std.path.join(root, "openlibrary/plugins/worksearch/code.py"), std.bytes.of_str("def get_doc(doc):\n    return doc.get('edition_count')\n"))?
         std.sys.Fs.write(std.path.join(root, "openlibrary/plugins/worksearch/tests/test_worksearch.py"), std.bytes.of_str("def test_get_doc():\n    pass\n"))?
-        std.sys.Fs.write(std.path.join(root, "openlibrary/solr/fields.py"), std.bytes.of_str("FIELDS = ['id_openstax']\n"))?
+        std.sys.Fs.write(std.path.join(root, "openlibrary/plugins/admin/code.py"), std.bytes.of_str("class Admin:\n    def get_doc(self, key):\n        return None\n"))?
+        std.sys.Fs.write(std.path.join(root, "openlibrary/core/models.py"), std.bytes.of_str("class Work:\n    def edition_count(self):\n        return 0\n"))?
 
-        let solo = analyze_turn0_context(root, "Update `get_doc` and `id_openstax` in `openlibrary/plugins/worksearch/code.py` and `openlibrary/plugins/worksearch/tests/test_worksearch.py`.")
+        let solo = analyze_turn0_context(root, "Update `get_doc` and `edition_count` in `openlibrary/plugins/worksearch/code.py` and `openlibrary/plugins/worksearch/tests/test_worksearch.py`.")
         assert !solo.parallelizable
         assert solo.distinct_modules == ["openlibrary/plugins/worksearch"]
+        assert !solo.context.contains("openlibrary/plugins/admin/code.py")
+        assert !solo.context.contains("openlibrary/core/models.py")
 
         std.sys.Fs.make_dir_all(std.path.join(root, "internal/config/testdata/tracing"))?
         std.sys.Fs.make_dir_all(std.path.join(root, "internal/tracing"))?
@@ -187,9 +191,10 @@ test "turn0 analysis classifies single-module vs multi-module tasks deterministi
         std.sys.Fs.write(std.path.join(root, "internal/config/testdata/tracing/otlp.yml"), std.bytes.of_str("tracing:\n  enabled: true\n"))?
         std.sys.Fs.write(std.path.join(root, "internal/tracing/tracing.go"), std.bytes.of_str("package tracing\nfunc NewProvider() {}\n"))?
 
-        let multi = analyze_turn0_context(root, "Update `internal/config/tracing.go`, `internal/config/testdata/tracing/otlp.yml`, and `NewProvider` taking `config.TracingConfig`.")
-        assert multi.parallelizable
-        assert multi.distinct_modules == ["internal/config", "internal/tracing"]
+        let coupled = analyze_turn0_context(root, "Update `internal/config/tracing.go`, `internal/config/testdata/tracing/otlp.yml`, and `NewProvider` taking `config.TracingConfig`.")
+        assert !coupled.parallelizable
+        assert coupled.distinct_modules == ["internal/config", "internal/tracing"]
+        assert coupled.context.contains("internal/tracing/tracing.go:2:func NewProvider() {}")
 
         let greenfield = analyze_turn0_context(root, "Create `src/components/LeadForm.tsx` and `src/lib/validation.ts` for the new form.")
         assert greenfield.parallelizable

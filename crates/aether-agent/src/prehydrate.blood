@@ -493,7 +493,31 @@ priv struct SymbolSearch {
     has_rg: bool
 }
 
-priv fn search_workspace_symbols(workspace: str, symbols: Vec<str>, has_git: bool) -> SymbolSearch needs { std.sys.Process } {
+priv fn has_ascii_upper(s: str) -> bool {
+    for i in 0..s.len() {
+        if is_ascii_upper(s.byte(i)) { return true }
+    }
+    false
+}
+
+priv fn is_indented_grep_code_line(rel: str) -> bool {
+    let c1 = try { rel.find(":")? } catch { std.NotFound => return false }
+    let c2 = try { rel.find_from(":", c1 + 1)? } catch { std.NotFound => return false }
+    if c2 + 1 >= rel.len() { return false }
+    let b = rel.byte(c2 + 1)
+    b == ' ' || b == '\t'
+}
+
+priv fn path_in_modules(rel_path: str, modules: [str]) -> bool {
+    if modules.is_empty() { return false }
+    let .Some(bucket) = module_bucket_for_path(rel_path) else { return false }
+    for m in modules {
+        if m == bucket { return true }
+    }
+    false
+}
+
+priv fn search_workspace_symbols(workspace: str, symbols: Vec<str>, has_git: bool, prompt_modules: [str]) -> SymbolSearch needs { std.sys.Process } {
     let (raw_opt, has_rg) = run_multi_symbol_grep(workspace, symbols, has_git)
     let empty = SymbolSearch { hits: "", def_files: [], code_files: [], has_rg }
     if symbols.is_empty() { return empty }
@@ -511,14 +535,23 @@ priv fn search_workspace_symbols(workspace: str, symbols: Vec<str>, has_git: boo
         }
         if matched.is_empty() { continue }
         let noisy = matched.len() > MAX_SYMBOL_NOISE_LINES
-        let defs: Vec<str> = []
+        let sym_has_upper = has_ascii_upper(sym)
+        let local_defs: Vec<str> = []
+        let local_def_files: Vec<str> = []
+        let other_defs: Vec<str> = []
+        let other_def_files: Vec<str> = []
         let refs: Vec<str> = []
         for l in matched {
             let rel = take_chars(strip_workspace_prefix(l, workspace), 140)
             if is_symbol_def_line(rel, sym) {
-                defs.push(rel.clone())
-                if path_of_grep_line(rel) is .Some(p) && is_source_code_extension(p) && !def_files.contains(p) {
-                    def_files.push(p)
+                if path_of_grep_line(rel) is .Some(p) {
+                    if path_in_modules(p, prompt_modules) {
+                        local_defs.push(rel.clone())
+                        if is_source_code_extension(p) && !local_def_files.contains(p) { local_def_files.push(p) }
+                    } else if prompt_modules.is_empty() || sym_has_upper || !is_indented_grep_code_line(rel) {
+                        other_defs.push(rel.clone())
+                        if is_source_code_extension(p) && !other_def_files.contains(p) { other_def_files.push(p) }
+                    }
                 }
             } else if !noisy {
                 refs.push(rel.clone())
@@ -526,6 +559,11 @@ priv fn search_workspace_symbols(workspace: str, symbols: Vec<str>, has_git: boo
                     code_files.push(p)
                 }
             }
+        }
+        let defs = if !local_defs.is_empty() { local_defs } else { other_defs }
+        let chosen_def_files = if !local_defs.is_empty() { local_def_files } else { other_def_files }
+        for df in chosen_def_files {
+            if !def_files.contains(df) { def_files.push(df.clone()) }
         }
         if used >= MAX_SYMBOL_HITS_CHARS { continue }
         let added: u64 = 0
@@ -580,7 +618,7 @@ priv fn push_unique_module(mut modules: Vec<str>, rel_path: str) {
     if !modules.contains(bucket) { modules.push(bucket) }
 }
 
-priv fn collect_prompt_modules(workspace: str, user_prompt: str, mut modules: Vec<str>) needs { std.sys.Fs } {
+priv fn collect_prompt_modules(workspace: str, user_prompt: str, mut all_modules: Vec<str>, mut new_source_modules: Vec<str>) needs { std.sys.Fs } {
     let resolved_ws: Option<str> = try { .Some(std.sys.Fs.resolve(workspace)?) } catch { std.sys.IoError { .. } => .None }
     for raw_tok in std.text.split_whitespace(user_prompt) {
         let cleaned = trim_path_token(raw_tok)
@@ -590,8 +628,11 @@ priv fn collect_prompt_modules(workspace: str, user_prompt: str, mut modules: Ve
         if !is_safe_rel_path(rel) { continue }
         let full = std.path.join_in(std.path.host_flavor(), workspace, rel)
         let exists = try { std.sys.Fs.exists(full)? } catch { std.sys.IoError { .. } => false }
-        if exists || (rel.contains("/") && is_source_code_extension(rel)) {
-            push_unique_module(mut modules, rel)
+        if exists {
+            push_unique_module(mut all_modules, rel)
+        } else if rel.contains("/") && is_source_code_extension(rel) {
+            push_unique_module(mut all_modules, rel)
+            push_unique_module(mut new_source_modules, rel)
         }
     }
 }
@@ -636,8 +677,11 @@ pub fn analyze_turn0_context(workspace: str, user_prompt: str) -> Turn0Analysis 
     let stack = detect_stack(raw_names)
     let branch = read_git_branch(workspace)
     let resolved_cwd: str = try { std.sys.Fs.resolve(workspace)? } catch { std.sys.IoError { .. } => workspace.clone() }
+    let prompt_modules: Vec<str> = []
+    let new_source_modules: Vec<str> = []
+    collect_prompt_modules(workspace, user_prompt, mut prompt_modules, mut new_source_modules)
     let symbols = extract_symbol_candidates(user_prompt)
-    let sym_search = search_workspace_symbols(workspace, symbols, !branch.is_empty())
+    let sym_search = search_workspace_symbols(workspace, symbols, !branch.is_empty(), prompt_modules)
     let header = "[workspace context] cwd=$resolved_cwd"
     if !stack.is_empty() { header.push(" stack=$stack") }
     if !branch.is_empty() { header.push(" git=$branch") }
@@ -661,8 +705,6 @@ pub fn analyze_turn0_context(workspace: str, user_prompt: str) -> Turn0Analysis 
 
     if !sym_search.hits.is_empty() { lines.push(sym_search.hits.clone()) }
 
-    let prompt_modules: Vec<str> = []
-    collect_prompt_modules(workspace, user_prompt, mut prompt_modules)
     let distinct_modules: Vec<str> = prompt_modules.clone()
     for f in sym_search.def_files {
         push_unique_module(mut distinct_modules, f)
@@ -673,7 +715,7 @@ pub fn analyze_turn0_context(workspace: str, user_prompt: str) -> Turn0Analysis 
         }
     }
     distinct_modules.sort()
-    let parallelizable = distinct_modules.len() >= 2
+    let parallelizable = new_source_modules.len() >= 2
 
     let combined = std.text.join(lines, "\n")
     Turn0Analysis {

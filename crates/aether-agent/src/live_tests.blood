@@ -835,7 +835,7 @@ test "hosted parallel delegates write disjoint files concurrently without false 
     }
 }
 
-test "delegate mode auto disables delegate on single-module tasks and enables it on multi-module tasks" {
+test "delegate mode auto disables delegate on existing-repo tasks and enables it on greenfield multi-module tasks" {
     provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
         let temp = std.r#test.TempDir.with_prefix("agent-live-delegate-auto")?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -847,7 +847,7 @@ test "delegate mode auto disables delegate on single-module tasks and enables it
         std.sys.write_text(std.path.join(fx.workspace, "pkg/beta/service.py"), "def beta_service():\n    return 2\n")?
 
         let .Some(solo) = run_plan(fx, Plan {
-            prompt: "Fix `alpha_fn` in `pkg/alpha/code.py` and `pkg/alpha/tests/test_code.py`.",
+            prompt: "Update `pkg/alpha/code.py` and `beta_service` together.",
             replies: [says("solo-ok")],
             keys: ["key-a"],
             checks: [],
@@ -862,7 +862,7 @@ test "delegate mode auto disables delegate on single-module tasks and enables it
         assert !solo.requests[0].contains("Parallel subagents:")
 
         let .Some(multi) = run_plan(fx, Plan {
-            prompt: "Update `pkg/alpha/code.py` and `beta_service` together.",
+            prompt: "Create `src/components/LeadForm.tsx` and `src/lib/validation.ts` for the new app.",
             replies: [says("multi-ok")],
             keys: ["key-a"],
             checks: [],

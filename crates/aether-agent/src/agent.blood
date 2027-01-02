@@ -730,7 +730,7 @@ priv fn stream_step(mut a: AgentLoop, st: TurnState, cfg: AgentConfig, step: Ste
     let emergency_compacted = false
     let account_count = Wire.account_count(step.provider, cfg.billing_policy)
     if account_count < 1 { account_count = 1 }
-    let max_retries = std.num.clamp(account_count.saturating_add(2), 3, 8)
+    let max_retries = std.num.clamp(account_count.saturating_add(4), 5, 8)
 
     let stream_try: u64 = 0
     let auth_retries: u64 = 0
