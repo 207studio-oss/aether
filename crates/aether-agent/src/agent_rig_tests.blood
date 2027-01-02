@@ -19,6 +19,7 @@ pub struct RigOptions {
     pub rollback: Rollback = .Clean
     pub persist_fails: bool = false
     pub delayed_bg_job: Option<aether_exec.job_client.AsyncJobRecord> = .None
+    pub completed_bg_job: Option<aether_exec.job_client.AsyncJobRecord> = .None
 }
 
 @derive(Copy, std.Eq)
@@ -266,6 +267,10 @@ pub layer Wire.Rig(move state: std.sync.Shared<std.sync.Mutex<RigState>>): Wire,
     fn completed_jobs() -> Vec<aether_exec.job_client.AsyncJobRecord> {
         let out: Vec<aether_exec.job_client.AsyncJobRecord> = []
         std.sync.Shared.with_mutex<RigState, ()>(state, { mut st =>
+            if st.options.completed_bg_job is .Some(job) {
+                out.push(job.clone())
+                st.options.completed_bg_job = Option.None
+            }
             if st.options.delayed_bg_job is .Some(job) && st.bg_polls >= 1 {
                 let done = job.clone()
                 done.state = .Done

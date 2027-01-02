@@ -847,7 +847,12 @@ priv fn turn_failure(a: AgentLoop, message: str) -> TurnError needs { Session, F
 }
 
 priv fn record_usage(mut a: AgentLoop, step_number: u64, step: StepContext, streamed: StreamedStep) needs { Frontend, std.sys.Fs, std.sys.Clock } {
-    a.meter.record_turn_for_model(step.model, streamed.context_tokens, streamed.usage)
+    let reported_prompt = std.u64.saturating_add(
+        std.u64.saturating_add(streamed.usage.input_tokens, streamed.usage.cache_read_tokens),
+        streamed.usage.cache_write_tokens,
+    )
+    let active_ctx = if reported_prompt > 0 { reported_prompt } else { streamed.context_tokens }
+    a.meter.record_turn_for_model(step.model, active_ctx, streamed.usage)
     a.last_turn_usage.add_assign(streamed.usage)
     if a.kv_cache_monitor.finish_request(step_number, streamed.usage) is .Some(miss) {
         Frontend.emit(AgentEvent.KvCacheMiss { step: miss.step, provider: miss.provider.clone(), model: miss.model.clone(), reason: miss.reason.as_str(), expected_cached: miss.expected_cached, actual_cached: miss.actual_cached, missed_tokens: miss.missed_tokens, prev_cached: miss.prev_cached, first_diverging_slot: miss.first_diverging_slot.clone() })
@@ -865,7 +870,7 @@ priv fn record_usage(mut a: AgentLoop, step_number: u64, step: StepContext, stre
         reasoning_tokens: usage.reasoning_tokens,
         cache_read_tokens: usage.cache_read_tokens,
         cache_write_tokens: usage.cache_write_tokens,
-        context_tokens: streamed.context_tokens,
+        context_tokens: active_ctx,
         cost_usd: a.meter.estimated_cost_usd(),
     })
 }
@@ -1122,6 +1127,14 @@ priv fn batch_has_delegate_write(calls: Vec<aether_core.ToolCall>) -> bool {
     false
 }
 
+priv fn is_standalone_sleep_call(call: aether_core.ToolCall) -> bool {
+    if has_explicit_patch(call) { return false }
+    if call.name != "exec" && call.name != "sh" { return false }
+    let .Some(val) = call.arguments.get_view("cmd") else { return false }
+    let .Some(cmd) = val.as_str() else { return false }
+    aether_exec.executor.is_bare_sleep_cmd(cmd)
+}
+
 priv fn merge_agent_cancel_scope(cur: aether_policy.CancelScope, next: aether_policy.CancelScope) -> aether_policy.CancelScope {
     if cur == .DirectChildAndPinnedPgid || next == .DirectChildAndPinnedPgid { return .DirectChildAndPinnedPgid }
     if cur == .ProcessTree || next == .ProcessTree { return .ProcessTree }
@@ -1232,6 +1245,22 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streame
             let end = idx + 1
             while end < streamed.tool_calls.len() && streamed.tool_calls[end].name != "delegate" { end += 1 }
             let span_calls = streamed.tool_calls.slice(idx, end)
+            if span_calls.len() == 1 && is_standalone_sleep_call(span_calls[0]) {
+                let done_jobs = Tools.completed_jobs()
+                if !done_jobs.is_empty() {
+                    observe_completed_verifications(st, done_jobs.clone())
+                    let (notice, any_failed) = ingest_completed_jobs(mut st, done_jobs)
+                    if !notice.is_empty() {
+                        let call = span_calls[0]
+                        let res = aether_core.ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: notice.clone(), is_error: any_failed }
+                        Frontend.emit(AgentEvent.ToolEnd { name: res.name.clone(), id: res.tool_call_id.clone(), is_error: any_failed, output: notice })
+                        results.push(move res)
+                        delegate_mutated_flags.push(false)
+                        idx = end
+                        continue
+                    }
+                }
+            }
             let batch = Tools.execute_batch(move span_calls)
             for r in batch.results {
                 Frontend.emit(AgentEvent.ToolEnd { name: r.name.clone(), id: r.tool_call_id.clone(), is_error: r.is_error, output: r.output.clone() })

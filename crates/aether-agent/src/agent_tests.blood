@@ -753,3 +753,38 @@ test "passive yield awaits running verification bg job without bouncing an env b
         }
     }
 }
+
+test "standalone bare sleep returns already-completed bg job immediately and tracks server prompt tokens" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sleep-done")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        let done_job = aether_exec.job_client.AsyncJobRecord {
+            id: "j-done99",
+            cmd: "go test ./models",
+            cwd: root.clone(),
+            state: .Done,
+            started_unix_ms: 1000,
+            finished_unix_ms: .Some(1200),
+            exit_code: .Some(0),
+            elapsed_ms: .Some(200),
+            log_path: "/tmp/j-done99.log",
+            folded_summary: "ok models 0.2s",
+        }
+        let options = RigOptions { workspace: root.clone(), completed_bg_job: .Some(done_job) }
+        let script: Vec<ScriptReply> = [
+            ScriptReply.Stream { items: [call_item("c_slp", "exec", "{\"cmd\":\"sleep 60\"}"), usage_item(120, 15, 3000, 80)] },
+            ScriptReply.Stream { items: [say("TESTS_OK"), usage_item(50, 10, 3150, 0)] },
+        ]
+        provide { Wire.Rig(rig(options, move script)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let agent = new_agent("sleep-done", std.path.join(root, "sleep-done.task.json"))
+            let started = std.time.Timer.start()
+            assert turn_outcome(mut agent, agent_config("openai", .Some(4)), "wait for tests") == "TESTS_OK"
+            assert started.elapsed_ms() < 5000
+            assert agent.meter().active_context_tokens == 3200
+            let second_req = RigControl.request_text(1)
+            assert second_req.contains("j-done99")
+            assert second_req.contains("ok models 0.2s")
+        }
+    }
+}
