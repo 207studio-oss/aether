@@ -69,7 +69,7 @@ pub fn run_wrap_claude(paths: aether_rpc.AppPaths, args: WrapClaudeArgs) needs {
     defer std.sync.Shared.release_mutex(move shared)
     let attempt: str = new_identity(run_id, "hook_1")?.attempt_id.clone()
     let tools = aether_exec.executor.ToolExecutor.new(move settings, attempt)
-    if args.sh_timeout is .Some(_) { tools.set_default_shell_timeout(whole_seconds(args.sh_timeout)) }
+    tools.set_default_shell_timeout(whole_seconds(args.sh_timeout))
     let executor = std.sync.Shared.new_mutex<aether_exec.executor.ToolExecutor>(move tools)
     defer aether_agent.live.release_executor(move executor)
     provide { aether_exec.services.Seatbelt.Live, aether_exec.shell.Cancellation.Never } {

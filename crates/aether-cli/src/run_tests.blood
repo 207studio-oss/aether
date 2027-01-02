@@ -49,7 +49,7 @@ test "run flags set the agent prompt cache TTL and proactive compaction threshol
             defer aether_auth.AccountPool.close(move pool)
             let defaults: RunPlan = plan_run(paths, pool, run_of(["run", "hello"]))?
             assert defaults.config.cache_ttl == .None
-            assert defaults.config.compaction_threshold_tokens == .Some(160_000u64)
+            assert defaults.config.compaction_threshold_tokens == .Some(aether_core.default_compaction_threshold(defaults.config.model))
             let custom: RunPlan = plan_run(paths, pool, run_of(["run", "hello", "--provider", "anthropic", "--cache-ttl", "1h", "--compact-threshold", "95000"]))?
             assert custom.config.cache_ttl == .Some("1h")
             assert custom.config.compaction_threshold_tokens == .Some(95_000u64)

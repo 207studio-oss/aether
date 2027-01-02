@@ -1,7 +1,5 @@
 namespace aether_cli
 
-const PATCH_STDIN_MAX_BYTES: u64 = 67_108_864
-
 priv fn session_failure(e: aether_core.SessionError) -> CliError {
     CliError { message: e.message() }
 }
@@ -71,7 +69,7 @@ pub fn run_driver(sub: DriverCmd) needs { std.sys.Stdio } fails { CliError } {
 }
 
 pub fn run_apply_patch(workspace: str, policy: aether_policy.SandboxPolicy) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
-    let input: str = stdin_text(PATCH_STDIN_MAX_BYTES)?
+    let input: str = stdin_text_unbounded()?
     let out: str = try { aether_exec.apply_patch_cli.run_apply_patch_stdin(workspace, policy, input)? } catch {
         e => fail CliError { message: e.message.clone() },
     }

@@ -115,7 +115,7 @@ test "cli parses minimal functional defaults and unlimited flags" {
     assert defaults.max_turns == .None
     assert defaults.max_tokens == .None
     assert defaults.sh_timeout == .None
-    assert defaults.stream_idle_timeout == .Some(std.time.seconds(300))
+    assert defaults.stream_idle_timeout == .None
     assert defaults.connect_timeout == .Some(std.time.seconds(15))
 
     let custom: RunArgs = run_of([
@@ -141,7 +141,7 @@ test "run documents Anthropic cache TTL and proactive compaction" {
     assert help.output.contains("--cache-ttl <TTL>")
     assert help.output.contains("Anthropic only: 5m or 1h")
     assert help.output.contains("--compact-threshold <TOKENS>")
-    assert help.output.contains("default 160000; 0 disables proactive compaction")
+    assert help.output.contains("defaults to 85% of model context window; 0 disables proactive compaction")
 }
 
 test "run rejects unknown cache TTLs and invalid token thresholds" {

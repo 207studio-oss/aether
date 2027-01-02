@@ -310,7 +310,11 @@ priv fn plan_run(paths: aether_rpc.AppPaths, pool: aether_auth.AccountPool, args
             reasoning_effort: args.reasoning_effort.clone(),
             service_tier: args.service_tier.clone(),
             cache_ttl: args.cache_ttl.clone(),
-            compaction_threshold_tokens: if args.compact_threshold == 0 { .None } else { .Some(args.compact_threshold) },
+            compaction_threshold_tokens: match args.compact_threshold {
+                .Some(0) => .None,
+                .Some(n) => .Some(n),
+                .None => .Some(aether_core.default_compaction_threshold(model)),
+            },
             stream_idle_timeout_s: .Some(whole_seconds(args.stream_idle_timeout)),
             delegate_mode: args.delegate_mode,
         },

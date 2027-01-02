@@ -5,7 +5,6 @@ pub const RUN_HEARTBEAT_SECS: u64 = 15
 pub const SUPERVISOR_SUBCOMMAND: str = "__supervise-exec"
 pub const BG_RUNNER_SUBCOMMAND: str = "__aether_bg_runner"
 pub const POSITIONAL_PROMPT_WARNING: str = "[aether wrap-claude] warning: a positional prompt is visible to other users in process lists; pipe it via stdin instead (echo \"...\" | aether wrap-claude)"
-pub const STDIN_PROMPT_MAX_BYTES: u64 = 67_108_864
 
 pub fn command_name(command: Command) -> str {
     match command {
@@ -92,7 +91,8 @@ pub fn resolve_stdin_prompt(arg: Option<str>) -> str needs { std.sys.Stdio } fai
 
 priv fn read_stdin_prompt() -> Result<Vec<u8>, str> needs { std.sys.Stdio } {
     try {
-        let data: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(STDIN_PROMPT_MAX_BYTES)?
+        let data: std.bytes.Bytes = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut data)? > 0 {}
         .Ok(std.bytes.Bytes.into_vec(move data))
     } catch {
         std.sys.IoError { kind, path } => .Err(io_text(kind, path)),

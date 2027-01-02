@@ -140,6 +140,17 @@ priv fn announce_login(spec: aether_auth.ProviderAuthSpec, pkce: aether_auth.Pkc
     if !no_browser { open_browser(url) }
 }
 
+priv fn stdin_text_unbounded() -> str needs { std.sys.Stdio } fails { CliError } {
+    try {
+        let data: std.bytes.Bytes = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut data)? > 0 {}
+        data.to_str()?
+    } catch {
+        std.sys.IoError { kind, path } => fail CliError { message: io_text(kind, path) },
+        std.Malformed { .. } => fail CliError { message: "stream did not contain valid UTF-8" },
+    }
+}
+
 priv fn stdin_text(limit: u64) -> str needs { std.sys.Stdio } fails { CliError } {
     try {
         std.sys.Stdio.read_all_bytes(limit)?.to_str()?

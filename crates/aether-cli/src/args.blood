@@ -41,7 +41,6 @@ pub fn SandboxArg.to_config(arg: SandboxArg) -> aether_policy.SandboxConfig {
 }
 
 pub const MAX_TIMEOUT_SECS: u64 = 31_536_000
-priv const DEFAULT_COMPACT_THRESHOLD: u64 = 160_000
 
 pub fn whole_seconds(limit: Option<std.time.Duration>) -> Option<u64> {
     let .Some(bound) = limit else { return .None }
@@ -80,7 +79,7 @@ pub struct RunArgs {
     pub reasoning_effort: Option<aether_wire.ReasoningEffort>,
     pub service_tier: Option<str>,
     pub cache_ttl: Option<str> = .None,
-    pub compact_threshold: u64 = DEFAULT_COMPACT_THRESHOLD,
+    pub compact_threshold: Option<u64> = .None,
     pub effort_mode: EffortModeArg,
     pub done_check: Vec<str>,
     pub done_check_file: Option<str>,
@@ -280,10 +279,10 @@ priv fn run_opts() -> Vec<Opt> {
         value("provider", "openai", ""), value("model", "", ""), value("workspace", ".", ""), value("session", "", ""),
         value("max-turns", "0", ""), switch("json", "Print a single final JSON summary object on stdout after the run finishes"),
         value("sandbox", "auto", ""), value("sandbox-policy", "workspace-write", ""), switch("trust-hooks", ""),
-        value("max-tokens", "0", ""), value("sh-timeout", "0", ""), value("stream-idle-timeout", "300", ""),
+        value("max-tokens", "0", ""), value("sh-timeout", "0", ""), value("stream-idle-timeout", "0", ""),
         value("connect-timeout", "15", ""), value("reasoning-effort", "", ""), value("service-tier", "", ""),
         value("cache-ttl", "", "Prompt cache lifetime (Anthropic only: 5m or 1h; unset by default)"),
-        value("compact-threshold", "", "Proactive compaction threshold in tokens (default $DEFAULT_COMPACT_THRESHOLD; 0 disables proactive compaction). Compaction resets the prompt cache."),
+        value("compact-threshold", "", "Proactive compaction threshold in tokens (defaults to 85% of model context window; 0 disables proactive compaction). Compaction resets the prompt cache."),
         value("effort-mode", "adaptive", ""),
         many("done-check", DONE_CHECK_HELP), value("done-check-file", "", DONE_CHECK_FILE_HELP),
         value("done-check-max-retries", "6", RETRIES_HELP), switch("no-cow-rollback", ""), switch("enable-delegate", "Expose the parallel in-process delegate subagent tool"), value("delegate", "", "Parallel subagent mode: off, auto (enable on multi-module tasks), or on"), value("critic", "", ""),
@@ -300,8 +299,8 @@ priv fn run_opts() -> Vec<Opt> {
 priv fn serve_opts() -> Vec<Opt> {
     [
         value("workspace", ".", ""), value("sandbox", "auto", ""), switch("trust-hooks", ""), value("max-turns", "0", ""),
-        value("max-tokens", "0", ""), value("sh-timeout", "0", ""), value("stream-idle-timeout", "300", ""),
-        value("connect-timeout", "15", ""), value("max-rpc-line-bytes", "8388608", ""), value("effort-mode", "", ""),
+        value("max-tokens", "0", ""), value("sh-timeout", "0", ""), value("stream-idle-timeout", "0", ""),
+        value("connect-timeout", "15", ""), value("max-rpc-line-bytes", "0", ""), value("effort-mode", "", ""),
         switch("cleanup-on-eof", "Cancel active turns and archive sessions created on this connection when stdin reaches EOF"),
     ]
 }
@@ -708,6 +707,11 @@ priv fn delegate_mode_of(p: Parsed) -> aether_agent.DelegateMode fails { CliStop
     fail bad_choice("delegate", raw, "off, auto, on")
 }
 
+priv fn optional_arg_number(p: Parsed, name: str) -> Option<u64> fails { CliStop } {
+    if p.opt(name).is_none() { return .None }
+    .Some(number(p, name, 0)?)
+}
+
 priv fn run_args(p: Parsed) -> RunArgs fails { CliStop } {
     RunArgs {
         prompt: p.opt("prompt"),
@@ -727,7 +731,7 @@ priv fn run_args(p: Parsed) -> RunArgs fails { CliStop } {
         reasoning_effort: reasoning_of(p)?,
         service_tier: p.opt("service-tier"),
         cache_ttl: cache_ttl_of(p)?,
-        compact_threshold: number(p, "compact-threshold", DEFAULT_COMPACT_THRESHOLD)?,
+        compact_threshold: optional_arg_number(p, "compact-threshold")?,
         effort_mode: effort_of(p.text("effort-mode"))?,
         done_check: p.many("done-check"),
         done_check_file: p.opt("done-check-file"),
