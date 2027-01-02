@@ -40,6 +40,24 @@ pub fn ModelPricing.for_model(model: str) -> ModelPricing {
     ModelPricing {}
 }
 
+pub fn model_context_window(model: str) -> u64 {
+    let lower: str = std.text.ascii_lower_str(model)
+    if lower.contains("gemini") { return 1_000_000 }
+    if lower.contains("opus-4-6") || lower.contains("opus-4.6")
+        || lower.contains("sonnet-4-6") || lower.contains("sonnet-4.6")
+        || lower.contains("opus-5") || lower.contains("sonnet-5") {
+        return 1_000_000
+    }
+    if lower.contains("gpt-5") || lower.contains("gpt-6") || lower.contains("codex") {
+        return 272_000
+    }
+    200_000
+}
+
+pub fn default_compaction_threshold(model: str) -> u64 {
+    (model_context_window(model) * 85) / 100
+}
+
 pub fn ModelPricing.cost_usd(p: ModelPricing, u: Usage) -> f64 {
     (u.input_tokens.to_f64() * p.input_per_mtok_usd
         + u.output_tokens.to_f64() * p.output_per_mtok_usd

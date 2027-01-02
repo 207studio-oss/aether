@@ -1,17 +1,5 @@
 namespace aether_core
 
-priv const MAX_IN_MEMORY_RECEIPTS: u64 = 256
-priv const MAX_EVIDENCE_REFS: u64 = 64
-priv const MAX_CONSTRAINTS: u64 = 32
-priv const MAX_VERIFIED_RESULTS: u64 = 24
-priv const MAX_VERIFIED_FACTS: u64 = 48
-priv const MAX_DEAD_ENDS: u64 = 32
-priv const MAX_HYPOTHESES: u64 = 24
-priv const MAX_WORKING_TARGETS: u64 = 48
-priv const MAX_CHECKS: u64 = 64
-priv const MAX_BLOCKERS: u64 = 64
-priv const MAX_COMMAND_CHARS: u64 = 120
-priv const MAX_DETAIL_CHARS: u64 = 160
 priv const RECORD_ID_HEX: u64 = 16
 pub const EXEC_WRITES_UNTRACKED: str = "exec writes not tracked"
 
@@ -242,12 +230,6 @@ priv fn path_exists(path: str) -> bool needs { std.sys.Fs } fails { TaskStateErr
     }
 }
 
-priv fn keep_newest<T>(mut items: Vec<T>, limit: u64) {
-    while items.len() > limit {
-        let _ = items.try_remove(0)
-    }
-}
-
 pub fn TaskState.record_changed_file(mut s: TaskState, path: str, blake3_hex: str) {
     s.changed_files.insert(path.clone(), blake3_hex.clone())
     s.revision += 1
@@ -263,43 +245,6 @@ priv fn record_id(prefix: str) -> str needs { std.sys.Random, std.sys.Clock } {
     "${prefix}_$hex"
 }
 
-priv fn trim_ranked<T>(mut items: Vec<T>, limit: u64, rank: T -> u64 from { rank }) {
-    while items.len() > limit {
-        let at: u64 = 0
-        for i in 1..items.len() {
-            if rank(items[i]) < rank(items[at]) { at = i }
-        }
-        let _ = items.try_remove(at)
-    }
-}
-
-priv fn source_rank(source: LedgerSource) -> u64 {
-    if source == .Agent { 2 } else { 1 }
-}
-
-priv fn trim_checks(mut items: Vec<CheckRecord>) {
-    while items.len() > MAX_CHECKS {
-        let at: u64 = 0
-        for i in 0..items.len() {
-            if !is_current_check(items, i) {
-                at = i
-                break
-            }
-        }
-        let _ = items.try_remove(at)
-    }
-}
-
-priv fn TaskState.enforce_bounds(mut s: TaskState) {
-    keep_newest(mut s.verified_results, MAX_VERIFIED_RESULTS)
-    trim_ranked(mut s.verified_facts, MAX_VERIFIED_FACTS, { f => source_rank(f.source) })
-    trim_ranked(mut s.dead_ends, MAX_DEAD_ENDS, { d => if d.is_open() { source_rank(d.source) } else { 0 } })
-    trim_ranked(mut s.active_hypotheses, MAX_HYPOTHESES, { h => if h.active { 1 } else { 0 } })
-    keep_newest(mut s.working_targets, MAX_WORKING_TARGETS)
-    keep_newest(mut s.blockers, MAX_BLOCKERS)
-    trim_checks(mut s.checks)
-}
-
 pub fn run_directory(workspace: str, cwd: Option<str>) -> str {
     let flavor: std.path.PathFlavor = std.path.host_flavor()
     std.path.normalize_in(flavor, if cwd is .Some(dir) { std.path.join_in(flavor, workspace, dir) } else { workspace.clone() })
@@ -312,7 +257,7 @@ priv fn run_key_of(cmd: str, cwd: str) -> str {
 priv fn short_command(cmd: str) -> str {
     for line in cmd.lines() {
         let trimmed: str = trim_space(line)
-        if !trimmed.is_empty() { return take_chars(trimmed, MAX_COMMAND_CHARS) }
+        if !trimmed.is_empty() { return trimmed }
     }
     ""
 }
@@ -368,7 +313,6 @@ pub fn TaskState.record_verified_fact(
         source,
         recorded_at_ms: now_ms(),
     })
-    s.enforce_bounds()
     id
 }
 
@@ -411,7 +355,6 @@ priv fn TaskState.put_dead_end(mut s: TaskState, move dead: DeadEnd) -> str {
         }
     }
     let id: str = s.absorb_dead_end(dead)
-    s.enforce_bounds()
     id
 }
 
@@ -462,10 +405,9 @@ pub fn TaskState.observe_exec(mut s: TaskState, run: ExecObservation) needs { st
                 elapsed_ms: run.elapsed_ms,
             })
         }
-        s.enforce_bounds()
         return
     }
-    let detail: str = take_chars(redact_secrets(run.detail), MAX_DETAIL_CHARS)
+    let detail: str = redact_secrets(run.detail)
     let reason: str = "observed: exit=${run.exit_code}"
     if !detail.is_empty() { reason.push(": $detail") }
     let _ = s.put_dead_end(DeadEnd {
@@ -531,7 +473,6 @@ pub fn TaskState.record_check(mut s: TaskState, move check: CheckRecord, cwd: st
     rest.push(check)
     s.checks = move rest
     s.revision += 1
-    s.enforce_bounds()
 }
 
 priv fn same_blocker(a: BlockerRecord, b: BlockerRecord) -> bool {
@@ -558,7 +499,6 @@ pub fn TaskState.record_blocker(mut s: TaskState, text: str, needs_text: Option<
         needs: declared_opt(needs_text),
         recorded_at_ms: now_ms(),
     })
-    s.enforce_bounds()
     id
 }
 
@@ -593,7 +533,6 @@ pub fn TaskState.record_hypothesis(mut s: TaskState, text: str, source: LedgerSo
         if known.text == entry_text && known.source == source { at = std.num.max(at, known.recorded_at_ms + 1) }
     }
     let id: str = s.absorb_hypothesis(ActiveHypothesis { id: record_id("hyp"), text: entry_text, source, recorded_at_ms: at })
-    s.enforce_bounds()
     id
 }
 
@@ -638,7 +577,6 @@ pub fn TaskState.record_working_target(mut s: TaskState, path: str, summary: Opt
     let target_path: str = trim_space(path)
     if target_path.is_empty() { return }
     s.absorb_target(WorkingTarget { path: target_path, summary: declared_opt(summary), blake3: blake3.clone(), recorded_at_ms: now_ms() })
-    s.enforce_bounds()
 }
 
 pub fn TaskState.merge_session_state(mut s: TaskState, other: TaskState) {
@@ -668,7 +606,6 @@ priv fn TaskState.absorb_session(mut s: TaskState, other: TaskState) {
     if !other.latest_instruction.is_empty() { s.latest_instruction = other.latest_instruction.clone() }
     if !other.next_action.is_empty() { s.next_action = other.next_action.clone() }
     s.merge_session_state(other)
-    s.enforce_bounds()
 }
 
 pub fn ledger_lock_path(path: str) -> str { "$path.lock" }
@@ -722,18 +659,14 @@ pub fn TaskState.sync_locked<R>(mut s: TaskState, path: str, change: (mut TaskSt
     answer
 }
 
-priv fn tail_start(len: u64, keep: u64) -> u64 {
-    std.u64.saturating_sub(len, keep)
-}
-
 priv fn head_bytes(s: str, max_bytes: u64) -> str {
     s[0..s.floor_char_boundary(std.num.min(max_bytes, s.len()))].clone()
 }
 
-priv fn newest<T>(items: Vec<T>, keep: u64, describe: T -> str from { describe }) -> Vec<str> {
+priv fn newest_all<T>(items: Vec<T>, describe: T -> str from { describe }) -> Vec<str> {
     let lines: Vec<str> = []
     let i: u64 = items.len()
-    while i > tail_start(items.len(), keep) {
+    while i > 0 {
         i -= 1
         let line: str = describe(items[i])
         if !line.is_empty() { lines.push(line) }
@@ -747,7 +680,7 @@ priv fn evidence_tag(hash: Option<str>) -> str {
 
 pub fn VerifiedFact.describe(f: VerifiedFact) -> str {
     let out: str = "${evidence_tag(f.evidence_hash)}${one_line(f.text)}"
-    if f.source == .Agent && f.command is .Some(c) { out.push(" cmd=`${take_chars(one_line(c), 64)}`") }
+    if f.source == .Agent && f.command is .Some(c) { out.push(" cmd=`${one_line(c)}`") }
     out
 }
 
@@ -758,7 +691,7 @@ pub fn DeadEnd.describe(d: DeadEnd) -> str {
 
 pub fn CheckRecord.describe(c: CheckRecord) -> str {
     let cached: str = if c.cached { " cached" } else { "" }
-    "${c.id} `${take_chars(one_line(c.cmd), MAX_COMMAND_CHARS)}` exit=${c.exit_code} state=${head_bytes(c.state_hash, 12)}$cached"
+    "${c.id} `${one_line(c.cmd)}` exit=${c.exit_code} state=${head_bytes(c.state_hash, 12)}$cached"
 }
 
 pub fn describe_file(path: str, hash: str) -> str {
@@ -818,19 +751,19 @@ pub fn TaskState.render_handoff_capsule(s: TaskState, max_tokens: u64) -> str {
     if !s.next_action.is_empty() { header.push("next_action: ${s.next_action}") }
     header.push("files: $EXEC_WRITES_UNTRACKED")
     let sections: Vec<CapsuleSection> = []
-    sections.push(CapsuleSection.single("blockers", newest(s.blockers, 8, { b => b.describe() })))
-    sections.push(CapsuleSection.single("failed_checks", newest(s.current_checks(false), 8, { c => c.describe() })))
-    sections.push(CapsuleSection.single("constraints", newest(s.constraints, MAX_CONSTRAINTS, { c => one_line(c) })))
-    sections.push(CapsuleSection.single("dead_ends", newest(s.open_dead_ends(), 8, { d => d.describe() })))
-    sections.push(CapsuleSection.single("active_hypotheses", newest(s.open_hypotheses(), 8, { h => "[${h.id}] ${one_line(h.text)}" })))
-    sections.push(CapsuleSection.single("agent_notes", newest(s.facts_from(.Agent), 12, { f => f.describe() })))
-    sections.push(CapsuleSection.single("decisions", newest(s.decisions, 8, { d => one_line(d) })))
-    sections.push(CapsuleSection.single("passed_checks", newest(s.current_checks(true), 8, { c => c.describe() })))
-    sections.push(CapsuleSection.single("verified_results", newest(s.verified_results, 6, { v => one_line(v) })))
+    sections.push(CapsuleSection.single("blockers", newest_all(s.blockers, { b => b.describe() })))
+    sections.push(CapsuleSection.single("failed_checks", newest_all(s.current_checks(false), { c => c.describe() })))
+    sections.push(CapsuleSection.single("constraints", newest_all(s.constraints, { c => one_line(c) })))
+    sections.push(CapsuleSection.single("dead_ends", newest_all(s.open_dead_ends(), { d => d.describe() })))
+    sections.push(CapsuleSection.single("active_hypotheses", newest_all(s.open_hypotheses(), { h => "[${h.id}] ${one_line(h.text)}" })))
+    sections.push(CapsuleSection.single("agent_notes", newest_all(s.facts_from(.Agent), { f => f.describe() })))
+    sections.push(CapsuleSection.single("decisions", newest_all(s.decisions, { d => one_line(d) })))
+    sections.push(CapsuleSection.single("passed_checks", newest_all(s.current_checks(true), { c => c.describe() })))
+    sections.push(CapsuleSection.single("verified_results", newest_all(s.verified_results, { v => one_line(v) })))
     sections.push(CapsuleSection.single("changed_files", changed_file_lines(s)))
-    sections.push(CapsuleSection.single("working_targets", newest(s.working_targets, 12, { t => describe_target(t) })))
-    sections.push(CapsuleSection.single("evidence_refs", newest(s.evidence_refs, MAX_EVIDENCE_REFS, { r => r.clone() })))
-    sections.push(CapsuleSection.single("observed", newest(s.facts_from(.Harness), 12, { f => f.describe() })))
+    sections.push(CapsuleSection.single("working_targets", newest_all(s.working_targets, { t => describe_target(t) })))
+    sections.push(CapsuleSection.single("evidence_refs", newest_all(s.evidence_refs, { r => r.clone() })))
+    sections.push(CapsuleSection.single("observed", newest_all(s.facts_from(.Harness), { f => f.describe() })))
     render_capsule(header, sections, max_tokens)
 }
 
@@ -1186,10 +1119,6 @@ pub fn ToolReceiptLedger.in_memory() -> ToolReceiptLedger {
 priv fn insert_bounded_receipt(mut ledger: ToolReceiptLedger, move receipt: ToolReceipt) {
     let key: str = receipt.key.clone()
     ledger.receipts.insert(key, receipt)
-    while ledger.receipts.len() > MAX_IN_MEMORY_RECEIPTS {
-        let oldest: str = ledger.receipts.keys_view()[0].clone()
-        let _ = ledger.receipts.shift_remove(oldest)
-    }
 }
 
 priv fn read_receipts(path: str) -> Vec<u8> needs { std.sys.Fs } fails { TaskStateError } {

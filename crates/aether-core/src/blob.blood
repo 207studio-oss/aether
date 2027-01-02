@@ -1,8 +1,6 @@
 namespace aether_core
 
 pub const DEFAULT_SPILL_THRESHOLD: u64 = 3072
-priv const MAX_READ_SLICE_LINES: u64 = 400
-priv const MAX_INLINE_PREVIEW_BYTES: u64 = 2048
 
 pub enum BlobError {
     Io { error: std.sys.IoError }
@@ -70,23 +68,30 @@ pub fn BlobStore.put(store: BlobStore, data: [u8]) -> str needs { std.sys.Fs } f
     }
 }
 
-priv fn push_numbered(mut preview: str, number: u64, line: str) {
+priv fn formatted_numbered(number: u64, line: str) -> str {
     let shown: str = truncate_line(line, 240)
-    preview.push("$number: $shown\n")
+    "$number: $shown\n"
 }
 
-priv fn spill_preview(text: str, total_bytes: u64, handle: str) -> (str, u64) {
+priv fn push_numbered(mut preview: str, number: u64, line: str) {
+    preview.push(formatted_numbered(number, line))
+}
+
+priv fn spill_preview(text: str, total_bytes: u64, handle: str, preview_budget_bytes: u64) -> (str, u64) {
     let lines: Vec<str> = text.lines()
     let total: u64 = lines.len()
     let preview: str = "[spilled ${total_bytes}B / $total lines -> $handle]\n"
+    let byte_budget: u64 = std.num.max(preview_budget_bytes, 1)
     if total <= 35 {
         for idx in 0..total {
-            if preview.len() >= MAX_INLINE_PREVIEW_BYTES {
-                let next: u64 = idx + 1
-                preview.push("... (truncated single/short-line payload; use ctx(op='inspect_blob', blob='$handle', start_line=$next, max_lines=50))\n")
+            let row: str = formatted_numbered(idx + 1, lines[idx])
+            let next: u64 = idx + 1
+            let note: str = "... (truncated single/short-line payload; use ctx(op='inspect_blob', blob='$handle', start_line=$next, max_lines=50))\n"
+            if preview.len() + row.len() + note.len() >= byte_budget {
+                preview.push(note)
                 break
             }
-            push_numbered(mut preview, idx + 1, lines[idx])
+            preview.push(row)
         }
     } else {
         for idx in 0..20 {
@@ -111,7 +116,7 @@ pub fn BlobStore.spill_if_large(store: BlobStore, data: [u8], threshold: u64) ->
     let hash: str = store.put(data)?
     let short: str = hash[0..std.num.min(12u64, hash.len())].clone()
     let handle: str = "blob://$short"
-    let (preview, lines) = spill_preview(text, data.len(), handle)
+    let (preview, lines) = spill_preview(text, data.len(), handle, threshold)
     SpillOutcome.Spilled { hash, handle, bytes: data.len(), lines, preview }
 }
 
@@ -249,7 +254,7 @@ pub fn BlobStore.read_slice(store: BlobStore, handle_or_prefix: str, start_line:
     needs { std.sys.Fs }
     fails { BlobError }
 {
-    let limit: u64 = std.num.clamp(max_lines, 1, MAX_READ_SLICE_LINES)
+    let limit: u64 = std.num.max(max_lines, 1)
     read_slice_inner(store, handle_or_prefix, start_line, .Some(limit))?
 }
 

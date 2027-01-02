@@ -1,6 +1,5 @@
 namespace aether_core
 
-priv const RENDER_NODE_LIMIT: u64 = 500
 priv const MAX_SESSION_ID_BYTES: u64 = 64
 
 @derive(Eq)
@@ -809,16 +808,10 @@ pub fn SessionTree.render_tree(t: SessionTree) -> str {
         stack.push(RenderItem { id: roots[at].clone(), depth: 0, is_last: at + 1 == roots.len() })
     }
     let visited: Set<str> = Set.new()
-    let rendered: u64 = 0
     while stack.len() > 0 {
         let item: RenderItem = stack[stack.len() - 1].clone()
         stack.truncate(stack.len() - 1)
         if !visited.insert(item.id.clone()) { continue }
-        if rendered >= RENDER_NODE_LIMIT {
-            let more: u64 = std.u64.saturating_sub(t.order.len(), rendered)
-            out.push("... ($more more nodes)\n")
-            break
-        }
         let .Some(i) = t.index.lookup(item.id) else { continue }
         let indent: str = repeated("  ", std.num.min(item.depth, 24))
         let connector: str = if item.is_last { "└── " } else { "├── " }
@@ -827,7 +820,6 @@ pub fn SessionTree.render_tree(t: SessionTree) -> str {
         let nid: str = take_chars(t.nodes[i].id, 8)
         let desc: str = describe_node(t.nodes[i])
         out.push("$indent$connector$nid$head_mark$masked_mark $desc\n")
-        rendered += 1
         if t.children.get_view(item.id) is .Some(kids) {
             let k: u64 = kids.len()
             while k > 0 {

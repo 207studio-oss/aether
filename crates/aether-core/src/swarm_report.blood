@@ -152,7 +152,7 @@ priv fn opt_lines(text: Option<str>) -> Vec<str> {
 }
 
 priv fn check_lines(worker: SwarmWorker, passed: bool) -> Vec<str> {
-    newest(worker.state.current_checks(passed), MAX_CHECKS, { c => c.describe() })
+    newest_all(worker.state.current_checks(passed), { c => c.describe() })
 }
 
 priv fn worker_file_lines(worker: SwarmWorker) -> Vec<str> {
@@ -160,7 +160,7 @@ priv fn worker_file_lines(worker: SwarmWorker) -> Vec<str> {
 }
 
 priv fn agent_note_lines(worker: SwarmWorker) -> Vec<str> {
-    let lines: Vec<str> = newest(worker.state.facts_from(.Agent), MAX_VERIFIED_FACTS, { f => f.describe() })
+    let lines: Vec<str> = newest_all(worker.state.facts_from(.Agent), { f => f.describe() })
     for dead in worker.state.open_dead_ends() {
         if dead.source == .Agent { lines.push("dead end: ${dead.describe()}") }
     }
@@ -186,9 +186,9 @@ priv fn conflict_line(conflict: FileConflict) -> str {
 pub fn render_swarm_capsule(workers: Vec<SwarmWorker>, conflicts: Vec<FileConflict>, max_tokens: u64) -> str {
     let sections: Vec<CapsuleSection> = []
     sections.push(lane_section("unreadable", workers, { w => opt_lines(w.unreadable_error) }))
-    sections.push(lane_section("blockers", workers, { w => newest(w.state.blockers, MAX_BLOCKERS, { b => b.describe() }) }))
+    sections.push(lane_section("blockers", workers, { w => newest_all(w.state.blockers, { b => b.describe() }) }))
     sections.push(lane_section("failed_checks", workers, { w => check_lines(w, false) }))
-    sections.push(CapsuleSection.single("file_conflicts", newest(conflicts, conflicts.len(), { c => conflict_line(c) })))
+    sections.push(CapsuleSection.single("file_conflicts", newest_all(conflicts, { c => conflict_line(c) })))
     sections.push(lane_section("final_text", workers, { w => opt_lines(w.final_text) }))
     sections.push(lane_section("passed_checks", workers, { w => check_lines(w, true) }))
     sections.push(lane_section("files", workers, { w => worker_file_lines(w) }))
@@ -266,8 +266,8 @@ priv fn write_worker(mut w: std.json.Writer, worker: SwarmWorker) {
     w.begin_array()
     for dead in worker.state.dead_ends { write_dead_end(mut w, dead) }
     w.end_array()
-    write_strs(mut w, "agent_notes", newest(worker.state.facts_from(.Agent), MAX_VERIFIED_FACTS, { f => f.describe() }))
-    write_strs(mut w, "observed", newest(worker.state.facts_from(.Harness), MAX_VERIFIED_FACTS, { f => f.describe() }))
+    write_strs(mut w, "agent_notes", newest_all(worker.state.facts_from(.Agent), { f => f.describe() }))
+    write_strs(mut w, "observed", newest_all(worker.state.facts_from(.Harness), { f => f.describe() }))
     write_opt_str(mut w, "final_text", worker.final_text)
     write_swarm_usage(mut w, worker.usage)
     write_opt_str(mut w, "unreadable_error", worker.unreadable_error)

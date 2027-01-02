@@ -1,8 +1,6 @@
 namespace aether_core
 
 priv const CAPSULE_TRUNCATED: str = "[truncated to capsule budget]"
-priv const MAX_LINE_TOKENS: u64 = 200
-priv const MIN_LINE_TOKENS: u64 = 24
 priv const MIN_CLIPPED_TOKENS: u64 = 12
 
 pub struct CapsuleSection {
@@ -76,7 +74,7 @@ priv fn pick_lines(section: CapsuleSection, budget: u64) -> PickedLines {
         let line: str = "- ${section.lanes[lane][taken[lane]]}\n"
         let cost: u64 = estimate_tokens(line)
         let share: u64 = picked.left / std.num.max(unserved_lanes(section.lanes, taken), 1)
-        let allowed: u64 = std.num.min(std.num.clamp(share, MIN_LINE_TOKENS, MAX_LINE_TOKENS), picked.left)
+        let allowed: u64 = std.num.min(share, picked.left)
         if cost > allowed {
             if allowed < MIN_CLIPPED_TOKENS { return picked }
             line = "${clip_tokens(line.trim_end(), allowed - 1)}\n"
