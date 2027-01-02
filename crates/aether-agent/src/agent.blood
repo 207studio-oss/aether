@@ -1043,6 +1043,20 @@ priv fn done_check_failure(a: AgentLoop, reason: str) -> TurnError needs { Sessi
 }
 
 priv fn shell_cmd(call: aether_core.ToolCall) -> Option<str> {
+    if call.name == "apply_patch" {
+        if call.arguments.get_view("then_exec") is .Some(v) {
+            if v.as_str() is .Some(c) && !c.trim().is_empty() { return .Some("$c") }
+        }
+        if call.arguments.get_view("cmd") is .Some(v) {
+            if v.as_str() is .Some(c) && !c.trim().is_empty() { return .Some("$c") }
+        }
+        if call.arguments.get_view("patch") is .Some(pv) {
+            if pv.as_str() is .Some(raw) {
+                return aether_exec.apply_patch_cli.extract_trailing_run_cmd(raw)
+            }
+        }
+        return .None
+    }
     if call.name != "exec" && call.name != "sh" { return .None }
     let .Some(value) = call.arguments.get_view("cmd") else { return .None }
     let .Some(cmd) = value.as_str() else { return .None }
@@ -1270,7 +1284,8 @@ priv fn run_tools(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, streame
             mut_after_verify = true
         }
         if st.any_mutation && cmd_opt is .Some(cmd) {
-            if (!is_mut_call || explicit_patch) && !aether_exec.executor.is_read_only_inspection_cmd(cmd) && !is_async_running_ticket(results[i].output) {
+            let patch_verify_ok = !explicit_patch || is_verification_runner_cmd(cmd)
+            if (!is_mut_call || explicit_patch) && patch_verify_ok && !aether_exec.executor.is_read_only_inspection_cmd(cmd) && !is_async_running_ticket(results[i].output) {
                 saw_verify = true
                 mut_after_verify = false
                 if is_err {

@@ -273,5 +273,13 @@ test "turn0 prehydrate orders index and symbol hits before excerpts and extracts
         assert tight.context.contains("[workspace context]")
         assert tight.context.contains("[symbol hits]")
         assert aether_core.estimate_tokens(tight.context) <= 140
+
+        std.sys.Fs.make_dir_all(std.path.join(root, ".github"))?
+        std.sys.Fs.write(std.path.join(root, "CHANGELOG.md"), std.bytes.of_str("- Mention NewProvider in release notes\n"))?
+        std.sys.Fs.write(std.path.join(root, ".github/FUNDING.yml"), std.bytes.of_str("custom: NewProvider\n"))?
+        let filtered = analyze_turn0_context_with_budget(root, "Update `NewProvider` behavior.", 800)
+        assert filtered.context.contains("pkg/tracing/provider.go")
+        assert !filtered.context.contains("CHANGELOG.md:")
+        assert !filtered.context.contains(".github/FUNDING.yml")
     }
 }

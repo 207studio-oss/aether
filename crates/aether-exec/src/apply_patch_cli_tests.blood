@@ -152,3 +152,18 @@ test "anchored hunk context miss shows the matched anchor block" {
         assert err.contains("6:     let y = 2;")
     }
 }
+
+test "extract_trailing_run_cmd parses post-End-Patch command and ignores hunk lines" {
+    assert extract_trailing_run_cmd("*** Begin Patch\n*** Update File: a.go\n@@\n-x\n+y\n*** End Patch\n") == .None
+    let with_run = "*** Begin Patch\n*** Update File: a.go\n@@\n *** End Patch\n+*** Run: fake\n*** End Patch\n*** Run: gofmt -w a.go && go test ./pkg\n"
+    assert extract_trailing_run_cmd(with_run) == .Some("gofmt -w a.go && go test ./pkg")
+    assert extract_trailing_run_cmd("*** Begin Patch\n*** Update File: a.go\n@@\n-x\n+y\n*** End Patch\n*** Run:   \n") == .None
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("apc-run")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.write_text(std.path.join(t.path(), "a.go"), "package a\nvar x = 1\n")?
+        let out = outcome(t.path(), "*** Begin Patch\n*** Update File: a.go\n@@\n-var x = 1\n+var x = 2\n*** End Patch\n*** Run: echo hi\n")
+        assert out == "Success. Updated the following files:\nM a.go"
+        assert aether_exec.patch.read_utf8(std.path.join(t.path(), "a.go"))? == "package a\nvar x = 2\n"
+    }
+}

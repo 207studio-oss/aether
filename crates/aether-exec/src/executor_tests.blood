@@ -108,3 +108,47 @@ test "heavy build classifier matches build/test command heads and ignores search
     assert !is_heavy_build_cmd("env bg start -- go test ./...")
     assert !is_heavy_build_cmd("echo 'cargo test done'")
 }
+
+test "apply_patch executes trailing Run or then_exec on success and skips on patch failure" {
+    if std.os.windows() { return }
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, aether_exec.services.Seatbelt.Off, aether_exec.services.Approver.AllowAll, aether_exec.shell.Cancellation.Never, aether_exec.services.ReceiptLedger.Memory, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("patch-run")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = std.path.join(t.path(), "ws")
+        std.sys.Fs.make_dir_all(ws)?
+        std.sys.write_text(std.path.join(ws, "a.txt"), "old\n")?
+        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
+        let settings = ExecSettings.new(ws, .WorkspaceWrite, .None, aether_exec.hook_runner.HookRunner.disabled(), move blobs, .None)?
+        settings.with_supervisor(.InProcess)
+        let exec = ToolExecutor.new(move settings, "attempt-1")
+        defer ToolExecutor.close(move exec)
+
+        provide {
+            aether_exec.services.SessionOps.Tree(std.sync.Shared.new_mutex(aether_core.SessionTree.in_memory("s1"))),
+            aether_exec.services.TaskJournal.Ledger(std.sync.Shared.new_mutex(aether_core.TaskState.new("s1", "goal"))),
+        } {
+            let ok_patch = "*** Begin Patch\n*** Update File: a.txt\n@@\n-old\n+new\n*** End Patch\n*** Run: printf RAN_OK && cat a.txt"
+            let ok_call = aether_core.ToolCall { id: "1", name: "apply_patch", arguments: std.json.Value.parse("{\"patch\":${std.json.encode(ok_patch)}}")? }
+            let ok_out = exec.execute_one(ok_call)
+            assert !ok_out.result.is_error
+            assert ok_out.result.output.contains("M a.txt")
+            assert ok_out.result.output.contains("RAN_OKnew")
+
+            let bad_patch = "*** Begin Patch\n*** Update File: a.txt\n@@\n-missing\n+x\n*** End Patch\n*** Run: touch should_not_exist"
+            let bad_call = aether_core.ToolCall { id: "2", name: "apply_patch", arguments: std.json.Value.parse("{\"patch\":${std.json.encode(bad_patch)}}")? }
+            let bad_out = exec.execute_one(bad_call)
+            assert bad_out.result.is_error
+            assert !std.sys.Fs.exists(std.path.join(ws, "should_not_exist"))?
+
+            let json_patch = "*** Begin Patch\n*** Update File: a.txt\n@@\n-new\n+final\n*** End Patch"
+            let json_call = aether_core.ToolCall {
+                id: "3",
+                name: "apply_patch",
+                arguments: std.json.Value.parse("{\"patch\":${std.json.encode(json_patch)},\"then_exec\":\"printf THEN_OK && cat a.txt\"}")?,
+            }
+            let json_out = exec.execute_one(json_call)
+            assert !json_out.result.is_error
+            assert json_out.result.output.contains("THEN_OKfinal")
+        }
+    }
+}

@@ -549,10 +549,20 @@ priv struct ShellArgs {
 }
 
 priv fn shell_args(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall) -> ShellArgs needs { std.sys.Fs } fails { ArgError } {
-    let cmd = arg_str(call.arguments, "cmd") ?? ""
+    let raw_cmd = arg_str(call.arguments, "cmd") ?? ""
+    let then_exec = arg_str(call.arguments, "then_exec") ?? ""
     let patch: Option<str> = match arg_str(call.arguments, "patch") {
         .Some(raw) => if raw.trim().is_empty() { .None } else { .Some(raw) },
         .None => .None,
+    }
+    let cmd = if !raw_cmd.trim().is_empty() {
+        raw_cmd
+    } else if !then_exec.trim().is_empty() {
+        then_exec
+    } else if patch is .Some(p) {
+        aether_exec.apply_patch_cli.extract_trailing_run_cmd(p) ?? ""
+    } else {
+        ""
     }
     if cmd.trim().is_empty() && patch.is_none() { fail ArgError { message: "missing required string field: cmd or patch" } }
     let fallback_timeout = std.sync.Shared.with_mutex(state, { mut s => s.shell_timeout_s })

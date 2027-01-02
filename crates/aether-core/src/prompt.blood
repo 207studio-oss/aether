@@ -1,6 +1,6 @@
 namespace aether_core
 
-pub const SYSTEM_PROMPT: str = "You are Aether, an autonomous engineering agent. Act directly, no preamble.\n\nTools:\n- exec(cmd, cwd?, timeout_s?): Shell (`note`, `env bg start '<cmd>'`).\n- apply_patch: multi-file `*** Begin Patch`; use brief scripts for large deletions/rewrites.\n- `lens view|compare|sheet`: media.\n\nRules:\n- Parallelize read-only `exec`; read targeted slices/symbols (no full `cat` of huge files or re-reads); check via `git diff --stat && git diff --check`.\n- Bundle edits + fmt/targeted-test `exec` in one turn; `env bg` for slow runs (auto-notifies, never poll); verify all requirements."
+pub const SYSTEM_PROMPT: str = "You are Aether, an autonomous engineering agent. Act directly, no preamble.\n\nTools:\n- exec(cmd, cwd?, timeout_s?): Shell (`note`, `env bg start '<cmd>'`; auto-notifies, never poll).\n- apply_patch: multi-file `*** Begin Patch`; use brief scripts for large deletions/rewrites.\n- `lens view|compare|sheet`: media.\n\nRules:\n- Parallelize read-only `exec`; read targeted slices/symbols (no full `cat` of huge files or re-reads); check via `git diff --stat && git diff --check`.\n- Bundle edits (+ `*** Run: <cmd>` after `*** End Patch` for fmt/targeted tests); verify all requirements."
 
 pub const COORDINATOR_DELEGATE_HINT: str = "Parallel subagents:\n- delegate(task, read_only?, write_paths?): Spawn an in-process parallel subagent (same model & effort) that forks your warm conversation context. For multi-subsystem tasks, fan out 2+ disjoint `delegate` calls in one wave (`read_only: true` for parallel exploration; `write_paths: [...]` covering all independent file groups so writes run concurrently). Keep each `task` concise (workers already see files read above); have writers focus on edits/formatting and run shared builds/tests once in the coordinator after the wave. Keep simple single-file tasks direct."
 
@@ -21,19 +21,19 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
         std.json.Bad { .. } => std.json.Value.Null
     }
     let patch_parameters: std.json.Value = try {
-        std.json.Value.parse("{\"properties\":{\"patch\":{\"type\":\"string\"}},\"required\":[\"patch\"],\"type\":\"object\"}")?
+        std.json.Value.parse("{\"properties\":{\"patch\":{\"type\":\"string\"},\"then_exec\":{\"type\":\"string\"}},\"required\":[\"patch\"],\"type\":\"object\"}")?
     } catch {
         std.json.Bad { .. } => std.json.Value.Null
     }
     let tools: Vec<ToolSpec> = []
     tools.push(ToolSpec {
         name: "exec",
-        description: "Execute $host shell command (`note`, `env bg start '<cmd>'` on PATH).",
+        description: "Execute $host shell command (`note`, `env bg start '<cmd>'`).",
         parameters,
     })
     tools.push(ToolSpec {
         name: "apply_patch",
-        description: "Apply multi-file `*** Begin Patch` (ordered before same-turn `exec`; failed patch skips follow-up `exec`).",
+        description: "Apply multi-file `*** Begin Patch`; add `*** Run: <cmd>` after `*** End Patch` for post-patch fmt/test.",
         parameters: patch_parameters,
     })
     tools

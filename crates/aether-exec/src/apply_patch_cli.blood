@@ -45,6 +45,36 @@ priv fn write_file(path: str, content: str) needs { std.sys.Fs } fails { ApplyPa
     }
 }
 
+pub fn extract_trailing_run_cmd(input: str) -> Option<str> {
+    let lines: Vec<str> = []
+    for line in input.lines() { lines.push(line.clone()) }
+    let end_idx: Option<u64> = .None
+    for i in 0..lines.len() {
+        let raw = lines[i]
+        if raw.starts_with("***") && raw.trim() == "*** End Patch" {
+            end_idx = .Some(i)
+        }
+    }
+    let .Some(after_end) = end_idx else { return .None }
+    let cmds: Vec<str> = []
+    let in_run = false
+    for i in (after_end + 1)..lines.len() {
+        let raw = lines[i]
+        let trimmed = raw.trim()
+        if trimmed.starts_with("*** Run:") {
+            in_run = true
+            let tail = trimmed[8..trimmed.len()].trim()
+            if !tail.is_empty() { cmds.push(tail) }
+        } else if in_run {
+            if trimmed.starts_with("*** ") { break }
+            if !trimmed.is_empty() { cmds.push(raw.clone()) }
+        }
+    }
+    if cmds.is_empty() { return .None }
+    let joined = std.text.join(cmds, "\n").trim()
+    if joined.is_empty() { .None } else { .Some(joined) }
+}
+
 pub fn run_apply_patch_with_gate(gate: aether_policy.PolicyGate, input: str) -> str needs { std.sys.Fs } fails { ApplyPatchError } {
     let ops = parse_patch_input(input)?
     if ops.len() == 0 { fail ApplyPatchError { message: "empty patch: no file operations found" } }
