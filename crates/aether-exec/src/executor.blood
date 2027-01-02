@@ -661,7 +661,7 @@ priv fn detach(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mut
         let pending: Option<i32> = .None
         let waited = if wall_yield {
             aether_exec.job_client.wait_started_job(job_dir, move started, secs.value * 1000, mut pending)
-        } else if parallel_gen is .Some(gen) && !is_read_only_inspection_cmd(args.cmd) {
+        } else if parallel_gen is .Some(gen) && (is_heavy_build_cmd(args.cmd) || aether_exec.job_client.is_verification_runner_cmd(args.cmd)) {
             aether_exec.job_client.wait_started_job_with_sibling(job_dir, move started, secs.value * 1000, hard_limit_ms, .Some(0), { => is_sibling_done(state, gen) }, mut pending)
         } else {
             aether_exec.job_client.wait_started_job_idle(job_dir, move started, secs.value * 1000, hard_limit_ms, mut pending)
@@ -1312,8 +1312,10 @@ priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mu
         if try_consume_speculative(settings, state, call, args, cmd_cwd) is .Some(hit) {
             return with_advisory(move hit, advisory)
         }
-        if try_intercept_sleep_wait(settings, state, call, args) is .Some(waited) {
-            return with_advisory(move waited, advisory)
+        if parallel_gen.is_none() {
+            if try_intercept_sleep_wait(settings, state, call, args) is .Some(waited) {
+                return with_advisory(move waited, advisory)
+            }
         }
     }
     let (detach_secs, wall_yield) = if args.yield_s is .Some(ys) && ys.value > 0 {
