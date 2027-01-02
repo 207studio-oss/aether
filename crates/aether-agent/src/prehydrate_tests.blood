@@ -201,3 +201,77 @@ test "turn0 analysis classifies single-module vs multi-module tasks deterministi
         assert greenfield.distinct_modules == ["src/components", "src/lib"]
     }
 }
+
+test "turn0 prehydrate orders index and symbol hits before excerpts and extracts symbol blocks or outlines on large files" {
+    assert turn0_token_budget(.None) == DEFAULT_CONTEXT_BUDGET_TOKENS / 64
+    assert turn0_token_budget(.Some(0)) == DEFAULT_CONTEXT_BUDGET_TOKENS / 64
+    assert turn0_token_budget(.Some(64_000)) == 1000
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("prehydrate-structured")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        std.sys.Fs.make_dir_all(std.path.join(root, "pkg/search"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "pkg/tracing"))?
+
+        let py_lines: Vec<str> = []
+        for i in 1..=260 {
+            py_lines.push("IMPORT_NOISE_$i = $i")
+        }
+        py_lines.push("")
+        py_lines.push("def helper_alpha():")
+        py_lines.push("    return 1")
+        py_lines.push("")
+        py_lines.push("@cached")
+        py_lines.push("def target_handler(doc):")
+        py_lines.push("    key = doc.get('key')")
+        py_lines.push("    return key")
+        py_lines.push("")
+        py_lines.push("def trailing_other():")
+        py_lines.push("    return 99")
+        std.sys.Fs.write(std.path.join(root, "pkg/search/engine.py"), std.bytes.of_str(std.text.join(py_lines, "\n")))?
+
+        let go_lines: Vec<str> = ["package tracing"]
+        for i in 1..=240 {
+            go_lines.push("const pad$i = $i")
+        }
+        go_lines.push("func NewProvider(name string) int {")
+        go_lines.push("    if name == \"\" {")
+        go_lines.push("        return 0")
+        go_lines.push("    }")
+        go_lines.push("    return 1")
+        go_lines.push("}")
+        go_lines.push("func UnusedTail() int { return 2 }")
+        std.sys.Fs.write(std.path.join(root, "pkg/tracing/provider.go"), std.bytes.of_str(std.text.join(go_lines, "\n")))?
+
+        let anchored = analyze_turn0_context_with_budget(root, "Fix `target_handler` in `pkg/search/engine.py` and `NewProvider` in `pkg/tracing/provider.go`.", 800)
+        let sym_pos = anchored.context.find("[symbol hits]")?
+        let file_pos = anchored.context.find("--- pkg/search/engine.py")?
+        assert sym_pos < file_pos
+        assert anchored.context.contains("@cached")
+        assert anchored.context.contains("def target_handler(doc):")
+        assert anchored.context.contains("return key")
+        assert !anchored.context.contains("IMPORT_NOISE_10")
+        assert anchored.context.contains("func NewProvider(name string) int {")
+        assert !anchored.context.contains("const pad10 = 10")
+        assert aether_core.estimate_tokens(anchored.context) <= 800
+
+        let outlined = analyze_turn0_context_with_budget(root, "Review `pkg/search/engine.py` for cleanup.", 600)
+        assert outlined.context.contains("--- pkg/search/engine.py (outline of 271 lines) ---")
+        assert outlined.context.contains("def helper_alpha():")
+        assert outlined.context.contains("def target_handler(doc):")
+        assert !outlined.context.contains("IMPORT_NOISE_10")
+        assert aether_core.estimate_tokens(outlined.context) <= 600
+
+        let line_anchored = analyze_turn0_context_with_budget(root, "Fix the edge case at `pkg/tracing/provider.go:244`.", 600)
+        assert line_anchored.context.contains("func NewProvider(name string) int {")
+        assert line_anchored.context.contains("return 0")
+        assert !line_anchored.context.contains("const pad10 = 10")
+        assert aether_core.estimate_tokens(line_anchored.context) <= 600
+
+        let tight = analyze_turn0_context_with_budget(root, "Fix `target_handler` in `pkg/search/engine.py`.", 140)
+        assert tight.context.contains("[workspace context]")
+        assert tight.context.contains("[symbol hits]")
+        assert aether_core.estimate_tokens(tight.context) <= 140
+    }
+}

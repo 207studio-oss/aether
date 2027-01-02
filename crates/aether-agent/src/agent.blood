@@ -320,7 +320,8 @@ priv fn begin_turn(mut a: AgentLoop, cfg: AgentConfig, user_prompt: str, media: 
     let prompt_text: str = user_prompt.clone()
     let turn0_parallelizable: bool = true
     if initial_nodes == 0 {
-        let analysis = analyze_turn0_context(Tools.workspace(), user_prompt)
+        let budget = turn0_token_budget(cfg.compaction_threshold_tokens)
+        let analysis = analyze_turn0_context_with_budget(Tools.workspace(), user_prompt, budget)
         turn0_parallelizable = analysis.parallelizable
         if !analysis.context.is_empty() {
             prompt_text = "$user_prompt\n\n${analysis.context}"
