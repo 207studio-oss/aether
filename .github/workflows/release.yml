@@ -45,17 +45,23 @@ jobs:
           path: binaries
       - name: Package archives
         run: |
-          mkdir -p dist/raw dist/archives package-mac package-linux package-linux-arm64 package-win
-          cp binaries/aether-aarch64-apple-darwin binaries/aether-x86_64-unknown-linux-gnu binaries/aether-aarch64-unknown-linux-gnu binaries/aether-x86_64-pc-windows-msvc.exe dist/raw/
+          mkdir -p dist/raw dist/archives package-mac package-linux package-linux-musl package-linux-arm64 package-linux-arm64-musl package-win
+          cp binaries/aether-aarch64-apple-darwin binaries/aether-x86_64-unknown-linux-gnu binaries/aether-x86_64-unknown-linux-musl binaries/aether-aarch64-unknown-linux-gnu binaries/aether-aarch64-unknown-linux-musl binaries/aether-x86_64-pc-windows-msvc.exe dist/raw/
           cp binaries/aether-aarch64-apple-darwin package-mac/aether
           chmod +x package-mac/aether
           tar -czf dist/archives/aether-aarch64-apple-darwin.tar.gz -C package-mac aether
           cp binaries/aether-x86_64-unknown-linux-gnu package-linux/aether
           chmod +x package-linux/aether
           tar -czf dist/archives/aether-x86_64-unknown-linux-gnu.tar.gz -C package-linux aether
+          cp binaries/aether-x86_64-unknown-linux-musl package-linux-musl/aether
+          chmod +x package-linux-musl/aether
+          tar -czf dist/archives/aether-x86_64-unknown-linux-musl.tar.gz -C package-linux-musl aether
           cp binaries/aether-aarch64-unknown-linux-gnu package-linux-arm64/aether
           chmod +x package-linux-arm64/aether
           tar -czf dist/archives/aether-aarch64-unknown-linux-gnu.tar.gz -C package-linux-arm64 aether
+          cp binaries/aether-aarch64-unknown-linux-musl package-linux-arm64-musl/aether
+          chmod +x package-linux-arm64-musl/aether
+          tar -czf dist/archives/aether-aarch64-unknown-linux-musl.tar.gz -C package-linux-arm64-musl aether
           cp binaries/aether-x86_64-pc-windows-msvc.exe package-win/aether.exe
           zip -j dist/archives/aether-x86_64-pc-windows-msvc.zip package-win/aether.exe
       - name: Generate SHA256SUMS.txt and manifest.json
@@ -81,7 +87,7 @@ jobs:
                   digest, name = parts
                   target = name.removeprefix("aether-").removesuffix(".exe")
                   assets[target] = {"name": name, "sha256": digest}
-          targets = {"aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc"}
+          targets = {"aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl", "x86_64-pc-windows-msvc"}
           raw = set()
           archives = set()
           for target in targets:

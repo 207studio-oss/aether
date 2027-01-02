@@ -501,3 +501,23 @@ test "an unstamped build keeps a same version release out unless forced" {
         assert file_text(exe)? == "released-binary"
     }
 }
+
+test "linux abi detection prefers musl on alpine without glibc and falls back safely" {
+    assert linux_abi_from_probes(true, false, false) == "unknown-linux-gnu"
+    assert linux_abi_from_probes(true, true, false) == "unknown-linux-gnu"
+    assert linux_abi_from_probes(false, true, false) == "unknown-linux-musl"
+    assert linux_abi_from_probes(false, false, true) == "unknown-linux-musl"
+    assert linux_abi_from_probes(false, false, false) == "unknown-linux-gnu"
+
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-musl")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let exe: str = seed_exe(dir, "old")?
+        let digest: str = sha256_hex(bytes_of("musl-bin"))
+        let manifest: str = manifest_for("nightly", "0.2.0", "musl123", "", "x86_64-unknown-linux-musl", "aether-x86_64-unknown-linux-musl", digest)
+        mock_release(manifest, "aether-x86_64-unknown-linux-musl", "musl-bin", .None)
+        let res: UpdateReport = must_update(UpdateArgs { nightly: true, check: true }, context("0.1.0", "old", 0, "x86_64-unknown-linux-gnu", exe, .Some(BASE), GITHUB_API_BASE))
+        assert res.text("status") == "update_available"
+        assert res.text("target") == "x86_64-unknown-linux-musl"
+    }
+}

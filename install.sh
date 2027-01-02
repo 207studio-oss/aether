@@ -49,7 +49,13 @@ ARCH="$(uname -m)"
 
 case "$OS" in
   Darwin) TARGET_OS="apple-darwin" ;;
-  Linux)  TARGET_OS="unknown-linux-gnu" ;;
+  Linux)
+    if [ -f /etc/alpine-release ] || (command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl) || { [ ! -e /lib64/ld-linux-x86-64.so.2 ] && [ ! -e /lib/ld-linux-aarch64.so.1 ] && ls /lib/ld-musl-*.so.* >/dev/null 2>&1; }; then
+      TARGET_OS="unknown-linux-musl"
+    else
+      TARGET_OS="unknown-linux-gnu"
+    fi
+    ;;
   MINGW*|MSYS*|CYGWIN*|Windows_NT)
     err "Windows detected: run PowerShell one-liner: irm https://raw.githubusercontent.com/$REPO/main/install.ps1 | iex"
     ;;

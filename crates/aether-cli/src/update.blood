@@ -334,6 +334,12 @@ priv fn select_manifest_target(manifest: ReleaseManifest, target: str) -> str fa
     if target == "x86_64-pc-windows-gnu" && manifest.assets.contains("x86_64-pc-windows-msvc") {
         return "x86_64-pc-windows-msvc"
     }
+    if target == "x86_64-unknown-linux-gnu" && manifest.assets.contains("x86_64-unknown-linux-musl") {
+        return "x86_64-unknown-linux-musl"
+    }
+    if target == "aarch64-unknown-linux-gnu" && manifest.assets.contains("aarch64-unknown-linux-musl") {
+        return "aarch64-unknown-linux-musl"
+    }
     let available: Vec<str> = []
     for key in manifest.assets.keys_view() {
         available.push(key.clone())
@@ -723,7 +729,27 @@ priv fn put_common(mut r: UpdateReport, cx: UpdateContext, manifest: ReleaseMani
     put_text(mut r, "path", cx.target_exe)
 }
 
-pub fn update_target_triple() -> str needs { std.sys.Env } {
+pub fn linux_abi_from_probes(has_glibc_loader: bool, has_musl_loader: bool, has_alpine_release: bool) -> str {
+    if !has_glibc_loader && (has_musl_loader || has_alpine_release) {
+        return "unknown-linux-musl"
+    }
+    "unknown-linux-gnu"
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn detect_linux_abi() -> str needs { std.sys.Fs } {
+    let has_glibc: bool = path_exists("/lib64/ld-linux-x86-64.so.2") || path_exists("/lib/ld-linux-aarch64.so.1")
+    let has_musl: bool = path_exists("/lib/ld-musl-x86_64.so.1") || path_exists("/lib/ld-musl-aarch64.so.1")
+    let has_alpine: bool = path_exists("/etc/alpine-release")
+    linux_abi_from_probes(has_glibc, has_musl, has_alpine)
+}
+
+pub fn update_target_triple() -> str needs { std.sys.Env, std.sys.Fs } {
     let arch: str = "unknown"
     if std.os.host_arch() is .Some(found) {
         arch = match found {
@@ -744,7 +770,7 @@ pub fn update_target_triple() -> str needs { std.sys.Env } {
     }
     let suffix: str = match std.os.target() {
         .MacOs => "apple-darwin",
-        .Linux => "unknown-linux-gnu",
+        .Linux => detect_linux_abi(),
         .Windows => "pc-windows-msvc",
         _ => "unknown",
     }

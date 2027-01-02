@@ -100,6 +100,11 @@ jobs:
           ./dist/aether-x86_64-unknown-linux-gnu inspect-prompt
           ./dist/aether-x86_64-unknown-linux-gnu bench
           ./dist/aether-x86_64-unknown-linux-gnu doctor
+      - name: Build static Linux x86_64 musl binary and verify
+        run: |
+          BLOOD_CPU=generic vein blood build aether_cli.main --emit ir --target x86_64-unknown-linux-musl -o dist-linux-musl-ir
+          sh .github/scripts/linux-musl.sh link dist-linux-musl-ir dist/aether-x86_64-unknown-linux-musl "aether ${{ steps.identity.outputs.version }} (${{ steps.identity.outputs.git_hash }})"
+          ./dist/aether-x86_64-unknown-linux-musl --version
       - name: Upload Linux binary
         if: github.event_name == 'push'
         uses: actions/upload-artifact@v7
@@ -110,8 +115,10 @@ jobs:
           retention-days: 3
       - name: Emit Linux arm64 LLVM IR
         run: |
-          vein blood build aether_cli.main --emit ir --target aarch64-unknown-linux-gnu -o dist-linux-arm64-ir
+          BLOOD_CPU=generic vein blood build aether_cli.main --emit ir --target aarch64-unknown-linux-gnu -o dist-linux-arm64-ir
+          BLOOD_CPU=generic vein blood build aether_cli.main --emit ir --target aarch64-unknown-linux-musl -o dist-linux-arm64-ir/musl-ir
           cp .github/scripts/linux-norelr.sh dist-linux-arm64-ir/linux-norelr.sh
+          cp .github/scripts/linux-musl.sh dist-linux-arm64-ir/linux-musl.sh
       - name: Upload Linux arm64 IR artifact
         uses: actions/upload-artifact@v7
         with:
@@ -139,18 +146,21 @@ jobs:
           cp linux-arm64-ir/blood0 dist/aether-aarch64-unknown-linux-gnu
           chmod +x dist/aether-aarch64-unknown-linux-gnu
           sh linux-arm64-ir/linux-norelr.sh verify ./dist/aether-aarch64-unknown-linux-gnu 2.31
+          sh linux-arm64-ir/linux-musl.sh link linux-arm64-ir/musl-ir dist/aether-aarch64-unknown-linux-musl "aether ${{ needs.linux-build.outputs.version }} (${{ needs.linux-build.outputs.git_hash }})"
       - name: Verify native Linux arm64 binary
         env:
           EXPECTED: aether ${{ needs.linux-build.outputs.version }} (${{ needs.linux-build.outputs.git_hash }})
         run: |
-          actual=$(./dist/aether-aarch64-unknown-linux-gnu --version)
-          if [ "$actual" != "$EXPECTED" ]; then
-            echo "binary reports '$actual', expected '$EXPECTED'" >&2
-            exit 1
-          fi
-          ./dist/aether-aarch64-unknown-linux-gnu inspect-prompt
-          ./dist/aether-aarch64-unknown-linux-gnu doctor
-          ./dist/aether-aarch64-unknown-linux-gnu bench
+          for bin in ./dist/aether-aarch64-unknown-linux-gnu ./dist/aether-aarch64-unknown-linux-musl; do
+            actual=$("$bin" --version)
+            if [ "$actual" != "$EXPECTED" ]; then
+              echo "$bin reports '$actual', expected '$EXPECTED'" >&2
+              exit 1
+            fi
+            "$bin" inspect-prompt
+            "$bin" doctor
+            "$bin" bench
+          done
       - name: Upload Linux arm64 binary
         if: github.event_name == 'push'
         uses: actions/upload-artifact@v7
