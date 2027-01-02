@@ -47,7 +47,7 @@ test "bg_cli_runs_a_job_through_the_real_runner_and_formats_it" {
         )
         let id: str = ticket_id(started)
         let bg_cmd = if std.os.windows() { "bg" } else { "env bg" }
-        assert started == "[async job=$id state=running elapsed=0s cmd=`printf 'BG_OK\\n'`]\nRunning in background (auto-notifies on completion; stop without tool calls to await automatically, or cancel via $bg_cmd kill $id)."
+        assert started == "[async job=$id state=running elapsed=0s cmd=`printf 'BG_OK\\n'`]\nRunning in background (auto-notifies on completion; run `$bg_cmd wait $id` when ready for its output, or `$bg_cmd kill $id` to cancel)."
         let spec: str = std.sys.Fs.read_text(aether_exec.job_client.spec_path(dir, id))?
         assert spec.contains("\"sandbox_policy\": \"workspace_write\"")
         assert spec.contains("\"sandbox\": \"none\"")
