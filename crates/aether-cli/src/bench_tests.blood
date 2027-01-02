@@ -161,7 +161,7 @@ test "substrate samples hold the invariants the report claims" {
             assert long.compactions >= 1
             assert long.epoch >= long.compactions
             assert steer.prefix_preserved
-            assert steer.ledger_len == 256
+            assert steer.ledger_len == 500
             assert steer.pruned_blobs >= 1
         }
     }
