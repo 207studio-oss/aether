@@ -28,12 +28,13 @@ pub struct FoldBudget {
 pub fn dynamic_fold_limits(cmd: str, budget: FoldBudget) -> (u64, u64) {
     let divisor = std.num.max(budget.batch_calls, 1)
     let per_call_tokens = budget.headroom_tokens / divisor
+    let per_call_chars = std.u64.saturating_mul(per_call_tokens, 4)
     if is_file_read_command(cmd) {
-        let chars = std.num.max(per_call_tokens / 2, 1)
+        let chars = std.num.max(per_call_chars / 4, 1)
         let lines = std.num.max(chars / 4, 1)
         return (chars, lines)
     }
-    let chars = std.num.max(per_call_tokens / 16, 1)
+    let chars = std.num.max(per_call_chars / 8, 1)
     let lines = std.num.max(chars / 4, 1)
     (chars, lines)
 }
@@ -149,7 +150,7 @@ priv fn is_file_read_command(cmd: str) -> bool {
             in_pipe_tail = true
             continue
         }
-        if is_operator(raw_tok) {
+        if is_operator(raw_tok) || raw_tok == "do" || raw_tok == "then" || raw_tok == "else" {
             segment_start = true
             in_pipe_tail = false
             continue
@@ -200,17 +201,114 @@ priv fn is_exact_audit_command(cmd: str) -> bool {
     false
 }
 
+priv fn invoked_command_tokens(trimmed: str) -> Vec<str> {
+    let raw = std.text.split_whitespace(trimmed)
+    let i: u64 = 0
+    while i < raw.len() {
+        let tok = strip_openers(raw[i])
+        if tok.is_empty() || is_assignment(tok) {
+            i += 1
+            continue
+        }
+        let base = basename_token(tok)
+        if base == "env" || base == "command" || base == "time" || base == "nice" || base == "nohup" || base == "stdbuf" {
+            i += 1
+            while i < raw.len() && raw[i].starts_with("-") {
+                let flag = raw[i]
+                i += 1
+                if (base == "env" && (flag == "-u" || flag == "-C" || flag == "--chdir"))
+                    || (base == "nice" && flag == "-n")
+                    || (base == "stdbuf" && (flag == "-i" || flag == "-o" || flag == "-e")) {
+                    if i < raw.len() { i += 1 }
+                }
+            }
+            continue
+        }
+        if base == "timeout" {
+            i += 1
+            while i < raw.len() && raw[i].starts_with("-") {
+                let flag = raw[i]
+                i += 1
+                if flag == "-s" || flag == "-k" || flag == "--signal" || flag == "--kill-after" {
+                    if i < raw.len() { i += 1 }
+                }
+            }
+            if i < raw.len() { i += 1 }
+            continue
+        }
+        if base == "xvfb-run" {
+            i += 1
+            while i < raw.len() && raw[i].starts_with("-") {
+                let flag = raw[i]
+                i += 1
+                if flag == "-n" || flag == "-f" || flag == "-e" || flag == "-s" || flag == "-p" || flag == "-w" {
+                    if i < raw.len() { i += 1 }
+                }
+            }
+            continue
+        }
+        if base == "npx" || base == "pnpx" || base == "bunx" {
+            i += 1
+            while i < raw.len() && raw[i].starts_with("-") { i += 1 }
+            continue
+        }
+        if (base == "uv" || base == "poetry" || base == "pipenv" || base == "pdm") && i + 1 < raw.len() && raw[i + 1] == "run" {
+            i += 2
+            continue
+        }
+        if (base == "pnpm" || base == "yarn" || base == "bundle") && i + 1 < raw.len() && raw[i + 1] == "exec" {
+            i += 2
+            continue
+        }
+        break
+    }
+    let out: Vec<str> = []
+    for k in i..raw.len() {
+        let tok = if k == i { basename_token(strip_openers(raw[k])) } else { raw[k].clone() }
+        out.push(tok)
+    }
+    out
+}
+
+priv fn is_python_bin(bin: str) -> bool {
+    bin == "python" || bin == "python3" || bin.starts_with("python3.")
+}
+
+priv fn is_cargo_cmd(trimmed: str) -> bool {
+    let toks = invoked_command_tokens(trimmed)
+    if toks.len() < 2 || toks[0] != "cargo" { return false }
+    let idx: u64 = 1
+    if toks[idx].starts_with("+") { idx += 1 }
+    if idx >= toks.len() { return false }
+    toks[idx] == "test" || toks[idx] == "check" || toks[idx] == "build"
+}
+
 priv fn is_python_test_cmd(trimmed: str) -> bool {
-    trimmed.contains("pytest") || trimmed.contains("unittest")
+    let toks = invoked_command_tokens(trimmed)
+    if toks.is_empty() { return false }
+    let bin = toks[0]
+    if bin == "pytest" || bin == "py.test" { return true }
+    if is_python_bin(bin) && toks.len() >= 3 && toks[1] == "-m" {
+        return toks[2] == "pytest" || toks[2] == "unittest"
+    }
+    false
 }
 
 priv fn is_go_test_cmd(trimmed: str) -> bool {
-    trimmed == "go test" || trimmed.starts_with("go test ") || trimmed.contains(" go test ")
+    let toks = invoked_command_tokens(trimmed)
+    toks.len() >= 2 && toks[0] == "go" && toks[1] == "test"
 }
 
 priv fn is_js_ts_cmd(trimmed: str) -> bool {
-    trimmed.contains("vitest") || trimmed.contains("jest") || trimmed.contains("tsc")
-        || trimmed.contains("npm test") || trimmed.contains("pnpm test") || trimmed.contains("bun test")
+    let toks = invoked_command_tokens(trimmed)
+    if toks.is_empty() { return false }
+    let bin = toks[0]
+    if bin == "vitest" || bin == "jest" || bin == "tsc" { return true }
+    if (bin == "npm" || bin == "pnpm" || bin == "yarn" || bin == "bun") && toks.len() >= 2 {
+        if toks[1] == "test" { return true }
+        if toks[1] == "run" && toks.len() >= 3 && (toks[2] == "test" || toks[2] == "typecheck" || toks[2] == "check") { return true }
+    }
+    false
 }
 
 priv fn compact_python_text(text: str, raw_len: u64, exit_code: i32, handle: str) -> str {
@@ -330,22 +428,22 @@ pub fn compact_shell_output_with_budget(cmd: str, raw: [u8], exit_code: i32, cap
         return "[git grep: 0 matches (exit=1)]"
     }
     if raw.len() > heavy_spill_threshold() {
-        if !piped && (trimmed.contains("cargo test") || trimmed.contains("cargo check") || trimmed.contains("cargo build")) {
+        if !piped && !chained && is_cargo_cmd(trimmed) {
             let text = std.text.from_utf8_lossy(raw)
             let handle = overflow_handle(raw, capped)
             return compact_cargo_text(text, raw.len(), exit_code, handle)
         }
-        if !piped && is_python_test_cmd(trimmed) {
+        if !piped && !chained && is_python_test_cmd(trimmed) {
             let text = std.text.from_utf8_lossy(raw)
             let handle = overflow_handle(raw, capped)
             return compact_python_text(text, raw.len(), exit_code, handle)
         }
-        if !piped && is_go_test_cmd(trimmed) {
+        if !piped && !chained && is_go_test_cmd(trimmed) {
             let text = std.text.from_utf8_lossy(raw)
             let handle = overflow_handle(raw, capped)
             return compact_go_test_text(text, raw.len(), exit_code, handle)
         }
-        if !piped && is_js_ts_cmd(trimmed) {
+        if !piped && !chained && is_js_ts_cmd(trimmed) {
             let text = std.text.from_utf8_lossy(raw)
             let handle = overflow_handle(raw, capped)
             return compact_js_ts_text(text, raw.len(), exit_code, handle)
@@ -446,7 +544,15 @@ priv fn fold_output_with_limits(raw: [u8], preserve_similar_lines: bool, char_li
     let source = if capped { "partial output" } else { "full output" }
 
     if folded_text.len() <= char_limit && folded_lines.len() <= line_limit {
-        if did_inline_fold || capped {
+        if capped {
+            let path_note = overflow_handle(raw, false)
+            return "[folded: raw ${raw.len()}B/${lines.len()} lines -> $source at $path_note]\n$folded_text"
+        }
+        if did_inline_fold {
+            let header_est = "[folded: raw ${raw.len()}B/${lines.len()} lines -> $source at /tmp/aether-out/000000000000.log]\n"
+            if folded_text.len() + header_est.len() >= cleaned.len() && cleaned.len() <= char_limit && lines.len() <= line_limit {
+                return cleaned
+            }
             let path_note = overflow_handle(raw, false)
             return "[folded: raw ${raw.len()}B/${lines.len()} lines -> $source at $path_note]\n$folded_text"
         }

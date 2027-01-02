@@ -173,7 +173,7 @@ test "patch hashlines read spill and hash replace work atomically" {
         let _ = aether_exec.patch.apply_patch(gate, .HashReplace { path: "src.rs", start_line: 2, start_hash: h2.clone(), end_line: 2, end_hash: h2.clone(), content: "    let x = 42;" }, blobs)?
         assert slurp(std.path.join(t.path(), "src.rs"))?.contains("let x = 42;")
 
-        let tight = aether_exec.compact.FoldBudget { headroom_tokens: 8000, batch_calls: 1 }
+        let tight = aether_exec.compact.FoldBudget { headroom_tokens: 4000, batch_calls: 1 }
         let large = ""
         for i in 1..351 { large.push("pub fn generated_$i() -> usize { $i }\n") }
         let _ = aether_exec.patch.apply_patch(gate, .Write { path: "big.rs", content: large }, blobs)?
@@ -225,7 +225,7 @@ test "shell timeout kills process group and spills large output" {
         defer std.test.TempDir.close_quiet(move t)
         let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite, .None)?
         assert shell_once("sleep 10", gate, 1) == "command timed out after 1s"
-        let ok = shell_once("i=0; while [ $$i -lt 1500 ]; do printf line_payload_; i=$$((i+1)); done; echo", gate, 5)
+        let ok = shell_once("printf '%0110000d\\n' 0", gate, 5)
         assert ok.starts_with("exit=0\n")
         assert ok.contains("full output at")
         assert ok.contains("aether-out")

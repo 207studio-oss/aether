@@ -434,19 +434,22 @@ test "explicit file reads keep up to 600 lines inline while noisy outputs still 
         assert noisy_out.starts_with("[folded:")
 
         let (hi_chars, hi_lines) = dynamic_fold_limits("cat worker.rs", FoldBudget { headroom_tokens: 150000, batch_calls: 1 })
-        assert hi_chars == 75000 && hi_lines == 18750
+        assert hi_chars == 150000 && hi_lines == 37500
 
         let (split_chars, _) = dynamic_fold_limits("cat worker.rs", FoldBudget { headroom_tokens: 120000, batch_calls: 4 })
-        assert split_chars == 15000
+        assert split_chars == 30000
 
         let (mixed_chars, _) = dynamic_fold_limits("cat worker.rs; grep -n fn worker.rs", FoldBudget { headroom_tokens: 120000, batch_calls: 2 })
-        assert mixed_chars == 30000
+        assert mixed_chars == 60000
 
         let (grep_only_chars, _) = dynamic_fold_limits("grep -n fn worker.rs", FoldBudget { headroom_tokens: 120000, batch_calls: 2 })
-        assert grep_only_chars == 3750
+        assert grep_only_chars == 30000
+
+        let (loop_read_chars, _) = dynamic_fold_limits("for f in a.ts b.ts; do cat \"$$f\"; done", FoldBudget { headroom_tokens: 120000, batch_calls: 2 })
+        assert loop_read_chars == 60000
 
         let (low_chars, low_lines) = dynamic_fold_limits("cat worker.rs", FoldBudget { headroom_tokens: 4000, batch_calls: 1 })
-        assert low_chars == 2000 && low_lines == 500
+        assert low_chars == 4000 && low_lines == 1000
 
         let big_src = ""
         for i in 1..=900 { big_src.push("line $i: let x_$i = $i;\n") }
@@ -507,11 +510,35 @@ test "git grep large output compacts by file and reports clean zero matches" {
         assert out_go.contains("go: updates to go.mod needed")
         assert out_go.contains("missing go.sum entry")
         let piped_grep_chars = dynamic_fold_limits("git grep -n foo | head -200", FoldBudget { headroom_tokens: 150000, batch_calls: 1 }).0
-        assert piped_grep_chars == 9375
+        assert piped_grep_chars == 75000
         let raw_grp = "internal/storage/sql/common/rule.go:10:func a()\ninternal/storage/sql/common/rule.go:20:func b()\ninternal/storage/sql/common/rule.go:30:func c()\nother/file.go:5:single"
         let grouped = compact_shell_output("git grep -n func | head -20", std.bytes.of_str(raw_grp), 0)
         assert grouped == "internal/storage/sql/common/rule.go:\n  10:func a()\n  20:func b()\n  30:func c()\nother/file.go:5:single"
         let raw_pair = "internal/storage/sql/common/rule.go:10:a\ninternal/storage/sql/common/rule.go:20:b\na.go:1:x\na.go:2:y"
         assert group_grep_headings(raw_pair) == "internal/storage/sql/common/rule.go:\n  10:a\n  20:b\na.go:1:x\na.go:2:y"
+    }
+}
+
+test "specialized compactors never false-match grep/head filenames and inline fold never inflates short output" {
+    provide { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.sys.Host } {
+        let grep_body: str = ""
+        for i in 0..150 { grep_body.push("qutebrowser/misc/editor.py:$i:proc.finished.connect(cb_$i)\n") }
+        let py_ini = compact_shell_output("grep -n proc qutebrowser/misc/editor.py; head -40 pytest.ini", std.bytes.of_str(grep_body), 0)
+        assert !py_ini.starts_with("[pytest compacted:")
+        assert py_ini.contains("proc.finished.connect(cb_0)")
+
+        let rg_js = compact_shell_output("rg -n 'jest' test/foo.ts; cat tsconfig.json", std.bytes.of_str(grep_body), 1)
+        assert !rg_js.starts_with("[js/ts compacted:")
+        assert rg_js.contains("proc.finished.connect(cb_0)")
+
+        assert is_python_test_cmd("xvfb-run -a python -m pytest --no-xvfb -q tests/unit")
+        assert !is_python_test_cmd("head -40 pytest.ini")
+        assert is_js_ts_cmd("node_modules/.bin/jest --runInBand")
+        assert !is_js_ts_cmd("rg -n 'jest' test/foo.ts")
+
+        let tiny_ls = "00\n01\n02\n03\n04\n05\n06\n07\n08\n09\nmod-a\nmod-b"
+        let ls_out = compact_shell_output("ls /cache | head; ls /mod", std.bytes.of_str(tiny_ls), 0)
+        assert ls_out == tiny_ls
+        assert !ls_out.starts_with("[folded:")
     }
 }

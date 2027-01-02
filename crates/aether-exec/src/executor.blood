@@ -1050,6 +1050,105 @@ priv fn record_verify_outcome(state: std.sync.Shared<std.sync.Mutex<MutableState
     })
 }
 
+priv fn has_active_verifications(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys } {
+    let has_spec = std.sync.Shared.with_mutex(state, { mut s => s.speculative.is_some() })
+    if has_spec { return true }
+    let .Some(job_dir) = settings.job_dir else { return false }
+    for rec in aether_exec.job_client.list_running_job_records(job_dir) {
+        if !rec.speculative && aether_exec.job_client.is_verification_runner_cmd(rec.cmd) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn workspace_change_digest(workspace: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if workspace.trim().is_empty() { return .None }
+    let git_cmd = std.sys.command("git")
+    for arg in ["-C", workspace.clone(), "--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall"] {
+        git_cmd.args.push(arg.clone())
+    }
+    let git_out = try std.sys.Process.run_status(git_cmd)
+    if move git_out is .Ok(out) && out.status is .Code { code } && code == 0 {
+        let root_cmd = std.sys.command("git")
+        for arg in ["-C", workspace.clone(), "rev-parse", "--show-toplevel"] {
+            root_cmd.args.push(arg.clone())
+        }
+        let git_root = match try std.sys.Process.run_status(root_cmd) {
+            .Ok(r) => if r.status is .Code { code } && code == 0 && !r.stdout.trim().is_empty() { r.stdout.trim() } else { workspace.clone() },
+            .Err(_) => workspace.clone(),
+        }
+        let hasher = std.hash.Blake3.new()
+        hasher.update(std.bytes.of_str("git-v1\n"))
+        let entries = out.stdout.split("\0")
+        let i: u64 = 0
+        while i < entries.len() {
+            let entry = entries[i]
+            i += 1
+            if entry.len() <= 3 { continue }
+            hasher.update(std.bytes.of_str(entry))
+            hasher.update(std.bytes.of_str("\0"))
+            let rel = entry[3..].clone()
+            let full = std.path.join_in(std.path.host_flavor(), git_root, rel)
+            let h = try { aether_core.hash_file_hex(full)? } catch { std.sys.IoError { .. } => "missing" }
+            hasher.update(std.bytes.of_str(h))
+            hasher.update(std.bytes.of_str("\n"))
+            let x = entry.byte(0)
+            if (x == 'R' || x == 'C') && i < entries.len() {
+                hasher.update(std.bytes.of_str(entries[i]))
+                hasher.update(std.bytes.of_str("\0"))
+                i += 1
+            }
+        }
+        return .Some(std.enc.hex_32(hasher.finish()))
+    }
+    let hasher = std.hash.Blake3.new()
+    hasher.update(std.bytes.of_str("fs-v1\n"))
+    let dirs: Vec<str> = [workspace.clone()]
+    let prefixes: Vec<str> = [""]
+    while !dirs.is_empty() {
+        let cur_dir = dirs[dirs.len() - 1].clone()
+        let cur_prefix = prefixes[prefixes.len() - 1].clone()
+        let _ = dirs.pop() catch { std.NotFound { .. } => break }
+        let _ = prefixes.pop() catch { std.NotFound { .. } => break }
+        let items = try { std.sys.Fs.list(cur_dir)? } catch { std.sys.IoError { .. } => continue }
+        let names: Vec<str> = []
+        for item in items {
+            if item.name != ".git" && item.name != "node_modules" && item.name != "target" && item.name != ".aether" && !item.name.ends_with(".pyc") && !item.name.ends_with(".pyo") {
+                names.push(item.name.clone())
+            }
+        }
+        names.sort()
+        let sub_dirs: Vec<str> = []
+        let sub_prefixes: Vec<str> = []
+        for name in names {
+            let full = std.path.join_in(std.path.host_flavor(), cur_dir, name)
+            let rel = if cur_prefix.is_empty() { name.clone() } else { "$cur_prefix/$name" }
+            let meta = try { std.sys.Fs.lstat(full)? } catch { std.sys.IoError { .. } => continue }
+            match meta.kind {
+                .File => {
+                    let h = try { aether_core.hash_file_hex(full)? } catch { std.sys.IoError { .. } => "missing" }
+                    hasher.update(std.bytes.of_str("$rel:$h\n"))
+                }
+                .Dir => {
+                    hasher.update(std.bytes.of_str("$rel/d\n"))
+                    sub_dirs.push(full)
+                    sub_prefixes.push(rel)
+                }
+                .Symlink => hasher.update(std.bytes.of_str("$rel/l:${meta.len}:${meta.modified.ns}\n")),
+                _ => {}
+            }
+        }
+        let k = sub_dirs.len()
+        while k > 0 {
+            k -= 1
+            dirs.push(sub_dirs[k].clone())
+            prefixes.push(sub_prefixes[k].clone())
+        }
+    }
+    .Some(std.enc.hex_32(hasher.finish()))
+}
+
 priv fn kill_stale_verifications(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
     let spec_opt = std.sync.Shared.with_mutex(state, { mut s =>
         s.workspace_rev += 1
@@ -1271,7 +1370,7 @@ priv fn try_intercept_sleep_wait(settings: ExecSettings, state: std.sync.Shared<
                 let body = if still.is_empty() {
                     "[async jobs settled]"
                 } else {
-                    "[active bg jobs still running: ${std.text.join(still, ", ")}; stop without tool calls to await automatically]"
+                    "[active bg jobs still running: ${std.text.join(still, ", ")}; run `env bg wait <id>` when ready]"
                 }
                 return .Some(finished(call, body, false))
             }
@@ -1346,13 +1445,24 @@ priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mu
     let session = std.sync.Shared.with_mutex(state, { mut s => borrow_session(mut s) })
 
     let heavy_build = is_heavy_build_cmd(args.cmd)
+    let check_stale_kill = mutating && args.patch.is_none() && !aether_exec.job_client.is_verification_runner_cmd(args.cmd) && unwrap_bg_start_cmd(args.cmd).is_none() && has_active_verifications(settings, state)
+    let before_ws_digest: Option<str> = if check_stale_kill { workspace_change_digest(workspace) } else { .None }
     let result: OneOutcome = try {
         let outcome = run_gated_shell(build_gate, request, settings.gate, mut session, heavy_build)?
         let cancelled_after: Vec<str> = []
         if mutating {
             std.sync.Shared.with_mutex(state, { mut s => absorb_mutation(mut s, workspace, cmd_cwd, args.cmd) })
-            if args.patch.is_none() && !aether_exec.job_client.is_verification_runner_cmd(args.cmd) && unwrap_bg_start_cmd(args.cmd).is_none() {
-                cancelled_after = kill_stale_verifications(settings, state)
+            if check_stale_kill {
+                let mutated_workspace = match before_ws_digest {
+                    .Some(before) => match workspace_change_digest(workspace) {
+                        .Some(after) => after != before,
+                        .None => true,
+                    },
+                    .None => true,
+                }
+                if mutated_workspace {
+                    cancelled_after = kill_stale_verifications(settings, state)
+                }
             }
         }
         record_verify_outcome(state, args.cmd, cmd_cwd, outcome.exit_code == 0)

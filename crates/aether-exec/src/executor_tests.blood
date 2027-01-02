@@ -310,3 +310,50 @@ test "bare sleep intercepts and awaits active bg job completion immediately" {
         }
     }
 }
+
+test "read-only python command preserves running verification bg job while file edit cancels it" {
+    if std.os.windows() { return }
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, aether_exec.services.Seatbelt.Off, aether_exec.services.Approver.AllowAll, aether_exec.shell.Cancellation.Never, aether_exec.services.ReceiptLedger.Memory, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ro-py-keep-bg")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = std.path.join(t.path(), "ws")
+        let jobs = std.path.join(t.path(), "jobs")
+        std.sys.Fs.make_dir_all(ws)?
+        std.sys.Fs.make_dir_all(jobs)?
+        std.sys.write_text(std.path.join(ws, "app.py"), "x = 1\n")?
+
+        let running = aether_exec.job_client.AsyncJobRecord {
+            id: "j-keep-me",
+            cmd: "xvfb-run -a python -m pytest --no-xvfb -q tests/unit",
+            cwd: ws.clone(),
+            state: .Running,
+            started_unix_ms: 1000,
+            log_path: std.path.join(jobs, "j-keep-me.log"),
+        }
+        aether_exec.job_client.save_job_record(jobs, "j-keep-me", running)?
+
+        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
+        let settings = ExecSettings.new(ws.clone(), .WorkspaceWrite, .None, aether_exec.hook_runner.HookRunner.disabled(), move blobs, .None)?
+        settings.with_supervisor(.InProcess)
+        settings.with_job_dir(.Some(jobs.clone()))
+        let exec = ToolExecutor.new(move settings, "attempt-ro-py")
+        defer ToolExecutor.close(move exec)
+
+        provide {
+            aether_exec.services.SessionOps.Tree(std.sync.Shared.new_mutex(aether_core.SessionTree.in_memory("s-ro"))),
+            aether_exec.services.TaskJournal.Ledger(std.sync.Shared.new_mutex(aether_core.TaskState.new("s-ro", "goal"))),
+        } {
+            let ro_call = aether_core.ToolCall { id: "c1", name: "exec", arguments: std.json.Value.parse("{\"cmd\":\"python3 -c 'print(1+1)'\"}")? }
+            let ro_out = exec.execute_one(ro_call)
+            assert !ro_out.result.is_error
+            assert !ro_out.result.output.contains("cancelled superseded bg jobs")
+            assert aether_exec.job_client.load_job_raw(jobs, "j-keep-me")?.state == .Running
+
+            let wr_call = aether_core.ToolCall { id: "c2", name: "exec", arguments: std.json.Value.parse("{\"cmd\":\"python3 -c \\\"open('app.py','w').write('x = 2')\\\"\"}")? }
+            let wr_out = exec.execute_one(wr_call)
+            assert !wr_out.result.is_error
+            assert wr_out.result.output.contains("[cancelled superseded bg jobs: j-keep-me]")
+            assert aether_exec.job_client.load_job_raw(jobs, "j-keep-me")?.state == .Killed
+        }
+    }
+}
